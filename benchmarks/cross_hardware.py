@@ -22,7 +22,6 @@ import numpy as np
 from benchmarks import _data, _run
 
 FILENAME = "cross_hardware.npz"
-GRAY_MATTER = 2
 
 
 def _save(ctx: _run.Context) -> None:
@@ -37,7 +36,7 @@ def _save(ctx: _run.Context) -> None:
     results = list(
         subject.iter_simulate(Coil.load(_data.COIL), placements, _data.DIDT, magnitude=True)
     )
-    gm = results[0].tet_tags == GRAY_MATTER
+    gm = results[0].tet_tags == _data.GRAY_MATTER
     props = cp.cuda.runtime.getDeviceProperties(ctx.device)
     np.savez_compressed(
         ctx.artifact(FILENAME),

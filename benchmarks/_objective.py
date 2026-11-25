@@ -33,7 +33,6 @@ def candidate_frames(
     subject,
     center_mm,
     radius_mm: float = SEARCH_RADIUS_MM,
-    spacing_mm: float = SEARCH_SPACING_MM,
     n_angles: int = N_ANGLES,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Raster centres ``(C, 3)``, frames ``(C * A, 4, 4)`` with the angle inner, and the angles.
@@ -48,7 +47,7 @@ def candidate_frames(
 
     ctx = subject.context
     p, _, u, v = _project(ctx, cp.asarray(center_mm, dtype=cp.float64).reshape(1, 3), 0.0)
-    steps = np.arange(-radius_mm, radius_mm + spacing_mm / 2, spacing_mm)
+    steps = np.arange(-radius_mm, radius_mm + SEARCH_SPACING_MM / 2, SEARCH_SPACING_MM)
     du, dv = np.meshgrid(steps, steps, indexing="ij")
     keep = du**2 + dv**2 <= radius_mm**2
     centers = p + cp.asarray(du[keep])[:, None] * u + cp.asarray(dv[keep])[:, None] * v

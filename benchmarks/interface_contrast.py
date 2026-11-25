@@ -20,9 +20,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from benchmarks import _fields, _measure, _run
+from benchmarks import _data, _fields, _measure, _run
 
-GRAY_MATTER = 2
 EDGES = (1.0, 2.0, 5.0, 20.0, 100.0)
 BINS = ("1", "(1, 2]", "(2, 5]", "(5, 20]", "(20, 100]", "> 100")
 
@@ -71,7 +70,7 @@ def run(ctx: _run.Context) -> dict:
     for sid in subjects:
         subject = Subject.from_mesh(ctx.data.mesh(sid))
         node, tet = _contrast(subject)
-        per_subject[sid] = _spectrum(node, tet, subject.mesh.tet_tags == GRAY_MATTER)
+        per_subject[sid] = _spectrum(node, tet, subject.mesh.tet_tags == _data.GRAY_MATTER)
         for case in (c for c in payoff["cases"] if c["subject"] == sid):
             peak = case["modes"]["harmonic"]["peak_element"]
             peaks.append(

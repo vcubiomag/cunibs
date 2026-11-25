@@ -34,6 +34,7 @@ from cunibs import RECOVERY_MODES as MODES
 
 PAIRS = tuple(combinations(MODES, 2))
 QUANTITIES = ("peak", "p99", "p99.9", "roi_mean", "focality")
+RESAMPLES = 10_000
 
 
 def _metrics(result, roi: str) -> dict:
@@ -88,14 +89,14 @@ def _subject(sid, path, coils):
     return cases, sweep
 
 
-def median_ci(values, groups, n: int = 10_000) -> dict:
+def median_ci(values, groups) -> dict:
     """Median, with a 95% interval from resampling whole groups."""
     by = {}
     for g, v in zip(groups, values, strict=True):
         by.setdefault(g, []).append(v)
     blocks = np.array(list(by.values()))
-    picks = np.random.default_rng(0).integers(0, len(blocks), (n, len(blocks)))
-    lo, hi = np.percentile(np.median(blocks[picks].reshape(n, -1), axis=1), [2.5, 97.5])
+    picks = np.random.default_rng(0).integers(0, len(blocks), (RESAMPLES, len(blocks)))
+    lo, hi = np.percentile(np.median(blocks[picks].reshape(RESAMPLES, -1), axis=1), [2.5, 97.5])
     return {"median": float(np.median(values)), "ci95": [float(lo), float(hi)]}
 
 

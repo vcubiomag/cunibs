@@ -106,9 +106,9 @@ class Simnibs:
         self.pending = 0
         self.unanswered = 0
 
-    def call(self, op: str, params: dict | None = None, **arrays: np.ndarray):
+    def call(self, op: str, params: dict, **arrays: np.ndarray):
         """``(meta, arrays)`` from the child, or ``None`` if SimNIBS cannot answer yet."""
-        params, arrays = canonical(params or {}, arrays)
+        params, arrays = canonical(params, arrays)
         if self.exchange:
             key = request_key(op, params, arrays)
             response = self.exchange / f"{key}.response.npz"

@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     from benchmarks._run import Context
 
 GRAY_MATTER = 2
-RECOVERY_MODES = cunibs.RECOVERY_MODES
 
 COIL = "MagVenture_C-B70"
 DIDT = 1e6

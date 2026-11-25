@@ -18,14 +18,14 @@ def tet_volumes(nodes: np.ndarray, tets: np.ndarray) -> np.ndarray:
     return np.abs(np.linalg.det(p[:, 1:] - p[:, :1])) / 6.0
 
 
-def wnorm(x: np.ndarray, w: np.ndarray | None = None) -> float:
+def wnorm(x: np.ndarray, w: np.ndarray) -> float:
     sq = np.asarray(x, dtype=np.float64) ** 2
     if sq.ndim > 1:
         sq = sq.sum(axis=1)
-    return float(np.sqrt(sq @ w if w is not None else sq.sum()))
+    return float(np.sqrt(sq @ w))
 
 
-def compare(test: np.ndarray, ref: np.ndarray, w: np.ndarray | None = None) -> dict[str, float]:
+def compare(test: np.ndarray, ref: np.ndarray, w: np.ndarray) -> dict[str, float]:
     """``rdm``, ``mag``, ``rel_l2`` and ``max_abs_over_peak`` of ``test`` against ``ref``."""
     test = np.asarray(test, dtype=np.float64)
     ref = np.asarray(ref, dtype=np.float64)
