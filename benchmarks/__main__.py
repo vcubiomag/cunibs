@@ -33,6 +33,7 @@ BENCHMARKS = (
     "mesh_scaling",
     "coil_cost",
     "ablations",
+    "solver_variants",
     "timing_repeatability",
     "adm_crosscode",
     "adm_vs_forward",
