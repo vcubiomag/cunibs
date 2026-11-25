@@ -120,7 +120,13 @@ def run(ctx: _run.Context) -> dict | None:
     roi = resolve_target(subject, target)
     mesh = mesh_arrays(subject.mesh)
 
-    values = {"subject": sid, "target": "C3", "n_roi": int(roi.elem_idx.size), "coils": {}}
+    values = {
+        "subject": sid,
+        "target": "C3",
+        "n_roi": int(roi.elem_idx.size),
+        "forward_tolerance": _objective.REFERENCE_TOLERANCE,
+        "coils": {},
+    }
     for name in COILS:
         params = {
             "coil": name,

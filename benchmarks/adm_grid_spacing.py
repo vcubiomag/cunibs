@@ -63,6 +63,7 @@ def run(ctx: _run.Context) -> dict:
         "target": "C3",
         "coil": _data.COIL,
         "n_candidates": len(frames),
+        "forward_tolerance": _objective.REFERENCE_TOLERANCE,
         "spacings": rows,
         "same_pick_at_every_spacing": all(r["same_pick"] for r in rows),
         "finest_vs_shipped": {

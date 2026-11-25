@@ -104,6 +104,7 @@ def run(ctx: _run.Context) -> dict:
         "coil": _data.COIL,
         "n_pairs": len(pairs),
         "n_solves": sum(p["n_candidates"] + 1 for p in pairs),
+        "forward_tolerance": _objective.REFERENCE_TOLERANCE,
         "spearman": _fields.quantiles([p["spearman"] for p in pairs]),
         "n_same_pick": sum(p["same_pick"] for p in pairs),
         "median_error": float(np.median([p["median_error"] for p in pairs])),

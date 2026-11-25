@@ -2,7 +2,8 @@
 
 The ROI is the one :func:`benchmarks._data.rois` resolves. The objective is the magnitude of the
 volume-weighted ROI mean of the element field, which is what the reciprocity surrogate
-approximates. Its reference value comes from a forward solve.
+approximates. Its reference value comes from a forward solve to ``REFERENCE_TOLERANCE``: at the
+default tolerance the solve's own error is of the order of the surrogate errors being measured.
 
 Candidates are a 5 mm raster in the tangent plane at the target, clipped to a 20 mm disc and
 projected onto the scalp, times a set of handle angles.
@@ -17,6 +18,7 @@ from benchmarks import _data, _fields
 SEARCH_RADIUS_MM = 20.0
 SEARCH_SPACING_MM = 5.0
 N_ANGLES = 12
+REFERENCE_TOLERANCE = 1e-8
 
 
 def cortical_target(subject, placement):
@@ -57,22 +59,34 @@ def candidate_frames(
 
 
 def forward_objective(subject, coil, frames: np.ndarray, roi) -> np.ndarray:
-    """The objective at each frame from a full forward solve of the raw element field."""
+    """The objective at each frame from a forward solve of the raw element field."""
     import cupy as cp
 
     from cunibs.fem import MAX_BLOCK, solve_placements_block
 
+    solver = subject.context.solver
+    default = solver.tolerance
+    # The tolerance is not a public setting.
+    solver.tolerance = REFERENCE_TOLERANCE
     out = np.empty(len(frames))
-    for lo in range(0, len(frames), MAX_BLOCK):
-        chunk = frames[lo : lo + MAX_BLOCK]
-        # The solver reads the transforms; the sites only set the block width.
-        sites = [(f[:3, 3], f[:3, 3] + f[:3, 1], 0.0) for f in chunk]
-        results = solve_placements_block(
-            subject.context, coil.positions_m, coil.moments, sites, _data.DIDT, transforms=chunk
-        )
-        for i, r in enumerate(results):
-            mean = roi.weights @ r["E"][roi.elem_idx].astype(cp.float64)
-            out[lo + i] = float(cp.linalg.norm(mean))
+    try:
+        for lo in range(0, len(frames), MAX_BLOCK):
+            chunk = frames[lo : lo + MAX_BLOCK]
+            # The solver reads the transforms; the sites only set the block width.
+            sites = [(f[:3, 3], f[:3, 3] + f[:3, 1], 0.0) for f in chunk]
+            results = solve_placements_block(
+                subject.context,
+                coil.positions_m,
+                coil.moments,
+                sites,
+                _data.DIDT,
+                transforms=chunk,
+            )
+            for i, r in enumerate(results):
+                mean = roi.weights @ r["E"][roi.elem_idx].astype(cp.float64)
+                out[lo + i] = float(cp.linalg.norm(mean))
+    finally:
+        solver.tolerance = default
     return out
 
 
