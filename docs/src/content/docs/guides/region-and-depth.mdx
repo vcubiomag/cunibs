@@ -3,6 +3,8 @@ title: Regional fields and depth profiles
 description: Volume-weighted electric field measurements in regions and along a depth profile.
 ---
 
+import StudyFigure from '../../../components/StudyFigure.astro';
+
 The gray matter peak can occur far from a region you intend to study. To measure the field near a cortical target, define a region of interest (ROI) and average the field magnitude over its elements, weighted by volume.
 
 ## Cortical region of interest
@@ -30,11 +32,15 @@ with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
     print(f"Cortical mean: {result.roi_means['cortex']:.3f} V/m")
 ```
 
-`roi_means["cortex"]` is the mean of local field magnitudes. It is available with the default compact output. Inspect the ROI count with `roi.elem_idx.size` and its displacement with `roi.offset_mm` if the result seems unexpected.
+For Ernie this prints `Cortical mean: 1.037 V/m`. `roi_means["cortex"]` is the mean of local field magnitudes. It is available with the default compact output. Inspect the ROI count with `roi.elem_idx.size` and its displacement with `roi.offset_mm` if the result seems unexpected.
 
 ## Field as a function of depth
 
 Add this code inside the same subject block. The depths start at the cortical intersection. With `region="all"`, a probe can include the tissues it encounters along the line.
+
+<StudyFigure name="depth-probes" alt="A cross-section through scalp, bone, CSF, gray matter and white matter. A dotted line runs inward from a point on the scalp. It meets gray matter at the cortical point, below which six overlapping circles mark depth probes.">
+  The cortical point is where the inward normal from the scalp point first meets gray matter. Probes are spaced along the same line.
+</StudyFigure>
 
 ```python
     depths_mm = [0, 2, 4, 6, 8, 10]
@@ -58,5 +64,9 @@ ax.plot(depths_mm, values, marker="o")
 ax.set(xlabel="Depth from cortical intersection (mm)", ylabel="Mean field magnitude (V/m)")
 fig.savefig("depth_profile.png", dpi=180)
 ```
+
+<StudyFigure name="example-depth-profile" alt="Line plot of mean field magnitude against depth from 0 to 10 mm. The field decreases steadily with depth.">
+  The depth profile for Ernie at C3. The field falls steadily below the cortical surface.
+</StudyFigure>
 
 Report the tissue selection, probe radius, and the point from which depth is measured. A missing surface intersection gives `NaN`. See [Coordinates and landmarks](../../inputs/coordinates/) for the geometry conventions.

@@ -26,7 +26,7 @@ If supplied, `perturbed_tags` determines which tissues vary. Otherwise a nonempt
 
 ### Default coefficients of variation
 
-Selected tissues without a CoV override use `uq.DEFAULT_TISSUE_COV`.
+Selected tissues without a CoV override use `uq.DEFAULT_TISSUE_COV`. These values are a starting point for exploring sensitivity, not estimates drawn from conductivity measurements. Each tissue is sampled independently. Set `tissue_cov` from the literature your study relies on, and report the values you used.
 
 | Tissue | Default CoV |
 | --- | ---: |

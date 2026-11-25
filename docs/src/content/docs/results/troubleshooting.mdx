@@ -1,0 +1,50 @@
+---
+title: Troubleshooting
+description: Common errors and warnings in cuNIBS and how to resolve them.
+---
+
+## `import cunibs` fails and names the CUDA extras
+
+cuNIBS was installed without CuPy. Install exactly one extra, for example `python -m pip install "cunibs[cu13]"`. See [Installation](../../start/installation/).
+
+## Degenerate coil placement
+
+```
+ValueError: Degenerate coil placement at index 0 of 1: handle_mm ... so it lies ... degrees off
+the outward normal there and the coil's rotation about the normal is undefined.
+```
+
+The handle point lies on the scalp normal through the projected centre, so it cannot set a direction along the scalp. Move `handle_mm` sideways. A point 50 mm away along the intended handle direction works. See [Coil placement](../../inputs/coordinates/#coil-placement).
+
+## The target lies outside its region
+
+`resolve_target` and `subject.roi` warn when the requested point lies more than 5 mm outside the requested tissue, and use the nearest element of that tissue instead. The usual cause is a scalp point, such as an EEG position, passed as a cortical target. A scalp point lies 10 to 20 mm from gray matter. Project it to the cortex as in [Regional fields and depth profiles](../../guides/region-and-depth/). Otherwise, check that the point is in the mesh's own millimetre coordinates and that the tissue is the one it lies in. `roi.offset_mm` reports the distance.
+
+## Depth or thickness is `NaN`
+
+The inward ray from the scalp point did not reach the requested surface. Check that the point lies over the brain and that the mesh has the surface tag for that tissue.
+
+## `SolverConvergenceError`
+
+The iterative solver did not reach its tolerance, even after rebuilding its preconditioner. Run `validate_mesh` on the file and inspect its errors, warnings, and element quality statistics. If the mesh passes, report the error with the mesh on [GitHub Issues](https://github.com/vcubiomag/cunibs/issues).
+
+## The GPU runs out of memory
+
+cuNIBS raises `MemoryError`.
+
+- Release each subject before loading the next, with `with Subject.from_mesh(...) as subject:` or `subject.free()`.
+- If you use `cunibs.fem` or `subject.context` directly, drop references to device arrays you no longer need. A live reference keeps its allocation after `free()`.
+- Check `nvidia-smi` for other processes using the GPU.
+- For uncertainty analysis, leave `moments=False` unless you need the per-tetrahedron maps.
+
+## Unknown tissue tags
+
+The mesh reader rejects volume tags outside 1 to 10. cuNIBS assigns conductivities by the [CHARM tags](../../reference/inputs-and-head/#tissue-labels-and-tags), so relabel the mesh to them.
+
+## Missing scalp surface
+
+`validate_mesh` warns when the mesh has no surface with tag 1005. The mesh loads, but coils cannot be placed. Use the `.msh` file CHARM writes in the `m2m_` folder, which includes the scalp surface.
+
+## Results differ between machines
+
+Results are bitwise identical for the same calculation on the same GPU model and software. They can differ across GPU models, CUDA versions, and cuNIBS versions. Record the environment with each result, as described in [Reporting and reproducibility](../../reference/methods-and-reproducibility/).

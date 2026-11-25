@@ -1,0 +1,24 @@
+---
+title: Assumptions and limitations
+description: What the cuNIBS model includes, what it leaves out, and what to use instead.
+---
+
+cuNIBS solves one model, the standard TMS volume-conductor model used by SimNIBS. Check that your question fits it.
+
+| Assumption | Consequence | If you need more |
+| --- | --- | --- |
+| Each tissue has one isotropic conductivity. | White matter anisotropy from diffusion imaging is not modelled. | Use SimNIBS with a conductivity tensor. |
+| Forward simulations use the nominal [SimNIBS conductivities](../../reference/inputs-and-head/#tissue-labels-and-tags). | `simulate` has no conductivity argument. Only the [uncertainty analysis](../../guides/conductivity-uncertainty/) varies conductivities. | Use SimNIBS for a fixed custom conductivity set. |
+| The source is a TMS coil outside the head. | Transcranial electrical stimulation with scalp electrodes is not supported, and [harmonic recovery](../field-recovery/#limits) does not apply to it. | Use SimNIBS for TES. |
+| Coils are sets of magnetic dipoles. | `.ccd` files and dipole arrays load. SimNIBS `.tcd` files do not. | Convert the coil to dipoles, or use SimNIBS. |
+| Meshes are CHARM tetrahedral meshes with the tissue tags 1 to 10. | Other volume tags are rejected. A scalp surface (tag 1005) is needed to place a coil. | Relabel the mesh to the [CHARM tags](../../reference/inputs-and-head/#tissue-labels-and-tags). |
+| The field is a magneto-quasistatic snapshot. | The result is the field at one current slope, not a waveform over time. | Scale by the slope at each instant if you need a time course. |
+| Elements are first-order tetrahedra. | Accuracy depends on mesh resolution, as in SimNIBS. | Build a finer mesh with CHARM's meshing settings. |
+
+## Validation
+
+cuNIBS is tested against analytic solutions and against SimNIBS on the same head models. As with other TMS modelling tools, how closely a result matches the field in a person depends mostly on the segmentation, the conductivities, and the coil model. The benchmark suite is in the [repository](https://github.com/vcubiomag/cunibs/tree/main/benchmarks).
+
+## Hardware
+
+cuNIBS runs on NVIDIA GPUs only. See [Installation](../../start/installation/#system-requirements) for the supported GPUs and drivers.

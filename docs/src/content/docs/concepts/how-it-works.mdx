@@ -1,0 +1,56 @@
+---
+title: How cuNIBS computes the field
+description: What a simulation computes, and which work is done once per head model and which once per placement.
+---
+
+import StudyFigure from '../../../components/StudyFigure.astro';
+
+This page explains what a cuNIBS simulation computes and why the API is built around a reusable `Subject`. It assumes no background in finite-element methods.
+
+## What is computed
+
+A TMS pulse drives a changing current through the coil, which induces an electric field in the head. cuNIBS reports that field in V/m. It has two parts:
+
+- **The coil's contribution**, computed directly from the coil's dipole model, its position, and the current slope `didt`.
+- **The contribution of the head.** Induced current flows through tissues with different conductivities. Where conductivity changes, for example between CSF and gray matter, charge builds up and adds its own field. cuNIBS computes this part by solving for the electric potential throughout the head.
+
+The field is proportional to `didt`. The result is the field at the instant the current changes at that rate. cuNIBS does not model the pulse waveform over time.
+
+## The head model and the solve
+
+The head model divides the head into tetrahedra. Each tetrahedron has a tissue label, and each tissue has one [conductivity](../../reference/inputs-and-head/#tissue-labels-and-tags). cuNIBS solves for the potential at every tetrahedron corner (node), iterating until the relative residual falls below `1e-5`.
+
+The solved field is constant within each tetrahedron. To report peaks, percentiles, and surface maps, cuNIBS estimates values at points with a recovery step. See [Field recovery](../field-recovery/).
+
+## Work done once and work done per placement
+
+Most of the work depends only on the head model. cuNIBS does it the first time a `Subject` is used and keeps the results on the GPU. Each placement then runs only the steps in the bottom row.
+
+<StudyFigure name="pipeline" alt="Two rows of four boxes. The top row, built once per head model and kept on the GPU: mesh and scalp surface, conductivity matrix and preconditioner, recovery operator, element volumes and tissue tags. The bottom row, run for each placement: coil field at mesh nodes, solve for potential, recover field, summaries and ROI means. Each top box has an arrow down to the step that uses it." wide>
+  The top row is built once per `Subject`. Each placement runs the bottom row.
+</StudyFigure>
+
+This has practical consequences:
+
+- Use one `Subject` for all placements on a head. The first simulation includes setup, and later ones are much faster.
+- Pass many placements to `iter_simulate` rather than calling `simulate` in a loop. It solves several placements together.
+- A placement's result does not depend on which other placements were solved with it or in what order.
+- Release a subject with `subject.free()` or a `with` block before moving to the next head, so its GPU memory is returned.
+
+The [placement search](../../guides/optimize-placement/) and [conductivity uncertainty](../../guides/conductivity-uncertainty/) reuse the same per-subject state.
+
+## How it compares with SimNIBS
+
+cuNIBS solves the same model as SimNIBS, and on the same head models the two codes give the same field: over 400 subject and target pairs, ROI means differed by a median of 0.002%, far less than the effect of mesh resolution. The difference is in the time each solve takes.
+
+| On a 4.8-million-element head | cuNIBS on one consumer GPU |
+| --- | --- |
+| Setup | 0.8 s |
+| Each additional placement | 11 ms, 29 times faster than the pre-factorized SimNIBS solver and 813 times faster than a standard SimNIBS solve on the same workstation |
+| Each conductivity draw | 6.8 ms |
+
+The pre-factorized solver in SimNIBS 4.6 (Cao et al.) factors the system once for fixed conductivities and reuses the factors for every placement. Each new set of conductivities needs a new factorization, which took 23 s per draw. cuNIBS keeps a multigrid preconditioner instead, which serves every placement and every conductivity draw on the same head. At these speeds, placement sweeps, cohorts, and uncertainty analyses can use the full model where they would otherwise use a simplified or learned surrogate.
+
+## Further reading
+
+The model is the standard TMS volume-conductor model also used by SimNIBS. The cuNIBS paper, listed under [Citation](../../project/citation/), describes the discretization and the solver. Read [Assumptions and limitations](../limitations/) before applying the model to a new question.

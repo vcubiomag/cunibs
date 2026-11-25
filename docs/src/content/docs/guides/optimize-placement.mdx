@@ -1,17 +1,47 @@
 ---
 title: Optimize coil placement
-description: Coil placement optimization with the auxiliary dipole method.
+description: Coil placement optimization with a reciprocity-based search.
 ---
 
-To place a coil for a particular cortical target, decide which field measure to maximize and where the coil can sit. The auxiliary dipole method (ADM) estimates that measure across candidate scalp positions and handle orientations. Once you select a placement, use a forward simulation to compute its field throughout the head.
+import StudyFigure from '../../../components/StudyFigure.astro';
+
+To place a coil for a particular cortical target, decide which field measure to maximize and where the coil can sit. `cunibs.adm` estimates that measure for every candidate scalp position and handle orientation without a forward solve for each. Once you select a placement, use a forward simulation to compute its field throughout the head.
+
+## How the search works
+
+`adm.optimize` does not run a forward simulation for each candidate. It solves once for a directional target, or three times for a magnitude target, and then scores every candidate centre over the full range of handle angles from those solves. Preparing a target takes under a second, and each additional candidate costs a small fraction of a forward simulation. Confirm the chosen placement with a forward simulation, as the example below does.
+
+## How it compares with the auxiliary dipole method
+
+The auxiliary dipole method (ADM) of Gomez et al., which SimNIBS uses for its fast placement search, relies on the same reciprocity principle. To make every orientation cheap, it replaces the coil with a fixed grid of auxiliary dipoles and scores that stand-in instead of the coil. cuNIBS keeps the coil's own dipoles and tabulates the target's field around the head instead, so each score is the score of the real coil.
+
+<StudyFigure name="coil-models" alt="Two views of the MagVenture C-B70 coil from above. Left: the 1596 dipoles of its model, forming two wings coloured by the direction of their moment. Right: the same outline faded, with a regular 17 by 17 grid of auxiliary points over it.">
+  The MagVenture C-B70 as cuNIBS scores it, and the auxiliary grid the ADM scores instead (schematic position).
+</StudyFigure>
+
+How well the auxiliary grid stands in for a coil depends on the coil. Gomez et al. reported errors below 0.5% for the coil model they tested. The cuNIBS paper scored both searches against forward simulations of 540 candidate poses on one head and target:
+
+<StudyFigure name="adm-accuracy" alt="Dot plot on a logarithmic axis of the median error of the estimated score for two coils. For the C-B70, cuNIBS is at about 0.0015% and the ADM at 16%. For the D70, cuNIBS is at about 0.006% and the ADM at 1.4%.">
+  Median error of each search's estimated score relative to forward simulation, for two coils on the same head and target.
+</StudyFigure>
+
+- With the MagStim D70, the ADM estimates were within 1.4% of the forward simulations, and it chose the best pose.
+- With the MagVenture C-B70, they were off by a median of 16%, and the pose the ADM chose produced 9.1% less field at the target than the best pose.
+- The cuNIBS estimates were within 0.01% for both coils, and it chose the best pose for both. Over 8 subjects and 4 targets, it chose the same pose as forward simulations every time.
+
+Replacing the coil in cuNIBS with the auxiliary grid reproduced the ADM's errors, so the difference comes from the coil approximation and not from the head model or the solver. Because cuNIBS does not approximate the coil, its accuracy does not depend on which coil you use, and there is no stand-in to verify for each coil. It also optimizes the handle angle continuously instead of choosing from a fixed set of angles. The search on that head took 0.45 s on a consumer GPU, against 463 s for SimNIBS on a 64-core server.
 
 ## Cortical target and scalp candidates
 
 Use the Ernie data from [First simulation](../../start/first-simulation/). This example finds the gray matter surface beneath C3 and uses a 5 mm ROI around that point. The scalp candidate region has its own radius and spacing.
 
+<StudyFigure name="candidate-grid" alt="Seen from above, a disc of dots on the scalp around a central cross. The dots are shaded from light to dark by score. The best dot is circled, with an arrow showing the best handle direction. Labels mark radius_mm, spacing_mm, and a low to high score scale.">
+  `head.scalp_grid` places candidate centres within `radius_mm` of the point you give, `spacing_mm` apart. The search finds the best handle angle at each centre and keeps the best centre.
+</StudyFigure>
+
 ```python
 import numpy as np
-from cunibs import Coil, Subject, Target, adm, head, resolve_target
+from cunibs import Coil, Placement, Subject, Target, adm, head, resolve_target
 
 cap = head.read_subject_cap("m2m_ernie")
 coil = Coil.load("MagStim_D70")
@@ -45,8 +75,48 @@ with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
     print(f"Forward estimate of the same objective: {np.linalg.norm(mean_vector):.3f} V/m")
 ```
 
+For Ernie the script prints:
+
+```
+328 candidates, median spacing 1.71 mm
+Estimated target score: 1.300 V/m
+Best scalp centre (mm): [-62.54000352  13.71118623  67.33576454]
+Best handle point (mm): [-55.80076491  63.09161308  63.31629852]
+Forward estimate of the same objective: 1.300 V/m
+```
+
+The forward simulation confirms the estimated score.
+
+## Check the estimate on your head
+
+The estimated score of any pose should match a forward simulation of that pose. To check it at a sample of candidates, add this code inside the subject block. It points the handle of each sampled candidate toward Cz.
+
+```python
+    recip = adm.build_reciprocity(subject, coil, target, candidates, distance_mm=4.0)
+    poses = [Placement(center, cap["Cz"], distance_mm=4.0) for center in candidates.centers_mm[::50]]
+    estimates = np.linalg.norm(adm.evaluate(recip, coil, poses, didt=didt), axis=1)
+    for pose, estimate in zip(poses, estimates, strict=True):
+        raw = subject.simulate(coil, pose, didt=didt, recovery="raw", vectors=True)
+        forward = np.linalg.norm(target.weights.get() @ raw.E[target.elem_idx.get()])
+        print(f"estimate {estimate:.5f} V/m, forward simulation {forward:.5f} V/m")
+```
+
+For Ernie it prints:
+
+```
+estimate 0.96345 V/m, forward simulation 0.96359 V/m
+estimate 0.74094 V/m, forward simulation 0.74093 V/m
+estimate 0.96415 V/m, forward simulation 0.96422 V/m
+estimate 1.01381 V/m, forward simulation 1.01372 V/m
+estimate 0.88739 V/m, forward simulation 0.88748 V/m
+estimate 0.95660 V/m, forward simulation 0.95677 V/m
+estimate 0.96607 V/m, forward simulation 0.96620 V/m
+```
+
+The estimates agree with the forward simulations to within 0.02%, much less than the differences between candidates.
+
 :::note[How the score is calculated]
-For a magnitude target, ADM averages the raw electric field vectors over the ROI and then measures the length of the mean vector. Opposing directions can cancel in that average. A directional target uses the signed component of the mean vector along `Target(direction=...)`. Forward simulation with `record_rois` reports the mean of local field magnitudes.
+For a magnitude target, the search averages the raw electric field vectors over the ROI and then measures the length of the mean vector. Opposing directions can cancel in that average. A directional target uses the signed component of the mean vector along `Target(direction=...)`. Forward simulation with `record_rois` reports the mean of local field magnitudes.
 :::
 
 ## Spatial distribution of candidate scores
@@ -70,5 +140,9 @@ ax.set(xlabel="Patch axis 1 (mm)", ylabel="Patch axis 2 (mm)", aspect="equal")
 fig.colorbar(points, label="Target score (V/m)")
 fig.savefig("placement_search.png", dpi=180)
 ```
+
+<StudyFigure name="example-placement-search" alt="Scatter of scalp candidates in a 40 mm wide patch, coloured from light gray to dark orange by target score. The best centre is circled near the middle with an arrow for the handle direction.">
+  The search patch for Ernie. Scores are highest near the middle and fall toward the edge of the patch.
+</StudyFigure>
 
 The two patch axes are local to this plot. Record `best_center_mm` and `best_handle_mm` for comparisons across searches. See the [optimization API](../../reference/optimization/) for grid resolution and how to reuse a reciprocity field.

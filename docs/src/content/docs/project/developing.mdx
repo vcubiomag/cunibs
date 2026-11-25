@@ -42,3 +42,15 @@ pnpm dev
 ```
 
 Run `pnpm build` from `docs/` to check the production build.
+
+The figures are PNG pairs for the light and dark themes in `docs/src/assets/`.
+
+- `docs/scripts/draw_figures.py` draws the schematics.
+- `docs/scripts/paper_figures.py` builds figures from the data behind the manuscripts' figures. Rerun it after those are regenerated.
+- `docs/scripts/render_examples.py` runs every code example on the pages against the SimNIBS Ernie model, draws the example output figures, and prints what each example prints. Run it after any change to an example, and update the expected output on the pages if it changes. It needs the GPU, the cuNIBS environment with Matplotlib, and the extracted [SimNIBS example dataset](https://simnibs.github.io/simnibs/build/html/dataset.html).
+
+```bash
+uv run --no-project --with matplotlib --with numpy --with h5py python docs/scripts/draw_figures.py
+uv run --no-project --with matplotlib --with numpy python docs/scripts/paper_figures.py
+uv run --with matplotlib python docs/scripts/render_examples.py <folder containing m2m_ernie>
+```

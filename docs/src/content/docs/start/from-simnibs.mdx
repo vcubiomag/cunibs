@@ -1,0 +1,48 @@
+---
+title: Coming from SimNIBS
+description: How SimNIBS TMS concepts map to cuNIBS, which outputs correspond, and what has no counterpart.
+---
+
+cuNIBS reads the head models SimNIBS builds, uses the same conductivities and coil models, and solves the same finite-element problem. On the same mesh and placement, the two codes' element fields agree closely. The difference is in how you drive them: cuNIBS is a Python library that keeps a head model on the GPU and solves many placements on it, rather than a session that writes one output mesh per simulation.
+
+## Concepts
+
+| SimNIBS | cuNIBS |
+| --- | --- |
+| `SESSION` with `subpath` | `Subject.from_mesh("m2m_subject/subject.msh")` |
+| `TMSLIST.fnamecoil` | `Coil.load(name_or_path)`. The 25 bundled models are the Drakaki et al. coils that SimNIBS ships in `Drakaki_BrainStim_2022`. |
+| `POSITION.centre` | `Placement.center_mm`, as coordinates. Read EEG labels with [`read_subject_cap`](../../inputs/coordinates/#eeg-landmarks). |
+| `POSITION.pos_ydir` | `Placement.handle_mm`. Both set the direction of the coil's y axis. |
+| `POSITION.distance` | `Placement.distance_mm`. Both default to 4 mm. |
+| `POSITION.didt` | `didt=` on `simulate`, in A/s. Both default to 1e6. |
+| `POSITION.matsimnibs` | `result.transform`, the same 4 × 4 coil-to-head matrix with translation in mm. |
+| One `POSITION` per simulation | A list of placements passed to `iter_simulate`. |
+| `run_simnibs` writing a `.msh` | `simulate` returning a `FieldResult`. Save it with `result.save("out.h5")`. |
+| `TMSoptimize` with the ADM method | [`adm.optimize`](../../guides/optimize-placement/). It maximizes the same objective but evaluates it at the coil's own dipoles, so it can select a different pose. |
+| Uncertainty quantification with generalized polynomial chaos | [`simulate_conductivity_uq`](../../guides/conductivity-uncertainty/), with Monte Carlo draws. |
+
+`result.transform` is the matrix SimNIBS calls `matsimnibs`. To reproduce a cuNIBS placement in SimNIBS exactly, pass it as `pos.matsimnibs` rather than recomputing the position from `centre` and `pos_ydir`, because the two codes project the centre onto the scalp independently.
+
+## Fields and recovery
+
+SimNIBS writes the element field to the output mesh and interpolates it for surface overlays. cuNIBS chooses one of four [recovery modes](../../concepts/field-recovery/) for every output.
+
+| SimNIBS output | cuNIBS equivalent |
+| --- | --- |
+| Element data `E` and `magnE` in the output mesh | `recovery="raw"` with `vectors=True` or `magnitude=True` |
+| Surface and volume overlays cropped to one tissue | `recovery="spr_tissue"` |
+| Continuous interpolation across tissues | `recovery="spr_global"` |
+
+The cuNIBS default, `"harmonic"`, has no SimNIBS counterpart, and its peaks differ from the SimNIBS interpolated outputs. [Which outputs depend on it](../../concepts/field-recovery/#which-outputs-depend-on-it) describes what changes. When you compare a cuNIBS result with a SimNIBS result, use the matching mode.
+
+## Arrays and units
+
+- cuNIBS reorders nodes and tetrahedra for speed. Convert with `subject.element_order` and `subject.node_order` before combining a field with SimNIBS arrays. See [mesh and field array order](../../results/save-and-reuse/#mesh-and-field-array-order).
+- Field arrays cover tetrahedra only, not the surface triangles that a SimNIBS mesh also stores.
+- Volumes and focality are in m³. Positions are in mm. See [units](../../inputs/coordinates/#units).
+
+## What has no counterpart
+
+- Custom or anisotropic conductivities in a forward simulation, transcranial electrical stimulation, and `.tcd` coils. See [Assumptions and limitations](../../concepts/limitations/).
+- MNI coordinate transforms. Map MNI points to the subject with SimNIBS's `mni2subject_coords` and pass the result to cuNIBS.
+- NIfTI and middle-gray-matter surface outputs. Retain the field with `magnitude=True` or `nodal=True` and map it with your own tools.

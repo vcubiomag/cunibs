@@ -3,11 +3,17 @@ title: Compare coil placements
 description: Electric field comparisons across coil orientations on the same head model.
 ---
 
+import StudyFigure from '../../../components/StudyFigure.astro';
+
 How does the field change when the coil rotates about the same scalp point? To isolate orientation, hold the coil model, position, gap, and current slope fixed. This example compares the gray matter peak and 99th percentile across six orientations on the Ernie head model from [First simulation](../../start/first-simulation/).
 
 ## Orientation sweep
 
 Use the direction from C3 toward Cz as the zero angle. Project that direction into the tangent plane at C3, then rotate it about the local scalp normal. Pass the resulting placements to `iter_simulate`, which reuses the solver setup and yields one result per angle.
+
+<StudyFigure name="handle-angles" alt="A disc seen from outside the head with C3 at its centre. An arrow labelled 0 degrees points toward Cz, and five more arrows at 30 to 150 degrees fan clockwise from it.">
+  Handle directions in the sweep, seen from outside the head. Each angle rotates the direction toward Cz about the scalp normal at C3.
+</StudyFigure>
 
 ```python
 import csv
@@ -64,5 +70,9 @@ ax.set(xlabel="Handle angle from Cz direction (degrees)", ylabel="Gray matter fi
 ax.legend()
 fig.savefig("angle_sweep.png", dpi=180)
 ```
+
+<StudyFigure name="example-angle-sweep" alt="Line plot of gray matter field against handle angle. The peak rises from about 1.44 V/m at 0 degrees to about 1.76 V/m at 90 and 120 degrees. The 99th percentile stays near 0.82 V/m at every angle.">
+  The plot for Ernie at C3. The peak depends on orientation much more than the 99th percentile does.
+</StudyFigure>
 
 For dense sweeps, consume results as they arrive and retain only what you need. If you plan several hundred placements on one head, see [sweep setup and reproducibility](../../reference/methods-and-reproducibility/#placement-sweeps). If your study compares a particular cortical region, record the same region across all placements using [regional measurements](../region-and-depth/).

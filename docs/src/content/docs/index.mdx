@@ -8,10 +8,14 @@ import ResearchFigure from '../../components/ResearchFigure.astro';
 
 cuNIBS computes the electric field induced by transcranial magnetic stimulation (TMS) in an individual head model. It solves the finite-element problem on an NVIDIA GPU and reuses the solver setup across coil placements. This supports placement comparisons, cohort studies, conductivity uncertainty analysis, and searches for placements that maximize the field at a cortical target.
 
+cuNIBS reads SimNIBS head models and solves the same model as SimNIBS. Use it when a study needs many simulations on each head: hundreds of placements, many conductivity draws, or a placement search. For models cuNIBS does not support, such as electrical stimulation or anisotropic conductivity, use SimNIBS. See [Assumptions and limitations](./concepts/limitations/).
+
 <CardGrid>
   <LinkCard title="Installation" href="./start/installation/" />
   <LinkCard title="First simulation" href="./start/first-simulation/" />
-  <LinkCard title="Compare coil placements" href="./guides/compare-placements/" />
+  <LinkCard title="Coming from SimNIBS" href="./start/from-simnibs/" />
+  <LinkCard title="How cuNIBS computes the field" href="./concepts/how-it-works/" />
+  <LinkCard title="Field recovery" href="./concepts/field-recovery/" />
   <LinkCard title="Python API" href="./reference/simulation/" />
 </CardGrid>
 

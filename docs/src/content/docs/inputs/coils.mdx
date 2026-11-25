@@ -31,3 +31,17 @@ print(coil.metadata)
 ## Coil current slope
 
 The simulation uses the `didt` you pass in A/s. For example, 1 A/µs is 1,000,000 A/s. The signed field vector scales with `didt`, and field magnitude scales with its absolute value. `coil.didt_max` is model metadata when available. It does not set the simulation value or enforce a limit. To compare coils at a common current slope, pass the same explicit `didt` to every run.
+
+## Field at a stimulator setting
+
+Each bundled model records the stimulator it was measured with in `coil.metadata["stimulator"]` and that stimulator's rated peak current slope in `coil.didt_max`, in A/s. If the slope scales in proportion to the output setting, the slope at a setting of p percent is p/100 × `didt_max`. Check that assumption in your stimulator's documentation.
+
+```python
+from cunibs import Coil
+
+coil = Coil.load("MagVenture_C-B70")
+print(coil.metadata["stimulator"], f"{coil.didt_max / 1e6:.1f} A/µs at maximum output")
+didt = 0.60 * coil.didt_max
+```
+
+Because the field scales linearly with `didt`, you can also simulate once at 1e6 A/s and multiply the field by the slope in A/µs. Some stimulators, including MagVenture devices, display the realized slope in A/µs after each pulse. When you have that reading, pass it times 1e6 as `didt`. It reflects the coil and stimulator actually used. `didt_max` does not apply to a coil driven by a different stimulator.

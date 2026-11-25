@@ -17,9 +17,11 @@ import StudyFigure from '../../../components/StudyFigure.astro';
 | `summary["distribution"]` | Volume-weighted mean, standard deviation, and percentiles 50, 95, 99, and 99.9, in V/m. |
 | `focality(0.5)` | Tissue volume with a field magnitude at or above half the volume-weighted 99.9th percentile, in m³. Multiply by one million for cm³. |
 
+Every value in the summary depends on the [recovery mode](../../concepts/field-recovery/). The peak and its location depend on it most, and the distribution and centre of gravity least. Report the mode with the values.
+
 The default summary includes focality at 50% and 75%. Focality is a volume defined by a relative field threshold. To compare volumes above a fixed level in V/m, use `metrics.stimulated_volume` with the retained field, volumes, and a region mask.
 
-<StudyFigure kind="focality" alt="Illustrative distribution of electric field magnitude. The shaded region starts at half the 99.9th percentile and extends to the highest field value.">
+<StudyFigure name="focality" alt="Illustrative distribution of electric field magnitude. The shaded region starts at half the 99.9th percentile and extends to the highest field value.">
   The shaded area represents tissue at or above half the 99.9th-percentile field.
 </StudyFigure>
 
@@ -37,6 +39,6 @@ Pass one or more of these keyword arguments to `simulate` or `iter_simulate`.
 
 For example, pass `magnitude=True` to the [first simulation](../../start/first-simulation/) and use `result.summary_for("white_matter")` or `result.focality(0.6)`. Meshes without gray matter have `summary=None`. Use available tissues such as `summary_for("all")` with a retained magnitude on a phantom.
 
-`nodal_field` requires a recovery mode such as the default `"harmonic"`. Tissue-specific modes can give one field value per tissue at a boundary node. Specify the tissue you want. Nodes outside that tissue return `NaN`.
+`nodal_field` requires a [recovery mode](../../concepts/field-recovery/) such as the default `"harmonic"`. Tissue-specific modes can give one field value per tissue at a boundary node. Specify the tissue you want. Nodes outside that tissue return `NaN`.
 
 See [save and reuse results](../save-and-reuse/) before combining field arrays with an atlas or another mesh representation.

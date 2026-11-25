@@ -1,0 +1,92 @@
+---
+title: Field recovery
+description: Choose how cuNIBS turns the finite-element solution into the field values it reports.
+---
+
+import StudyFigure from '../../../components/StudyFigure.astro';
+
+The `recovery` argument selects how cuNIBS computes the field values it reports. It applies to `simulate`, `iter_simulate`, and the conductivity uncertainty methods. Keep the default, `"harmonic"`, unless you need to match the output of another tool, and use the same mode for every result you compare.
+
+```python
+result = subject.simulate(coil, placement, didt=1.0e6, recovery="spr_tissue")
+print(result.recovery)
+```
+
+## Modes
+
+| Mode | Use it to |
+| --- | --- |
+| `"harmonic"` | Report cuNIBS results. This is the default. |
+| `"spr_tissue"` | Match SimNIBS surface and volume overlays, which are cropped to one tissue. |
+| `"spr_global"` | Match SimNIBS interpolation that is continuous across tissues. |
+| `"raw"` | Get the solver's element field with no post-processing, for example to compare with the [placement search](../../guides/optimize-placement/) score or another solver's element output. |
+
+## Why harmonic is the default
+
+The solver produces one field value per tetrahedron. Peaks, percentiles, and surface maps need values at points, so cuNIBS fits a smooth field around each node and evaluates it there. All three recovered modes do this. They differ in which elements and which quantity they fit.
+
+<StudyFigure name="recovery-points" alt="A smooth curve labelled exact field. Blue horizontal bars show one solver value per element. Orange dots at the element boundaries follow the curve closely.">
+  The solver gives one value per element. Recovery estimates values at the nodes.
+</StudyFigure>
+
+Inside one tissue, the modes agree closely. They differ at boundaries between tissues, where the part of the field perpendicular to the boundary jumps. In gray matter next to CSF it is about six times larger than on the CSF side, because CSF conducts about six times better. A node on that boundary needs a separate value for each tissue.
+
+<StudyFigure name="recovery-interface" alt="Three panels, one per mode, each showing the field normal to a gray matter and CSF boundary as a dashed exact line that drops sharply at the boundary. spr_global draws one line through a single blended value at the boundary, with large shaded errors in the elements on both sides. spr_tissue matches both sides except a small error at the last gray matter node. harmonic matches the exact field on both sides." wide>
+  What each mode reports across a boundary, drawn as the values at the nodes joined by straight lines. Shading is the difference from the exact field.
+</StudyFigure>
+
+- `spr_global` fits the field over all elements around a node, regardless of tissue, so it stores one value at a boundary node. That value is wrong for both tissues, and the error reaches into the neighbouring elements on both sides. Gray matter is only a few elements thick, so this affects much of the cortex.
+- `spr_tissue` fits within one tissue, so it keeps a value for each side. At a boundary node too few elements of one tissue remain for a reliable fit, and it reports their average instead.
+- `harmonic` fits the electric potential within one tissue, using only functions that satisfy the equation the potential obeys inside a uniform tissue. That keeps the fit reliable at boundary nodes, so both sides are fitted, not averaged. The coil's own contribution is added exactly.
+
+A finer mesh does not remove the `spr_global` error, because one value per node cannot represent a jump at any element size. The figure shows the error at a curved tissue boundary in a test problem with a known exact field.
+
+<StudyFigure name="recovery-convergence" alt="Error at the boundary against element size on log axes, with finer meshes to the right. spr_global stays near 30% at every size. spr_tissue falls to about 2%. harmonic falls fastest, to about 0.3%.">
+  Error at a curved boundary as the mesh is refined. Only the per-tissue modes improve, and `harmonic` improves fastest.
+</StudyFigure>
+
+## Which outputs depend on it
+
+The peak magnitude and the peak location depend most on the recovery mode. High percentiles, ROI means, and the centre of gravity change much less. When you compare with a result computed in another tool, prefer those measures over the peak.
+
+To see how much the mode matters for your placement, run it with each mode:
+
+```python
+import numpy as np
+
+reference = None
+for mode in ("harmonic", "spr_tissue", "spr_global", "raw"):
+    result = subject.simulate(coil, placement, didt=1.0e6, recovery=mode)
+    peak_at = result.peak_location_mm()
+    if reference is None:
+        reference = peak_at
+    shift = np.linalg.norm(peak_at - reference)
+    p99 = result.summary["distribution"]["p99"]
+    print(f"{mode:>10}: peak {result.peak_magnE():.3f} V/m, {shift:4.1f} mm from the "
+          f"harmonic peak, 99th percentile {p99:.3f} V/m")
+```
+
+For the [first simulation](../../start/first-simulation/), Ernie with the coil over C3, it prints:
+
+```
+  harmonic: peak 1.444 V/m,  0.0 mm from the harmonic peak, 99th percentile 0.824 V/m
+spr_tissue: peak 1.410 V/m,  0.0 mm from the harmonic peak, 99th percentile 0.823 V/m
+spr_global: peak 1.469 V/m, 23.1 mm from the harmonic peak, 99th percentile 0.828 V/m
+       raw: peak 1.657 V/m, 42.6 mm from the harmonic peak, 99th percentile 0.832 V/m
+```
+
+`spr_global` and `raw` place the peak 2 to 4 cm from where `harmonic` places it, while the 99th percentile changes by less than 1%.
+
+## Per-element and per-node values
+
+`magnE`, `E`, the gray matter summary, and ROI means have one value per tetrahedron in every mode. For the recovered modes, cuNIBS evaluates the recovered field at the centre of each tetrahedron, using the values of the tetrahedron's own tissue. To keep the values at the nodes, pass `nodal=True` and read them with `result.nodal_field(region)`. A boundary node returns the value for the tissue you name.
+
+cuNIBS builds the operator for a mode the first time you use it on a subject and reuses it for later placements.
+
+## Limits
+
+`harmonic` relies on two properties of the TMS model that cuNIBS solves: the coil is outside the head, and each tissue has one isotropic conductivity. It does not apply to electrical stimulation through scalp electrodes or to anisotropic conductivity. Where three or more tissues meet, it is no more accurate than `spr_tissue`.
+
+## Reporting
+
+State the recovery mode whenever you report a peak value, a peak location, focality, or a surface map. Saved results record it as `result.recovery`. The method is described in the recovery paper listed under [Citation](../../project/citation/).

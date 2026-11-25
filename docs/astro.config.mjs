@@ -22,11 +22,16 @@ export default defineConfig({
 						{ label: 'Overview', link: '/' },
 						'start/installation',
 						'start/first-simulation',
+						'start/from-simnibs',
 					],
 				},
 				{
 					label: 'Inputs',
 					items: ['inputs/head-models', 'inputs/coils', 'inputs/coordinates'],
+				},
+				{
+					label: 'Concepts',
+					items: ['concepts/how-it-works', 'concepts/field-recovery', 'concepts/limitations'],
 				},
 				{
 					label: 'Guides',
@@ -43,6 +48,7 @@ export default defineConfig({
 					items: [
 						'results/interpret-results',
 						'results/save-and-reuse',
+						'results/troubleshooting',
 						{
 							label: 'Python API',
 							items: [
@@ -55,6 +61,7 @@ export default defineConfig({
 							],
 						},
 						'reference/methods-and-reproducibility',
+						'reference/glossary',
 					],
 				},
 				{ label: 'Project', items: ['project/developing', 'project/contact', 'project/citation'] },

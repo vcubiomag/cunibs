@@ -30,4 +30,4 @@ The placement solvers return the raw field unless you provide a prebuilt recover
 
 `ensure_recovery(ctx, mode, tissues=None)` builds or retrieves a `RecoveryOperator` for a recovered mode. For a raw solve, pass `recovery=None` to the low-level placement solver. `apply_recovery(op, n_tet, ...)` applies an existing operator and allocates its outputs. Pass element fields for the SPR modes, or nodal potential and coil vector-potential derivative for harmonic recovery. `outer_boundary_nodes` and `tissue_boundary_nodes` mark mesh nodes used by boundary-aware recovery.
 
-See [Methods and reproducibility](../methods-and-reproducibility/) for how the recovery modes differ.
+See [Field recovery](../../concepts/field-recovery/) for how the recovery modes differ.

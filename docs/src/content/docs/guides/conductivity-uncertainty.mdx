@@ -3,7 +3,19 @@ title: Conductivity uncertainty
 description: Monte Carlo analysis of tissue conductivity uncertainty at a fixed coil placement.
 ---
 
+import StudyFigure from '../../../components/StudyFigure.astro';
+
 Tissue conductivities are uncertain, and different conductivity values can change the predicted electric field. To estimate that effect at a fixed coil placement, specify a distribution for each tissue you want to vary. cuNIBS draws conductivity values from those distributions and solves the field for each draw. The example summarizes the resulting variation in a cortical region.
+
+## How the analysis works
+
+cuNIBS solves the full head model for every conductivity draw. It forms each draw's system from per-tissue parts built once per subject and reuses the subject's preconditioner, so a draw costs a few milliseconds on a consumer GPU and 500 draws take a few seconds.
+
+SimNIBS estimates conductivity uncertainty with generalized polynomial chaos (Saturnino et al.). It fits a smooth function of the conductivities to a few dozen full solves and then samples that function instead of the model. That works for outputs that change smoothly with conductivity, such as ROI means. It does not capture outputs that jump, such as the location of the peak, which moved to a different element within the draws for 30 of 40 subject and target pairs in the cuNIBS paper. Direct sampling makes no assumption about smoothness. Every draw is a full solve, so the distribution of any output is limited only by the number of draws.
+
+<StudyFigure name="uq-time" alt="Horizontal bars on a logarithmic time axis. cuNIBS, 500 draws: 3.6 seconds. SimNIBS polynomial chaos, 58 solves: about 14 minutes. SimNIBS, one solve per draw, 500 draws: about 2 hours.">
+  Time to estimate conductivity uncertainty for one placement on one workstation. The polynomial chaos time is for the 58 solves Saturnino et al. needed.
+</StudyFigure>
 
 ## Conductivity distributions
 
@@ -17,7 +29,7 @@ config = ConductivityUQConfig(
 )
 ```
 
-The coefficient of variation (CoV) is the standard deviation divided by the mean. A value of 0.15 specifies a standard deviation equal to 15% of the nominal conductivity for the default lognormal model. Choose values appropriate to your study.
+The coefficient of variation (CoV) is the standard deviation divided by the mean. A value of 0.15 specifies a standard deviation equal to 15% of the nominal conductivity for the default lognormal model. Choose values appropriate to your study. The built-in defaults are illustrative, and tissues are drawn independently of each other.
 
 This configuration varies the tissues named in `tissue_cov` independently. If you omit both `tissue_cov` and `perturbed_tags`, cuNIBS varies every tissue in the mesh. See [the uncertainty API](../../reference/uncertainty/) for the defaults and how to select tissues explicitly.
 
@@ -48,7 +60,19 @@ ax.set(xlabel="Mean cortical field magnitude (V/m)", ylabel="Conductivity draws"
 fig.savefig("conductivity_histogram.png", dpi=180)
 ```
 
-The interval describes the spread under the chosen conductivity model. Report the tissues, distribution, CoVs, seed, and sample count with the interval.
+For Ernie it prints `Median: 1.036 V/m, central 95% of draws: 1.025 to 1.051 V/m`.
+
+<StudyFigure name="example-uq-histogram" alt="Histogram of the mean cortical field over 500 conductivity draws, centred near 1.036 V/m, with the central 95% of draws shaded from about 1.025 to 1.051 V/m.">
+  Spread of the ROI mean over 500 conductivity draws for Ernie at C3, with the median and the central 95% of draws marked.
+</StudyFigure>
+
+The interval describes the spread under the chosen conductivity model. Report the tissues, distribution, CoVs, seed, and sample count with the interval. To check that the sample count is large enough, rerun with a different `seed` and compare the intervals. If they differ by more than you would report, increase `n_samples`.
+
+With `moments=True`, the result also holds a map of how much the field varies at each tetrahedron.
+
+<StudyFigure name="uq-maps" alt="Two circular maps of the cortex seen from the coil, each with a dashed circle marking the ROI. The left shows field magnitude, strongest in the centre. The right shows the coefficient of variation, mostly below 5% and higher toward the edge of the map.">
+  Gray matter near a coil at C3, seen from the coil. Left: field magnitude at the nominal conductivities. Right: `cov_magnE` from 500 draws with the default CoVs for every tissue.
+</StudyFigure>
 
 | Question | Output |
 | --- | --- |
