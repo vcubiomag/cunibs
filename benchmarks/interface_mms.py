@@ -88,7 +88,12 @@ def _ladder(geometry: str, jitter: float, ctx: _run.Context) -> dict:
     rows = [_rung(p, simnibs) for p in _exact.ladder(geometry, ctx.quick, jitter)]
     h = [r["h_mm"] for r in rows]
     orders = {
-        section: {m: _exact.order(h, [r[section][m] for r in rows]) for m in rows[0][section]}
+        # SimNIBS may have answered only some rungs so far.
+        section: {
+            m: _exact.order(h, [r[section][m] for r in rows])
+            for m in rows[0][section]
+            if all(m in r[section] for r in rows)
+        }
         for section in ("interface", "interior")
     }
     return {"rungs": rows, "orders": orders}

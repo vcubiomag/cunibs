@@ -133,8 +133,13 @@ def run(ctx: _run.Context) -> dict:
         "radii_mm": list(_exact.BALL_RADII_MM),
         "cross_check": _cross_check(ctx),
         "levels": rows,
+        # SimNIBS may have answered only some levels so far.
         "orders": {
-            region: {k: _exact.order(h, [r["rel_l2"][region][k] for r in rows]) for k in fields}
+            region: {
+                k: _exact.order(h, [r["rel_l2"][region][k] for r in rows])
+                for k in fields
+                if all(k in r["rel_l2"][region] for r in rows)
+            }
             for region, fields in rows[0]["rel_l2"].items()
         },
     }
