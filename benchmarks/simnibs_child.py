@@ -403,10 +403,13 @@ def op_throughput(p, a):
     of them together and each one's own phase timings. The .msh they read is written before the
     clock starts: a user already has it on disk.
     """
+    import resource
+
     from simnibs import mesh_io
 
     n = p["processes"]
-    threads = max(1, len(os.sched_getaffinity(0)) // n)
+    cores = len(os.sched_getaffinity(0))
+    threads = max(1, cores // n)
     env = os.environ | dict.fromkeys(THREAD_VARS, str(threads))
     with tempfile.TemporaryDirectory() as tmp:
         msh = str(Path(tmp) / "mesh.msh")
@@ -436,7 +439,10 @@ def op_throughput(p, a):
             with np.load(r) as f:
                 meta = json.loads(f["__response__"].tobytes())
             runs.append({"setup_s": meta["setup_s"], "placements_s": meta["placements_s"]})
-    return {"processes": n, "threads_per_process": threads, "wall_s": wall, "runs": runs}, {}
+    # Linux reports ru_maxrss in KiB, for the largest child waited on.
+    peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
+    meta = {"processes": n, "cores": cores, "threads_per_process": threads, "wall_s": wall}
+    return meta | {"peak_process_gib": peak, "runs": runs}, {}
 
 
 def host() -> dict:

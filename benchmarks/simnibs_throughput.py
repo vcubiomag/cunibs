@@ -1,12 +1,11 @@
-"""Subject-target pairs per hour on a whole CPU node running SimNIBS, against one GPU.
+"""Subject-target pairs per hour per CPU core for SimNIBS, against one GPU.
 
-Backs the cohort claim. A study over many subjects runs SimNIBS as independent processes on a
-cluster node, so for it the fair comparison is throughput, not one placement's latency. Each
-SimNIBS process does one subject's work from scratch: read the mesh, set up, and solve the four
-targets. The node runs 1 to 64 of them at once, its CPUs split evenly, under each solver, and the
-best is the node's throughput. At about 12 GB per process, 64 is as many as a 1 TB node holds.
-Run the SimNIBS side on an exclusive node, so that nothing else shares its CPUs or memory
-bandwidth.
+Backs the cohort claim. A study over many subjects runs SimNIBS as independent processes, so for
+it the fair comparison is throughput, not one placement's latency. Each SimNIBS process does one
+subject's work from scratch: read the mesh, set up, and solve the four targets. The allocation runs
+1 to 16 of them at once, its cores split evenly, under each solver. The best rate divided by the
+cores used is SimNIBS's throughput per core, reported with the peak memory of one process, so the
+cores and memory that match one GPU follow from it on any machine.
 
 The GPU does the same work on the same mesh (load, set up, recover and solve the four targets)
 several times in sequence, which is how a cohort runs on it. Solve cost follows the mesh size, so
@@ -22,7 +21,7 @@ import numpy as np
 from benchmarks import _data, _measure, _run
 from benchmarks._simnibs import mesh_arrays
 
-PROCESSES = (1, 4, 8, 16, 32, 64)
+PROCESSES = (1, 2, 4, 8, 16)
 SOLVERS = ("hypre", "pardiso")
 GPU_RUNS = 10
 
@@ -70,26 +69,39 @@ def run(ctx: _run.Context) -> dict | None:
                 + sum(map(sum, (p.values() for p in r["placements_s"])))
                 for r in meta["runs"]
             ]
+            pairs_per_hour = n * len(frames) * 3600 / meta["wall_s"]
             node.append(
                 {
                     "solver": solver,
                     "processes": n,
+                    "cores": meta["cores"],
                     "threads_per_process": meta["threads_per_process"],
                     "wall_s": meta["wall_s"],
                     "process_s_median": float(np.median(per_process)),
-                    "pairs_per_hour": n * len(frames) * 3600 / meta["wall_s"],
+                    "peak_process_gib": meta["peak_process_gib"],
+                    "pairs_per_hour": pairs_per_hour,
+                    "pairs_per_hour_per_core": pairs_per_hour / meta["cores"],
                 }
             )
     if not node:
         return None
 
-    best = max(node, key=lambda r: r["pairs_per_hour"])
+    best = max(node, key=lambda r: r["pairs_per_hour_per_core"])
     gpu = _gpu_pairs_per_hour(ctx, Coil.load(_data.COIL), path)
     return {
         "subject": sid,
         "simnibs_host": host,
-        "node": node,
-        "node_best": {k: best[k] for k in ("solver", "processes", "pairs_per_hour")},
+        "runs": node,
+        "simnibs_best": {
+            k: best[k]
+            for k in (
+                "solver",
+                "processes",
+                "cores",
+                "pairs_per_hour_per_core",
+                "peak_process_gib",
+            )
+        },
         "gpu": gpu,
-        "nodes_per_gpu": gpu["pairs_per_hour"] / best["pairs_per_hour"],
+        "cores_per_gpu": gpu["pairs_per_hour"] / best["pairs_per_hour_per_core"],
     }
