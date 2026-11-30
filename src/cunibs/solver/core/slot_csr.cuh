@@ -31,3 +31,55 @@ __device__ __forceinline__ int slot_column(const std::int16_t* __restrict__ cols
     if (c >= kSlotNearMin) return row + c;
     return ((c & kSlotHalfMask) << kSlotHalfBits) | (cols[j + 1] & kSlotHalfMask);
 }
+
+// The columns of the U slots j, j + stride, ... of one row, the slots at or past `end` left as the
+// row itself, read from cols less `off` (a staged copy starting at slot off). Every column load of
+// the round is issued before any is decoded, and a far pair's low half is a predicated load, not a
+// branch: a branch between the steps would hold each step's gather behind the one before it,
+// leaving a lane one load in flight where the bandwidth of a large GPU needs several.
+template <int U>
+__device__ __forceinline__ void slot_columns(const std::int16_t* __restrict__ cols, int row, int j,
+                                             int stride, int end, int (&col)[U], int (&c)[U],
+                                             int off = 0) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) c[u] = (j + u * stride < end) ? cols[j + u * stride - off] : 0;
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const bool far = c[u] < kSlotNearMin;
+        const int lo = far ? cols[j + u * stride + 1 - off] : 0;
+        col[u] = c[u] > kSlotNearMax
+                     ? row
+                     : (far ? (((c[u] & kSlotHalfMask) << kSlotHalfBits) | (lo & kSlotHalfMask))
+                            : row + c[u]);
+    }
+}
+
+template <int U>
+__device__ __forceinline__ void slot_columns(const std::int16_t* __restrict__ cols, int row, int j,
+                                             int stride, int end, int (&col)[U], int off = 0) {
+    int c[U];
+    slot_columns<U>(cols, row, j, stride, end, col, c, off);
+}
+
+// Whether this device's SMs hold at most 1536 resident threads (sm_75, sm_86/87/89, sm_120/121).
+// There the operator kernels run out of warps before bandwidth, and rounds of several slots per
+// lane, all of their loads in flight together, buy back the parallelism; an SM of 2048 threads
+// (sm_70/80/90/100) already has it, and the rounds' registers cost it occupancy instead.
+#if defined(__CUDA_ARCH__) &&                                               \
+    (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870 || \
+     __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
+constexpr bool kFewWarpsPerSm = true;
+#else
+constexpr bool kFewWarpsPerSm = false;
+#endif
+
+// Slots a lane takes per round of a row loop over (n, K) operands with TPR lanes a row, all of
+// their loads in flight together. A round keeps each lane's slots in the order the plain strided
+// loop takes them, so the sums do not change, and whether a kernel rounds never moves a result. A
+// wide-row level is L2-resident and its lanes walk several slots each, so rounding shortens the
+// chain of round trips everywhere; a narrow-row level rounds only on SMs short of warps. A wide K
+// already gathers K floats per slot, and its round would cost the registers the occupancy floors
+// leave.
+template <int K, int TPR>
+constexpr int kRoundSlots =
+    (kFewWarpsPerSm || TPR >= 16) ? ((K <= 2) ? 4 : (K == 4 ? 2 : 1)) : 1;

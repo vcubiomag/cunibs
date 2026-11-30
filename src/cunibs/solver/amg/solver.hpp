@@ -210,11 +210,13 @@ private:
     DeviceBuffer<int> row_ptr_;
     SlotCsr slots_;
     DeviceBuffer<double> values_;
-    // values_ in the fp32 difference form the CG iterates with (launch_diff_values).
+    // values_ in the fp32 difference form the CG iterates with (launch_diff_values), over iter_,
+    // which is slots_ less the diagonals that carry no row sum.
+    SlotCsr iter_;
     DeviceBuffer<float> values32_;
-    // Deflation of the constant vector (block_cg.cu): the rows where A 1 is nonzero, then Aw on them
-    // per column and 1/E per column. It holds either values_' state or one affine block's; the flag
-    // says which.
+    // Deflation of the constant vector (block_cg.cu): the rows where A 1 is nonzero, then Aw on
+    // them per column and 1/E per column. It holds either values_' state or one affine block's; the
+    // flag says which.
     int defl_n_ = 0;
     DeviceBuffer<int> defl_rows_;
     DeviceBuffer<double> defl_aw_;

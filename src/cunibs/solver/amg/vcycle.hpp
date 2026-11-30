@@ -41,6 +41,9 @@ public:
         // own shape (see choose_tpr). Never a function of k, so a placement's result does not
         // depend on the block width it was solved at.
         int tpr = 0;
+        // Whether the operator is stored and applied in the difference form (see vcycle.cu):
+        // a_ij (x_j - x_i) per off-diagonal, with a diagonal slot only where a row has a sum.
+        bool diff = false;
         // The level operator as a slot CSR (amg/slot_csr.hpp): row_ptr indexes slots.
         DeviceBuffer<int> row_ptr;
         DeviceBuffer<std::int16_t> cols;
@@ -55,6 +58,13 @@ public:
         DeviceBuffer<int> r_row_ptr;
         DeviceBuffer<int> r_col_idx;
         DeviceBuffer<float> r_values;
+        // The finest level's transfers, packed (see vcycle.cu): P's columns as a per-row base and
+        // 16-bit offsets, and P's and R's values in fp16, R's the same roundings as P's. Null,
+        // with the arrays above in use, where they are not.
+        DeviceBuffer<int> p_base;
+        DeviceBuffer<std::uint16_t> p_off;
+        DeviceBuffer<__half> p_half;
+        DeviceBuffer<__half> r_half;
         // (n, k) row-major work buffers, sized for block_k_.
         // The level's RHS, the restricted residual. Null at level 0, which reads the caller's b.
         DeviceBuffer<float> b;

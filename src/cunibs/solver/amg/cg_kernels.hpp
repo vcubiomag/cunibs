@@ -26,6 +26,12 @@ void launch_diff_values(int n_segs, const int* bounds, const std::int16_t* cols,
 // kMaxStageBlock columns.
 void launch_affine_spmv_block(int n, int k, const AffineSlots& op, const double* sigma,
                               const double* x, double* y, cudaStream_t stream);
+// Setup only. The difference-form operator (ptr, cols, vals) without the diagonal slots whose value
+// is zero, which add nothing: every row's but the deflation support's. out.ptr, out.cols and
+// out_vals are allocated here.
+void drop_empty_diagonals(int n, const int* ptr, const std::int16_t* cols, const float* vals,
+                          SlotCsr& out, DeviceBuffer<float>& out_vals, cudaStream_t stream);
+
 // The affine operator in difference form, vals being op's in launch_diff_values' form and sigma
 // fp32 [column][term].
 void launch_affine_diff_block(int n, int k, const AffineSlots& op, const float* vals,
@@ -61,13 +67,16 @@ void launch_bcg_deflate_start(int n, int k, Deflation defl, double* x, float* r,
 // converged is a k-wide 0/1 device mask the caller initialises and mark_converged rewrites each
 // iteration. A frozen column gets alpha = beta = 0, which leaves its x and r exactly where they
 // were.
-void launch_bcg_alpha(int k, const double* rz, const double* pap, const double* converged,
-                      double* alpha, double* neg_alpha, cudaStream_t stream);
-void launch_bcg_mark_converged(int k, const double* norm_sq, const double* ref_sq,
-                               const double* tolerance, double* converged, cudaStream_t stream);
-// r -= alpha Ap. norms_sums is 2k wide: |r|^2 per column, then sum(r).
+//
+// pap = p . Ap per column, then alpha = rz / pap and its negation.
+void launch_bcg_dot_alpha(int n, int k, const float* p, const float* ap, const double* rz,
+                          const double* converged, double* partials, double* pap, double* alpha,
+                          double* neg_alpha, cudaStream_t stream);
+// r -= alpha Ap. norms_sums is 2k wide: |r|^2 per column, then sum(r); converged is then marked
+// for the columns whose |r| is within tolerance of ref_sq's.
 void launch_bcg_update_r_norm(int n, int k, const double* neg_alpha, const float* ap, float* r,
-                              double* partials, double* norms_sums, cudaStream_t stream);
+                              double* partials, double* norms_sums, const double* ref_sq,
+                              const double* tolerance, double* converged, cudaStream_t stream);
 // The preconditioned residual is z = zf + shift per column; these write that shift and the
 // deflated r . z, and the init form also sets p0 = z0.
 void launch_bcg_dot_beta(int n, int k, const float* zf, const float* r, Deflation defl,

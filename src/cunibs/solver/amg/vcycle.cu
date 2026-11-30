@@ -4,6 +4,7 @@
 #include "amg/slot_csr.hpp"
 #include "core/device_math.cuh"
 #include "core/launch.cuh"
+#include "core/scan.cuh"
 #include "core/slot_csr.cuh"
 
 #include <cuda/cmath>
@@ -73,22 +74,56 @@ static_assert(std::ranges::all_of(kTprChoices,
 // TPR is a template argument so the strided loop and the shuffle tree fold. It is a property of
 // the level's operator and never of K, which is what keeps a placement's result identical at every
 // block width.
-template <int K, int TPR>
+// The term a slot adds: in the plain form v x_col; in the difference form (DIFF) v (x_col - x_row),
+// except for the diagonal slot, which only a row with a nonzero sum keeps, holding that sum.
+template <bool DIFF>
+__device__ __forceinline__ float slot_term(int raw, float v, float xc, float xr) {
+    if constexpr (DIFF) return v * ((raw == 0) ? xc : __fsub_rn(xc, xr));
+    return v * xc;
+}
+
+template <int K, int TPR, bool DIFF>
 __device__ __forceinline__ void row_spmv(int n, const int* __restrict__ row_ptr,
                                          const std::int16_t* __restrict__ cols,
                                          const __half* __restrict__ vals,
                                          const float* __restrict__ x, int row, int lane,
                                          cuda::std::array<float, K>& sum) {
+    constexpr int U = kRoundSlots<K, TPR>;
     sum = {};
     if (row < n) {
         const WidthView<const float, K> xv_rows(x, n);
+        cuda::std::array<float, K> xr{};
+        if constexpr (DIFF) load_row<K>(&xv_rows(row, 0), xr);
         const int row_e = row_ptr[row + 1];
-        for (int j = row_ptr[row] + lane; j < row_e; j += TPR) {
-            const float v = __half2float(vals[j]);
-            cuda::std::array<float, K> xv;
-            load_row<K>(&xv_rows(slot_column(cols, j, row), 0), xv);
+        if constexpr (U == 1) {
+            for (int j = row_ptr[row] + lane; j < row_e; j += TPR) {
+                const float v = __half2float(vals[j]);
+                const int raw = DIFF ? cols[j] : 0;
+                cuda::std::array<float, K> xv;
+                load_row<K>(&xv_rows(slot_column(cols, j, row), 0), xv);
 #pragma unroll
-            for (int c = 0; c < K; ++c) sum[c] += v * xv[c];
+                for (int c = 0; c < K; ++c) sum[c] += slot_term<DIFF>(raw, v, xv[c], xr[c]);
+            }
+        }
+        for (int j = row_ptr[row] + lane; U > 1 && j < row_e; j += U * TPR) {
+            int col[U], raw[U];
+            slot_columns<U>(cols, row, j, TPR, row_e, col, raw);
+            float v[U];
+            cuda::std::array<float, K> xv[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const bool in = j + u * TPR < row_e;
+                v[u] = in ? __half2float(vals[j + u * TPR]) : 0.0f;
+                if (in) load_row<K>(&xv_rows(col[u], 0), xv[u]);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (j + u * TPR < row_e) {
+#pragma unroll
+                    for (int c = 0; c < K; ++c)
+                        sum[c] += slot_term<DIFF>(raw[u], v[u], xv[u][c], xr[c]);
+                }
+            }
         }
     }
     warp_reduce_sum<TPR>(sum);
@@ -130,7 +165,7 @@ __global__ void __launch_bounds__(kBlock)
     if (i < n_total) x[i] = alpha * dinv[i / K] * b[i];
 }
 
-template <int K, int TPR>
+template <int K, int TPR, bool DIFF>
 __global__ void __launch_bounds__(kBlock)
     vc_residual_kernel(int n, const int* __restrict__ row_ptr,
                        const std::int16_t* __restrict__ cols, const __half* __restrict__ vals,
@@ -147,7 +182,7 @@ __global__ void __launch_bounds__(kBlock)
     };
     if (kHoistEpilogue<K> && owner) load_operands();
     cuda::std::array<float, K> sum;
-    row_spmv<K, TPR>(n, row_ptr, cols, vals, x, row, lane, sum);
+    row_spmv<K, TPR, DIFF>(n, row_ptr, cols, vals, x, row, lane, sum);
     if (owner) {
         if (!kHoistEpilogue<K>) load_operands();
         cuda::std::array<float, K> res;
@@ -172,10 +207,10 @@ static_assert(kBlock % kRestrictTpr == 0, "a block must hold a whole number of r
 // strided slice reduced in a fixed shuffle order, so the sum order is pinned by the sizes alone
 // and the apply stays deterministic. Threads past the last row still reach the shuffle with
 // zero accumulators, which is why the mask is the full warp.
-template <int K>
+template <int K, typename V>
 __global__ void __launch_bounds__(kBlock)
     vc_restrict_kernel(int n_coarse, const int* __restrict__ r_row_ptr,
-                       const int* __restrict__ r_col_idx, const float* __restrict__ r_vals,
+                       const int* __restrict__ r_col_idx, const V* __restrict__ r_vals,
                        const float* __restrict__ r_fine, float* __restrict__ b_coarse) {
     const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) / kRestrictTpr;
     const int lane = static_cast<int>(threadIdx.x) % kRestrictTpr;
@@ -184,7 +219,7 @@ __global__ void __launch_bounds__(kBlock)
         const auto fine = unsized<WidthView<const float, K>>(r_fine);
         const int row_e = r_row_ptr[row + 1];
         for (int j = r_row_ptr[row] + lane; j < row_e; j += kRestrictTpr) {
-            const float v = r_vals[j];
+            const float v = static_cast<float>(r_vals[j]);
             cuda::std::array<float, K> xv;
             load_row<K>(&fine(r_col_idx[j], 0), xv);
 #pragma unroll
@@ -198,22 +233,26 @@ __global__ void __launch_bounds__(kBlock)
 }
 
 // x_fine += P x_coarse, one thread per fine row. A smoothed P holds a handful of nonzeros per
-// row, one per aggregate that row's neighbourhood reaches.
-template <int K>
+// row, one per aggregate that row's neighbourhood reaches. PACKED reads the finest level's packed
+// P: column p_base[row] + p_off[j], value p_half[j].
+template <int K, bool PACKED>
 __global__ void __launch_bounds__(kBlock)
     vc_prolongate_kernel(int n, const int* __restrict__ p_row_ptr,
                          const int* __restrict__ p_col_idx, const float* __restrict__ p_vals,
-                         const float* __restrict__ x_coarse, float* __restrict__ x_fine) {
+                         const int* __restrict__ p_base, const std::uint16_t* __restrict__ p_off,
+                         const __half* __restrict__ p_half, const float* __restrict__ x_coarse,
+                         float* __restrict__ x_fine) {
     const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= n) return;
     const int row_e = p_row_ptr[row + 1];
     cuda::std::array<float, K> sum{};
     const auto coarse = unsized<WidthView<const float, K>>(x_coarse);
     const WidthView<float, K> fine(x_fine, n);
+    const int base = PACKED ? p_base[row] : 0;
     for (int j = p_row_ptr[row]; j < row_e; ++j) {
-        const float v = p_vals[j];
+        const float v = PACKED ? __half2float(p_half[j]) : p_vals[j];
         cuda::std::array<float, K> xv;
-        load_row<K>(&coarse(p_col_idx[j], 0), xv);
+        load_row<K>(&coarse(PACKED ? base + p_off[j] : p_col_idx[j], 0), xv);
 #pragma unroll
         for (int c = 0; c < K; ++c) sum[c] += v * xv[c];
     }
@@ -240,7 +279,7 @@ __global__ void __launch_bounds__(kBlock)
 //
 // The coefficients also cover the degenerate case (c_cur, 0, alpha), the first recurrence step
 // of a zero-initial-guess sweep, so this is the only smoother kernel there is.
-template <int K, int TPR>
+template <int K, int TPR, bool DIFF>
 __global__ void __launch_bounds__(kBlock)
     vc_cheby_step_kernel(int n, const int* __restrict__ row_ptr,
                          const std::int16_t* __restrict__ cols,
@@ -267,7 +306,7 @@ __global__ void __launch_bounds__(kBlock)
     };
     if (kHoistEpilogue<K> && owner) load_operands();
     cuda::std::array<float, K> sum;
-    row_spmv<K, TPR>(n, row_ptr, cols, vals, x_cur, row, lane, sum);
+    row_spmv<K, TPR, DIFF>(n, row_ptr, cols, vals, x_cur, row, lane, sum);
     if (owner) {
         if (!kHoistEpilogue<K>) load_operands();
         // Plain, not __restrict__: x_out is allowed to alias x_prev, and from the second step
@@ -289,7 +328,7 @@ __global__ void __launch_bounds__(kBlock)
 // neighbour's x1 on the fly from b and dinv, and x1 is never written and read back. The expression
 // is vc_jacobi_zero_kernel's, so the result is the same bit for bit. x1_out, when not null, still
 // receives x1, for a degree high enough that a later step needs it as x_prev.
-template <int K, int TPR>
+template <int K, int TPR, bool DIFF>
 __global__ void __launch_bounds__(kBlock)
     vc_cheby_first_kernel(int n, const int* __restrict__ row_ptr,
                           const std::int16_t* __restrict__ cols,
@@ -312,15 +351,49 @@ __global__ void __launch_bounds__(kBlock)
     if (kHoistEpilogue<K> && owner) load_operands();
     cuda::std::array<float, K> sum{};
     if (row < n) {
-        const int row_e = row_ptr[row + 1];
-        for (int j = row_ptr[row] + lane; j < row_e; j += TPR) {
-            const float v = __half2float(vals[j]);
-            const int col = slot_column(cols, j, row);
-            const float w = alpha0 * dinv[col];
-            cuda::std::array<float, K> bj;
-            load_row<K>(&bv(col, 0), bj);
+        constexpr int U = kRoundSlots<K, TPR>;
+        // This row's own x1, which the difference form subtracts from each neighbour's.
+        cuda::std::array<float, K> gr{};
+        if constexpr (DIFF) {
+            const float wr = alpha0 * dinv[row];
+            load_row<K>(&bv(row, 0), gr);
 #pragma unroll
-            for (int c = 0; c < K; ++c) sum[c] += v * (w * bj[c]);
+            for (int c = 0; c < K; ++c) gr[c] = wr * gr[c];
+        }
+        const int row_e = row_ptr[row + 1];
+        if constexpr (U == 1) {
+            for (int j = row_ptr[row] + lane; j < row_e; j += TPR) {
+                const float v = __half2float(vals[j]);
+                const int raw = DIFF ? cols[j] : 0;
+                const int col = slot_column(cols, j, row);
+                const float w = alpha0 * dinv[col];
+                cuda::std::array<float, K> bj;
+                load_row<K>(&bv(col, 0), bj);
+#pragma unroll
+                for (int c = 0; c < K; ++c) sum[c] += slot_term<DIFF>(raw, v, w * bj[c], gr[c]);
+            }
+        }
+        for (int j = row_ptr[row] + lane; U > 1 && j < row_e; j += U * TPR) {
+            int col[U], raw[U];
+            slot_columns<U>(cols, row, j, TPR, row_e, col, raw);
+            float v[U], dc[U];
+            cuda::std::array<float, K> bj[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const bool in = j + u * TPR < row_e;
+                v[u] = in ? __half2float(vals[j + u * TPR]) : 0.0f;
+                dc[u] = in ? dinv[col[u]] : 0.0f;
+                if (in) load_row<K>(&bv(col[u], 0), bj[u]);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (j + u * TPR < row_e) {
+                    const float w = alpha0 * dc[u];
+#pragma unroll
+                    for (int c = 0; c < K; ++c)
+                        sum[c] += slot_term<DIFF>(raw[u], v[u], w * bj[u][c], gr[c]);
+                }
+            }
         }
     }
     warp_reduce_sum<TPR>(sum);
@@ -384,33 +457,58 @@ void launch_jacobi_zero(const Level& l, const float* b, float alpha, float* x,
 // not something a caller can provoke.
 constexpr const char* kBadTpr = "V-cycle threads-per-row outside kTprChoices";
 
+// Calls f.template operator()<TPR, DIFF>() with the level's threads per row and operator form.
+template <typename F>
+void dispatch_level(const Level& l, F&& f) {
+    dispatch<kTprChoices>(l.tpr, kBadTpr, [&]<int TPR>() {
+        if (l.diff) {
+            f.template operator()<TPR, true>();
+        } else {
+            f.template operator()<TPR, false>();
+        }
+    });
+}
+
 template <int K>
 void launch_residual(const Level& l, const float* x, const float* b, float* r,
                      cudaStream_t stream) {
-    dispatch<kTprChoices>(l.tpr, kBadTpr, [&]<int TPR>() {
-        launch_threads(std::int64_t{l.n} * TPR, vc_residual_kernel<K, TPR>, stream, l.n,
+    dispatch_level(l, [&]<int TPR, bool DIFF>() {
+        launch_threads(std::int64_t{l.n} * TPR, vc_residual_kernel<K, TPR, DIFF>, stream, l.n,
                        l.row_ptr.get(), l.cols.get(), l.values.get(), l.row_scale.get(), x, b, r);
     });
 }
 
 template <int K>
 void launch_restrict(const Level& l, const float* r_fine, float* b_coarse, cudaStream_t stream) {
-    launch_threads(std::int64_t{l.n_coarse} * kRestrictTpr, vc_restrict_kernel<K>, stream,
-                   l.n_coarse, l.r_row_ptr.get(), l.r_col_idx.get(), l.r_values.get(), r_fine,
-                   b_coarse);
+    if (l.r_half) {
+        launch_threads(std::int64_t{l.n_coarse} * kRestrictTpr, vc_restrict_kernel<K, __half>,
+                       stream, l.n_coarse, l.r_row_ptr.get(), l.r_col_idx.get(), l.r_half.get(),
+                       r_fine, b_coarse);
+    } else {
+        launch_threads(std::int64_t{l.n_coarse} * kRestrictTpr, vc_restrict_kernel<K, float>,
+                       stream, l.n_coarse, l.r_row_ptr.get(), l.r_col_idx.get(),
+                       l.r_values.get(), r_fine, b_coarse);
+    }
 }
 
 template <int K>
 void launch_prolongate(const Level& l, const float* x_coarse, float* x_fine, cudaStream_t stream) {
-    launch_threads(l.n, vc_prolongate_kernel<K>, stream, l.n, l.p_row_ptr.get(), l.p_col_idx.get(),
-                   l.p_values.get(), x_coarse, x_fine);
+    if (l.p_half) {
+        launch_threads(l.n, vc_prolongate_kernel<K, true>, stream, l.n, l.p_row_ptr.get(),
+                       nullptr, nullptr, l.p_base.get(), l.p_off.get(), l.p_half.get(), x_coarse,
+                       x_fine);
+    } else {
+        launch_threads(l.n, vc_prolongate_kernel<K, false>, stream, l.n, l.p_row_ptr.get(),
+                       l.p_col_idx.get(), l.p_values.get(), nullptr, nullptr, nullptr, x_coarse,
+                       x_fine);
+    }
 }
 
 template <int K>
 void launch_cheby_step(const Level& l, const float* b, const float* x_cur, const float* x_prev,
                        float c_cur, float c_prev, float alpha, float* x_out, cudaStream_t stream) {
-    dispatch<kTprChoices>(l.tpr, kBadTpr, [&]<int TPR>() {
-        launch_threads(std::int64_t{l.n} * TPR, vc_cheby_step_kernel<K, TPR>, stream, l.n,
+    dispatch_level(l, [&]<int TPR, bool DIFF>() {
+        launch_threads(std::int64_t{l.n} * TPR, vc_cheby_step_kernel<K, TPR, DIFF>, stream, l.n,
                        l.row_ptr.get(), l.cols.get(), l.values.get(), l.row_scale.get(),
                        l.dinv.get(), b, x_cur, x_prev, c_cur, c_prev, alpha, x_out);
     });
@@ -419,8 +517,8 @@ void launch_cheby_step(const Level& l, const float* b, const float* x_cur, const
 template <int K>
 void launch_cheby_first(const Level& l, const float* b, float alpha0, float c_cur, float alpha,
                         float* x1_out, float* x_out, cudaStream_t stream) {
-    dispatch<kTprChoices>(l.tpr, kBadTpr, [&]<int TPR>() {
-        launch_threads(std::int64_t{l.n} * TPR, vc_cheby_first_kernel<K, TPR>, stream, l.n,
+    dispatch_level(l, [&]<int TPR, bool DIFF>() {
+        launch_threads(std::int64_t{l.n} * TPR, vc_cheby_first_kernel<K, TPR, DIFF>, stream, l.n,
                        l.row_ptr.get(), l.cols.get(), l.values.get(), l.row_scale.get(),
                        l.dinv.get(), b, alpha0, c_cur, alpha, x1_out, x_out);
     });
@@ -453,6 +551,104 @@ __global__ void __launch_bounds__(kBlock)
     for (int s = slot_ptr[row]; s < slot_ptr[row + 1]; ++s) {
         dst[s] = (cols[s] > kSlotNearMax) ? __float2half(0.0f) : __float2half(src[j++] * inv);
     }
+}
+
+// A row whose sum exceeds this fraction of its l1 norm keeps its diagonal in the difference form.
+// The level's values arrive in fp32, whose rounding leaves a zero-sum row a residue near 1e-7.
+constexpr float kDiffSupportTol = 1e-4f;
+
+// A level takes the difference form when at most this share of its rows carry a sum: the finest
+// level of a grounded conductivity operator, whose only such rows border the ground.
+constexpr int kDiffMaxSupportPerMille = 10;
+
+// Setup-only: each row's sum (in fp64) and whether it is a support row.
+__global__ void __launch_bounds__(kBlock)
+    vc_row_sums_kernel(int n, const int* __restrict__ row_ptr, const float* __restrict__ src,
+                       float* __restrict__ sum, int* __restrict__ support) {
+    const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= n) return;
+    double s = 0.0, a = 0.0;
+    for (int j = row_ptr[row]; j < row_ptr[row + 1]; ++j) {
+        s += src[j];
+        a += fabs(static_cast<double>(src[j]));
+    }
+    sum[row] = static_cast<float>(s);
+    support[row] = fabs(s) > kDiffSupportTol * a;
+}
+
+// Setup-only: slots per row once the diagonal of every non-support row is dropped.
+__global__ void __launch_bounds__(kBlock)
+    vc_diff_count_kernel(int n, const int* __restrict__ slot_ptr,
+                         const std::int16_t* __restrict__ cols, const int* __restrict__ support,
+                         int* __restrict__ counts) {
+    const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= n) return;
+    int c = 0;
+    for (int j = slot_ptr[row]; j < slot_ptr[row + 1]; ++j) c += cols[j] != 0 || support[row];
+    counts[row] = c;
+}
+
+// Setup-only: vc_pack_values_kernel's layout in the difference form. Off-diagonal slots keep
+// a_ij / scale; the diagonal slot holds the row sum / scale and is kept only on a support row.
+__global__ void __launch_bounds__(kBlock)
+    vc_pack_diff_kernel(int n, const int* __restrict__ row_ptr, const int* __restrict__ slot_ptr,
+                        const std::int16_t* __restrict__ cols, const float* __restrict__ src,
+                        const float* __restrict__ sum, const int* __restrict__ support,
+                        const int* __restrict__ out_ptr, std::int16_t* __restrict__ out_cols,
+                        __half* __restrict__ dst, float* __restrict__ row_scale) {
+    const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= n) return;
+    const int row_b = row_ptr[row];
+    const int row_e = row_ptr[row + 1];
+    float scale = 0.0f;
+    for (int j = row_b; j < row_e; ++j) scale = fmaxf(scale, fabsf(src[j]));
+    if (!(scale > 0.0f)) scale = 1.0f;
+    row_scale[row] = scale;
+    const float inv = 1.0f / scale;
+    int j = row_b;
+    int o = out_ptr[row];
+    for (int s = slot_ptr[row]; s < slot_ptr[row + 1]; ++s) {
+        const std::int16_t c = cols[s];
+        if (c > kSlotNearMax) {
+            out_cols[o] = c;
+            dst[o++] = __float2half(0.0f);
+            continue;
+        }
+        const float v = src[j++];
+        if (c == 0) {
+            if (!support[row]) continue;
+            out_cols[o] = c;
+            dst[o++] = __float2half(sum[row] * inv);
+            continue;
+        }
+        out_cols[o] = c;
+        dst[o++] = __float2half(v * inv);
+    }
+}
+
+// Setup-only: the finest level's P packed. A row's columns are sorted, so its first is its base,
+// and *wide is set if any row spans more than 16 bits of columns.
+__global__ void __launch_bounds__(kBlock)
+    vc_pack_p_kernel(int n, const int* __restrict__ ptr, const int* __restrict__ col,
+                     const float* __restrict__ val, int* __restrict__ base,
+                     std::uint16_t* __restrict__ off, __half* __restrict__ half,
+                     int* __restrict__ wide) {
+    const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (row >= n) return;
+    const int b = ptr[row] < ptr[row + 1] ? col[ptr[row]] : 0;
+    base[row] = b;
+    for (int j = ptr[row]; j < ptr[row + 1]; ++j) {
+        const int o = col[j] - b;
+        if (o > 0xffff) atomicOr(wide, 1);
+        off[j] = static_cast<std::uint16_t>(o);
+        half[j] = __float2half_rn(val[j]);
+    }
+}
+
+__global__ void __launch_bounds__(kBlock)
+    vc_round_half_kernel(int n, const float* __restrict__ src, __half* __restrict__ dst) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) dst[i] = __float2half_rn(src[i]);
 }
 
 constexpr const char* kBadK = "V-cycle block apply supports k in {1, 2, 4, 8}";
@@ -521,12 +717,40 @@ void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const
     lvl.n_coarse = n_coarse;
     lvl.tpr = choose_tpr(n_rows, nnz);
     SlotCsr slots = build_slot_csr(n_rows, row_ptr, col_idx, stream, "vcycle");
-    lvl.row_ptr = std::move(slots.ptr);
-    lvl.cols = std::move(slots.cols);
-    lvl.values = device_alloc<__half>(static_cast<std::size_t>(slots.n_slots), "level values");
     lvl.row_scale = device_alloc<float>(static_cast<std::size_t>(n_rows), "level row_scale");
-    launch_threads(n_rows, vc_pack_values_kernel, stream, n_rows, row_ptr, lvl.row_ptr.get(),
-                   lvl.cols.get(), values, lvl.values.get(), lvl.row_scale.get());
+    // A level whose rows almost all sum to zero runs in the difference form, which drops their
+    // diagonal slots and keeps the fp16 operator's rows summing to zero.
+    const ScratchBuffer<float> sums =
+        scratch_alloc<float>(static_cast<std::size_t>(n_rows), stream, "vcycle", "row sums");
+    const ScratchBuffer<int> support =
+        scratch_alloc<int>(static_cast<std::size_t>(n_rows) + 1, stream, "vcycle", "support");
+    launch_threads(n_rows, vc_row_sums_kernel, stream, n_rows, row_ptr, values, sums.get(),
+                   support.get());
+    const ScratchBuffer<int> support_ptr =
+        scratch_alloc<int>(static_cast<std::size_t>(n_rows) + 1, stream, "vcycle", "support ptr");
+    const int n_support = scan_counts(n_rows, support.get(), support_ptr.get(), stream, "vcycle");
+    lvl.diff = static_cast<std::int64_t>(n_support) * 1000 <=
+               static_cast<std::int64_t>(n_rows) * kDiffMaxSupportPerMille;
+    if (lvl.diff) {
+        const ScratchBuffer<int> counts =
+            scratch_alloc<int>(static_cast<std::size_t>(n_rows) + 1, stream, "vcycle", "counts");
+        launch_threads(n_rows, vc_diff_count_kernel, stream, n_rows, slots.ptr.get(),
+                       slots.cols.get(), support.get(), counts.get());
+        lvl.row_ptr =
+            device_alloc<int>(static_cast<std::size_t>(n_rows) + 1, "level row_ptr");
+        const int n_slots = scan_counts(n_rows, counts.get(), lvl.row_ptr.get(), stream, "vcycle");
+        lvl.cols = device_alloc<std::int16_t>(static_cast<std::size_t>(n_slots), "level cols");
+        lvl.values = device_alloc<__half>(static_cast<std::size_t>(n_slots), "level values");
+        launch_threads(n_rows, vc_pack_diff_kernel, stream, n_rows, row_ptr, slots.ptr.get(),
+                       slots.cols.get(), values, sums.get(), support.get(), lvl.row_ptr.get(),
+                       lvl.cols.get(), lvl.values.get(), lvl.row_scale.get());
+    } else {
+        lvl.row_ptr = std::move(slots.ptr);
+        lvl.cols = std::move(slots.cols);
+        lvl.values = device_alloc<__half>(static_cast<std::size_t>(slots.n_slots), "level values");
+        launch_threads(n_rows, vc_pack_values_kernel, stream, n_rows, row_ptr, lvl.row_ptr.get(),
+                       lvl.cols.get(), values, lvl.values.get(), lvl.row_scale.get());
+    }
     lvl.dinv = device_clone(dinv, static_cast<std::size_t>(n_rows), stream, "level dinv");
     lvl.p_row_ptr =
         device_clone(p_row_ptr, static_cast<std::size_t>(n_rows) + 1, stream, "level P ptr");
@@ -538,6 +762,34 @@ void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const
     lvl.r_col_idx =
         device_clone(r_col_idx, static_cast<std::size_t>(p_nnz), stream, "level R idx");
     lvl.r_values = device_clone(r_values, static_cast<std::size_t>(p_nnz), stream, "level R val");
+    // The finest level's transfers carry most of a cycle's transfer bytes, so they are packed:
+    // fp16 values, which P's entries span within the normal range, and P's columns as offsets.
+    // R's values round the same fp32 numbers P's do, so R stays P's exact transpose and the cycle
+    // symmetric. The coarser levels' transfers are small and hold entries below fp16's range.
+    if (levels_.empty()) {
+        const std::size_t pn = static_cast<std::size_t>(p_nnz);
+        lvl.p_base = device_alloc<int>(static_cast<std::size_t>(n_rows), "level P base");
+        lvl.p_off = device_alloc<std::uint16_t>(pn, "level P offsets");
+        lvl.p_half = device_alloc<__half>(pn, "level P half");
+        lvl.r_half = device_alloc<__half>(pn, "level R half");
+        const ScratchBuffer<int> wide = scratch_alloc<int>(1, stream, "vcycle", "P wide");
+        zero_async(wide.get(), 1, stream, "vcycle", "P wide");
+        launch_threads(n_rows, vc_pack_p_kernel, stream, n_rows, lvl.p_row_ptr.get(),
+                       lvl.p_col_idx.get(), lvl.p_values.get(), lvl.p_base.get(), lvl.p_off.get(),
+                       lvl.p_half.get(), wide.get());
+        launch_threads(p_nnz, vc_round_half_kernel, stream, p_nnz, lvl.r_values.get(),
+                       lvl.r_half.get());
+        if (read_back(wide.get(), stream, "vcycle", "P wide") != 0) {
+            lvl.p_base.reset();
+            lvl.p_off.reset();
+            lvl.p_half.reset();
+            lvl.r_half.reset();
+        } else {
+            lvl.p_col_idx.reset();
+            lvl.p_values.reset();
+            lvl.r_values.reset();
+        }
+    }
     sync_stream(stream, "vcycle", "level copies");
     levels_.push_back(std::move(lvl));
 }

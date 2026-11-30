@@ -8,6 +8,7 @@
 #include "amg/cg_kernels.hpp"
 #include "core/device_math.cuh"
 #include "core/launch.cuh"
+#include "core/scan.cuh"
 #include "core/slot_csr.cuh"
 
 #include <cub/device/device_select.cuh>
@@ -143,13 +144,40 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
         const WidthView<const float, K> xv(x, n);
         cuda::std::array<float, K> xr;
         load_row<K>(&xv(row, 0), xr);
+        // Rounds of U slots, every load of a round issued before any is used; each lane still
+        // takes its slots in order, so the sums are the plain strided loop's.
+        constexpr int U = kRoundSlots<K, kTpr>;
         const int row_e = row_ptr[row + 1];
-        for (int j = row_ptr[row] + lane; j < row_e; j += kTpr) {
-            const float v = vals[j];
-            cuda::std::array<float, K> xc;
-            load_row<K>(&xv(slot_column(cols, j, row), 0), xc);
+        if constexpr (U == 1) {
+            for (int j = row_ptr[row] + lane; j < row_e; j += kTpr) {
+                const float v = vals[j];
+                cuda::std::array<float, K> xc;
+                load_row<K>(&xv(slot_column(cols, j, row), 0), xc);
 #pragma unroll
-            for (int c = 0; c < K; ++c) sum[c] = diff_term(cols, j, v, xc[c], xr[c], sum[c]);
+                for (int c = 0; c < K; ++c) sum[c] = diff_term(cols, j, v, xc[c], xr[c], sum[c]);
+            }
+        }
+        for (int j = row_ptr[row] + lane; U > 1 && j < row_e; j += U * kTpr) {
+            int col[U], raw[U];
+            slot_columns<U>(cols, row, j, kTpr, row_e, col, raw);
+            float v[U];
+            cuda::std::array<float, K> xc[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const bool in = j + u * kTpr < row_e;
+                v[u] = in ? vals[j + u * kTpr] : 0.0f;
+                if (in) load_row<K>(&xv(col[u], 0), xc[u]);
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                if (j + u * kTpr < row_e) {
+#pragma unroll
+                    for (int c = 0; c < K; ++c) {
+                        const float d = (raw[u] == 0) ? xc[u][c] : __fsub_rn(xc[u][c], xr[c]);
+                        sum[c] = __fmaf_rn(v[u], d, sum[c]);
+                    }
+                }
+            }
         }
     }
     warp_reduce_sum<kTpr>(sum);
@@ -405,6 +433,55 @@ __global__ void bcg_reduce_kernel(const double* __restrict__ partials, int n_blo
     if (threadIdx.x == 0) out[c] = total;
 }
 
+// A column freezes at the iteration its own residual first meets tolerance, whatever the block's
+// other columns do. Both alpha and beta go to zero, which leaves x, r and rz untouched and pins p
+// at the preconditioned residual, so the column contributes nothing further and its answer is the
+// one it would have had solved on its own.
+//
+// Freezing on the device keeps the CG body replayable as a captured graph: the kernels are the
+// same every iteration and only the mask's contents change.
+__device__ __forceinline__ bool frozen(const double* __restrict__ converged, int c) {
+    return converged[c] != 0.0;
+}
+
+// bcg_reduce_kernel for p . Ap, with the step from it: alpha = rz / pap, rounded to fp32, the
+// precision the r update applies it in, so that x and r take the same step. A branch, because a
+// column frozen at an exactly zero residual has rz = pap = 0, and a quotient masked by
+// multiplication would be 0/0 * 0, a NaN in x.
+__global__ void bcg_reduce_alpha_kernel(const double* __restrict__ partials, int n_blocks,
+                                        const double* __restrict__ rz,
+                                        const double* __restrict__ converged,
+                                        double* __restrict__ pap, double* __restrict__ alpha,
+                                        double* __restrict__ neg_alpha) {
+    const int c = blockIdx.x;
+    const double total = bcg_reduce_column(partials, n_blocks, c);
+    if (threadIdx.x == 0) {
+        pap[c] = total;
+        const double a =
+            frozen(converged, c) ? 0.0 : static_cast<double>(static_cast<float>(rz[c] / total));
+        alpha[c] = a;
+        neg_alpha[c] = -a;
+    }
+}
+
+// bcg_reduce_kernel for |r|^2 (blocks [0, k)) and sum(r) (blocks [k, 2k)), marking each column
+// converged by the same expression the host stopping test uses. fp64 sqrt and divide are both
+// correctly rounded, so the two sides agree bit for bit on the same inputs; if they could disagree
+// by an ulp at the boundary, a column the device had frozen but the host still called unconverged
+// would stop improving and run the block to max_iters.
+__global__ void bcg_reduce_converged_kernel(const double* __restrict__ partials, int n_blocks,
+                                            int k, const double* __restrict__ ref_sq,
+                                            const double* __restrict__ tolerance,
+                                            double* __restrict__ out,
+                                            double* __restrict__ converged) {
+    const int c = blockIdx.x;
+    const double total = bcg_reduce_column(partials, n_blocks, c);
+    if (threadIdx.x == 0) {
+        out[c] = total;
+        if (c < k) converged[c] = (sqrt(total) / sqrt(ref_sq[c]) <= *tolerance) ? 1.0 : 0.0;
+    }
+}
+
 // A restart touches only the columns its mask marks; every other column's state stays as it was.
 __device__ __forceinline__ bool marked(const double* __restrict__ mask, int c) {
     return mask == nullptr || mask[c] != 0.0;
@@ -424,8 +501,8 @@ __global__ void bcg_reduce_masked_kernel(const double* __restrict__ partials, in
 //
 // Grounding one node of a pure-Neumann operator leaves the constant as a near-null mode that the
 // aggregation hierarchy does not capture. On a head mesh the preconditioned spectrum has a single
-// eigenvalue near 4e-3 against a bulk above 0.05, and its eigenvector is the constant everywhere but
-// at the ground.
+// eigenvalue near 4e-3 against a bulk above 0.05, and its eigenvector is the constant everywhere
+// but at the ground.
 //
 // The constant is what makes it nearly free. A w is a stiffness row sum, zero everywhere but at
 // the ground node's neighbours, so it is kept only on that support, and both corrections are
@@ -550,47 +627,6 @@ __device__ __forceinline__ double bcg_support_dot(int n_s, const int* __restrict
                  static_cast<double>(zf[static_cast<std::int64_t>(rows[t]) * k + c]);
     }
     return block_tree_sum(local, sdot);
-}
-
-// A column freezes at the iteration its own residual first meets tolerance, whatever the block's
-// other columns do. Both alpha and beta go to zero, which leaves x, r and rz untouched and pins p
-// at the preconditioned residual, so the column contributes nothing further and its answer is the
-// one it would have had solved on its own.
-//
-// Freezing on the device keeps the CG body replayable as a captured graph: the kernels are the
-// same every iteration and only the mask's contents change.
-__device__ __forceinline__ bool frozen(const double* __restrict__ converged, int c) {
-    return converged[c] != 0.0;
-}
-
-__global__ void bcg_mark_converged_kernel(int k, const double* __restrict__ norm_sq,
-                                          const double* __restrict__ ref_sq,
-                                          const double* __restrict__ tolerance,
-                                          double* __restrict__ converged) {
-    const int c = threadIdx.x;
-    if (c < k) {
-        // The same expression the host stopping test uses. fp64 sqrt and divide are both
-        // correctly rounded, so the two sides agree bit for bit on the same inputs. If they could
-        // disagree by an ulp at the boundary, a column the device had frozen but the host still
-        // called unconverged would stop improving and run the block to max_iters.
-        converged[c] = (sqrt(norm_sq[c]) / sqrt(ref_sq[c]) <= *tolerance) ? 1.0 : 0.0;
-    }
-}
-
-__global__ void bcg_alpha_kernel(int k, const double* __restrict__ rz,
-                                 const double* __restrict__ pap,
-                                 const double* __restrict__ converged, double* __restrict__ alpha,
-                                 double* __restrict__ neg_alpha) {
-    const int c = threadIdx.x;
-    if (c < k) {
-        // A branch, because a column frozen at an exactly zero residual has rz = pap = 0, and a
-        // quotient masked by multiplication would be 0/0 * 0, a NaN in x. Rounded to fp32, the
-        // precision the r update applies it in, so that x and r take the same step.
-        const double a =
-            frozen(converged, c) ? 0.0 : static_cast<double>(static_cast<float>(rz[c] / pap[c]));
-        alpha[c] = a;
-        neg_alpha[c] = -a;
-    }
 }
 
 // r -= alpha Ap, with |r|^2 and sum(r) from the same pass. x is not touched here: its
@@ -797,6 +833,39 @@ __global__ void bcg_residual_kernel(int n, const double* __restrict__ b,
     bcg_block_reduce_cols<K>(local, partials, n_blocks);
 }
 
+// A slot the iteration's operator can do without: a diagonal whose difference-form value, the row
+// sum, is zero.
+__device__ __forceinline__ bool empty_diagonal(const std::int16_t* __restrict__ cols,
+                                               const float* __restrict__ vals, int j) {
+    return cols[j] == 0 && vals[j] == 0.0f;
+}
+
+__global__ void drop_count_kernel(int n, const int* __restrict__ ptr,
+                                  const std::int16_t* __restrict__ cols,
+                                  const float* __restrict__ vals, int* __restrict__ counts) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int c = 0;
+    for (int j = ptr[i]; j < ptr[i + 1]; ++j) c += !empty_diagonal(cols, vals, j);
+    counts[i] = c;
+}
+
+__global__ void drop_fill_kernel(int n, const int* __restrict__ ptr,
+                                 const std::int16_t* __restrict__ cols,
+                                 const float* __restrict__ vals, const int* __restrict__ out_ptr,
+                                 std::int16_t* __restrict__ out_cols,
+                                 float* __restrict__ out_vals) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int o = out_ptr[i];
+    for (int j = ptr[i]; j < ptr[i + 1]; ++j) {
+        if (empty_diagonal(cols, vals, j)) continue;
+        out_cols[o] = cols[j];
+        out_vals[o] = vals[j];
+        ++o;
+    }
+}
+
 constexpr const char* kBadK = "block CG supports k in {1, 2, 4, 8}";
 
 }  // namespace
@@ -928,24 +997,25 @@ void launch_bcg_deflate_start(int n, int k, Deflation defl, double* x, float* r,
     bcg_reduce_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, rsum);
 }
 
-void launch_bcg_alpha(int k, const double* rz, const double* pap, const double* converged,
-                      double* alpha, double* neg_alpha, cudaStream_t stream) {
-    bcg_alpha_kernel<<<1, k, 0, stream>>>(k, rz, pap, converged, alpha, neg_alpha);
-}
-
-void launch_bcg_mark_converged(int k, const double* norm_sq, const double* ref_sq,
-                               const double* tolerance, double* converged, cudaStream_t stream) {
-    bcg_mark_converged_kernel<<<1, k, 0, stream>>>(k, norm_sq, ref_sq, tolerance, converged);
+void launch_bcg_dot_alpha(int n, int k, const float* p, const float* ap, const double* rz,
+                          const double* converged, double* partials, double* pap, double* alpha,
+                          double* neg_alpha, cudaStream_t stream) {
+    const int n_blocks = bcg_partials_blocks(n);
+    launch_partials<Fold::kDot>(n, k, p, ap, partials, n_blocks, stream);
+    bcg_reduce_alpha_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, rz, converged, pap,
+                                                      alpha, neg_alpha);
 }
 
 void launch_bcg_update_r_norm(int n, int k, const double* neg_alpha, const float* ap, float* r,
-                              double* partials, double* norms_sums, cudaStream_t stream) {
+                              double* partials, double* norms_sums, const double* ref_sq,
+                              const double* tolerance, double* converged, cudaStream_t stream) {
     const int n_blocks = bcg_partials_blocks(n);
     dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
         bcg_update_r_kernel<K>
             <<<n_blocks, kBlock, 0, stream>>>(n, neg_alpha, ap, r, partials, n_blocks);
     });
-    bcg_reduce_kernel<<<2 * k, kBlock, 0, stream>>>(partials, n_blocks, norms_sums);
+    bcg_reduce_converged_kernel<<<2 * k, kBlock, 0, stream>>>(partials, n_blocks, k, ref_sq,
+                                                             tolerance, norms_sums, converged);
 }
 
 void launch_bcg_dot_beta(int n, int k, const float* zf, const float* r, Deflation defl,
@@ -995,4 +1065,19 @@ void launch_bcg_residual(int n, int k, const double* b, const double* ap, const 
             <<<n_blocks, kBlock, 0, stream>>>(n, b, ap, write, r, partials, n_blocks);
     });
     bcg_reduce_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, norms);
+}
+
+void drop_empty_diagonals(int n, const int* ptr, const std::int16_t* cols, const float* vals,
+                          SlotCsr& out, DeviceBuffer<float>& out_vals, cudaStream_t stream) {
+    out.ptr = device_alloc<int>(static_cast<std::size_t>(n) + 1, "solver", "iteration ptr");
+    const ScratchBuffer<int> counts =
+        scratch_alloc<int>(static_cast<std::size_t>(n) + 1, stream, "solver", "iteration counts");
+    launch_threads(n, drop_count_kernel, stream, n, ptr, cols, vals, counts.get());
+    out.n_slots = scan_counts(n, counts.get(), out.ptr.get(), stream, "solver");
+    out.cols = device_alloc<std::int16_t>(static_cast<std::size_t>(out.n_slots), "solver",
+                                          "iteration cols");
+    out_vals = device_alloc<float>(static_cast<std::size_t>(out.n_slots), "solver",
+                                   "iteration vals");
+    launch_threads(n, drop_fill_kernel, stream, n, ptr, cols, vals, out.ptr.get(), out.cols.get(),
+                   out_vals.get());
 }

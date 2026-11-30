@@ -67,9 +67,14 @@ PcgAmgSolver::PcgAmgSolver(int n, int nnz, const int* row_ptr, const int* col_id
     values_ = alloc<double>(static_cast<size_t>(slots_.n_slots), "values");
     launch_slot_scatter(n_, row_ptr_.get(), slots_.ptr.get(), slots_.cols.get(), values,
                         values_.get(), stream);
-    values32_ = alloc<float>(static_cast<size_t>(slots_.n_slots), "values32");
-    launch_diff_values(n_, slots_.ptr.get(), slots_.cols.get(), values_.get(), kSupportTol,
-                       values32_.get(), stream);
+    {
+        const ScratchBuffer<float> full =
+            scratch_alloc<float>(static_cast<size_t>(slots_.n_slots), stream, "solver", "values32");
+        launch_diff_values(n_, slots_.ptr.get(), slots_.cols.get(), values_.get(), kSupportTol,
+                           full.get(), stream);
+        drop_empty_diagonals(n_, slots_.ptr.get(), slots_.cols.get(), full.get(), iter_,
+                             values32_, stream);
+    }
 
     cudaStream_t solve_stream = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&solve_stream, cudaStreamNonBlocking), "solver",
@@ -172,7 +177,7 @@ void PcgAmgSolver::apply_operator(int k, const AffineTerms* terms, const float* 
         launch_affine_diff_block(n_, k, terms->slots_, terms->vals32_.get(),
                                  terms->sigma32_.get(), x, y, stream);
     } else {
-        launch_bcsrmv_diff_block(n_, k, slots_.ptr.get(), slots_.cols.get(), values32_.get(), x,
+        launch_bcsrmv_diff_block(n_, k, iter_.ptr.get(), iter_.cols.get(), values32_.get(), x,
                                  y, stream);
     }
 }
@@ -343,10 +348,10 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
 
     auto run_body = [&]() {
         apply_operator(k, terms, P, AP, s);
-        launch_bcg_dot(n_, k, P, AP, partials, d_pap, s);
-        launch_bcg_alpha(k, d_rz, d_pap, d_converged, d_alpha, d_neg_alpha, s);
-        launch_bcg_update_r_norm(n_, k, d_neg_alpha, AP, R, partials, d_norm, s);
-        launch_bcg_mark_converged(k, d_norm, d_ref_sq, d_tolerance, d_converged, s);
+        launch_bcg_dot_alpha(n_, k, P, AP, d_rz, d_converged, partials, d_pap, d_alpha,
+                             d_neg_alpha, s);
+        launch_bcg_update_r_norm(n_, k, d_neg_alpha, AP, R, partials, d_norm, d_ref_sq,
+                                 d_tolerance, d_converged, s);
         copy(h_norm, d_norm, k, s, "block:copy(norms)");
         preconditioner.apply_block(n_, k, R, ZF, s);
         launch_bcg_dot_beta(n_, k, ZF, R, defl, d_converged, d_rsum, partials, d_rz, d_beta,
