@@ -239,3 +239,55 @@ void launch_row_dot(const double* a, const double* s, double* out, int n, int p,
 std::int64_t sweep_seed_work_size(int n, int m, int k);
 void launch_sweep_seed(const float* q, const double* b, int n, int m, int k, double* work,
                        double* x0, cudaStream_t stream);
+
+// Reciprocity tree code (qtree.cu). Cells are (center xyz, half-width) boxes in mm; a leaf has
+// child_lo = -1 and owns points [pt_lo, pt_hi). Sources live in one record array rec: the n_src
+// point records, then order^3 equivalent records for each cell of more than order^3 points, at
+// that cell's slot (-1 for the others), each qtree_record_floats(n_dir) floats (position, then
+// n_dir weight vectors, zero-padded).
+
+int qtree_record_floats(int n_dir);
+
+// Equivalents of the cells listed in `cells`, all of one level and all with a slot; their
+// children's must be built.
+void launch_qtree_equiv(const int* cells, int n_cells, const float* box, const int* pt_lo,
+                        const int* pt_hi, const int* child_lo, const int* child_hi,
+                        const int* slot, int n_src, int order, int n_dir, float* rec,
+                        cudaStream_t stream);
+
+// Samples the tree field at the wanted nodes of graded lattices and stores it, rotated into the
+// lattices' frame, in q (nf floats a node), marking them sampled; clears need; returns how many.
+// A node is wanted when unsampled and a corner of a cell need marks by its lowest corner, or within
+// dilate nodes of one. Level l: lv[l] = (nx, ny, nz, node offset) (int64), lf[l] = (x0, y0, z0,
+// spacing) in the frame (origin, basis: world = origin + basis p), cut into blocks of
+// group_nodes a side, blk[l] = (nbx, nby, nbz, block offset). A block's wanted nodes are one group
+// of the traversal, so a node's value depends on its block alone. center is the tree's centre,
+// scale multiplies the field.
+std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, std::int64_t n_all,
+                                   const std::int64_t* lv, const double* lf,
+                                   const std::int64_t* blk, int n_levels, std::int64_t n_blocks,
+                                   int group_nodes, int dilate, const double* origin,
+                                   const double* basis, const double* center, const float* box,
+                                   const int* pt_lo, const int* pt_hi, const int* child_lo,
+                                   const int* child_hi, const int* slot, float theta, int n_src,
+                                   int order, const float* rec, int n_dir, double scale, float* q,
+                                   int nf, cudaStream_t stream);
+
+// The tree field at points (n, 3) (world mm), out (n, 3 n_dir) = scale * Q: each point grouped
+// with those of its set (set_id, below 2^15) in its cube of side group_mm about the tree's
+// centre, so that its value depends on that cube alone.
+void launch_qtree_at(const double* points, const double* group_mm, const std::int64_t* set_id,
+                     int n, const double* center, const float* box, const int* pt_lo,
+                     const int* pt_hi, const int* child_lo, const int* child_hi, const int* slot,
+                     float theta, int n_src, int order, const float* rec, int n_dir,
+                     double scale, float* out, cudaStream_t stream);
+
+// The tree's point records (see qtree_record_floats) of the adjoint weights of the potentials lam
+// (n_dir, n_nodes): record p is node order[p] at src[p] (fp32, 3 floats), with each set's 1/4 sum
+// of its elements' currents, computed once for every set and gathered over the node-to-corner CSR.
+// roi_slot (n_tet,) is each element's index into roi_alpha, or -1; dirs is (n_dir, 3).
+void launch_adjoint_records(const double* lam, int n_nodes, const int* tet_nodes, const float* g,
+                            const float* neg_vc, int n_tet, const int* roi_slot,
+                            const double* roi_alpha, const double* dirs, int n_dir,
+                            const int* ptr, const int* idx, const std::int64_t* order,
+                            const float* src, int n_src, float* rec, cudaStream_t stream);

@@ -57,6 +57,7 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/fem/raycast.cu
   src/cunibs/solver/fem/skin.cu
   src/cunibs/solver/fem/adm.cu
+  src/cunibs/solver/fem/qtree.cu
   src/cunibs/solver/fem/moments.cu
   src/cunibs/solver/fem/summary.cu
   src/cunibs/solver/fem/seed.cu
@@ -74,6 +75,10 @@ set_source_files_properties(src/cunibs/solver/coil/dadt.cu
 # a placement's frame would differ by an ulp between GPU models. The kernel runs once per placement.
 set_source_files_properties(src/cunibs/solver/coil/place.cu
   PROPERTIES COMPILE_OPTIONS "--fmad=false")
+# Squared distances in the tree code are never denormal, so flushing them costs nothing and spares
+# rsqrt its denormal rescaling, four instructions per source-point pair.
+set_source_files_properties(src/cunibs/solver/fem/qtree.cu
+  PROPERTIES COMPILE_OPTIONS "--ftz=true")
 
 if(MSVC)
   # solver.hpp and several kernels carry UTF-8 bytes; MSVC otherwise decodes the sources

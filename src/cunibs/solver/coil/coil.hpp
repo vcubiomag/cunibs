@@ -68,6 +68,83 @@ void launch_contact_pose(const double* params, int n_poses, const ContactFrame& 
                          int n_clusters, const float* points, double* frames, float* seat,
                          int* flags, cudaStream_t stream);
 
+// One level of a graded field lattice in the map frame: node (i, j, k) at
+// (x0, y0, z0) + step (i, j, k), inv = 1 / step, nodes numbered from node_off in C order.
+struct FieldLevel {
+    float x0;
+    float y0;
+    float z0;
+    float inv;
+    int nx;
+    int ny;
+    int nz;
+    int pad;
+    long long node_off;
+};
+
+// Everything a pose's seat and functional read: the contact map and its sparse table, the local
+// normals, the coil's contact clusters and dipoles (coil frame, mm and A m^2), and the graded
+// field lattices: q holds n_dir * 3 map-frame components per node, sampled marks the nodes that
+// hold them, and need receives the unsampled corners a pose would read.
+struct PoseArgs {
+    const float* height;
+    ContactMapGeom g;
+    // The map's sparse table, rmq_levels levels of (nx, ny).
+    const float* rmq;
+    int rmq_levels;
+    const float* nmap;
+    ContactMapGeom ng;
+    // Each cluster's box centre (and radius) and half-extents, its CSR into points.
+    const float4* clusters;
+    const float4* cl_ext;
+    const int* cl_ptr;
+    int n_clusters;
+    const float* points;
+    // Clusters grouped into superclusters, each its box, its CSR of clusters, and the index of
+    // its head-most point.
+    const float4* supers;
+    const float4* sup_ext;
+    const int* sup_ptr;
+    const int* sup_rep;
+    int n_supers;
+    const float* dip_pos;
+    const float* dip_mom;
+    int n_dip;
+    const FieldLevel* levels;
+    int n_levels;
+    float r0;
+    const float* q;
+    const unsigned char* sampled;
+    unsigned char* need;
+    double didt;
+};
+
+// Seats and functional (n_poses, n_dir) of poses (n_poses, 5); a pose reading an unsampled cell
+// gets flag 4. With mark, only the corners every pose needs are marked, and out is not written.
+void launch_contact_evaluate(const double* params, int n_poses, const PoseArgs& args,
+                             int n_dir, bool mark, const float* seat_in, double* out, float* seat,
+                             int* flags, cudaStream_t stream);
+
+// n_iter trust-region iterations in place from each start, every live start's 32 candidates
+// scored in one launch per iteration. x, step and model are (n_starts, 5), fx, iters, done,
+// flags and contact (n_starts,), cand (n_starts, 32, 5), score and cand_contact (n_starts, 32)
+// scratch; contact starts at -1 and carries each start's seating point between calls; step0
+// (5,) the first steps and fit (21, 31) the stencil's least-squares quadratic fit. A start is
+// done when its step falls below tol or it reaches max_iter; flag 4 means a pose read an unsampled
+// cell, which it marked: sample, clear done and flags, and call again to resume. A candidate whose
+// hotspot (hx, hy), turned by its handle angle, lies past window from the press axis is pulled
+// back to it.
+void launch_contact_refine(double* x, double* fx, double* step, double* model, int* iters,
+                           int* done, int* flags, double* cand, double* score, int* contact,
+                           int* cand_contact, int n_starts,
+                           const double* step0, const double* fit, const PoseArgs& args,
+                           int n_dir, bool magnitude, double cap, double window, double hx,
+                           double hy, double tol, double gain, int n_iter, int max_iter,
+                           cudaStream_t stream);
+
+// Floats per graded-field node for n_dir weight sets (3 n_dir, padded to whole float4s).
+int field_node_floats(int n_dir);
+
 // A uniform grid of scalp triangles: cells of side size from origin (world mm), n per axis.
 struct ScalpBins {
     double origin[3];

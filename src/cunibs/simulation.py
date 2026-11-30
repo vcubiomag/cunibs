@@ -56,6 +56,7 @@ from cunibs.fem.solve import spatial_order
 from cunibs.mesh import EEG_POSITIONS_GROUP, HeadMesh, load_mesh
 from cunibs.placement.pose import (
     DEFAULT_CLEARANCE_MM,
+    DEFAULT_MAX_TILT_DEG,
     CoilPose,
     Placement,
     read_request,
@@ -67,8 +68,9 @@ if TYPE_CHECKING:
     from typing import Self
 
     from cunibs._transfer import AsyncCopier
-    from cunibs.adm.target import ResolvedTarget
+    from cunibs.adm.target import ResolvedTarget, Target
     from cunibs.coil import Coil
+    from cunibs.placement.targeted import TargetedPlacement
     from cunibs.uq import (
         ConductivityUQConfig,
         ConductivityUQPrecompute,
@@ -369,6 +371,45 @@ class Subject:
             return np.zeros(0)
         out = pose_clearances(self.context, coil, np.stack([p.matrix for p in poses]))
         return float(out[0]) if single else out
+
+    def target(
+        self,
+        coil: Coil,
+        target: Target | ResolvedTarget | npt.ArrayLike,
+        *,
+        clearance_mm: float = DEFAULT_CLEARANCE_MM,
+        radius_mm: float = 25.0,
+        max_tilt_deg: float = DEFAULT_MAX_TILT_DEG,
+        didt: float = 1e6,
+        **search_options: Any,
+    ) -> TargetedPlacement:
+        """The pose resting on the scalp that induces the strongest field at ``target``.
+
+        ``target`` is a :class:`~cunibs.Target`, a resolved one, or a point in mm (the magnitude
+        of the field at the nearest gray-matter element). The search ranges over coil positions
+        whose hotspot lies within ``radius_mm`` of the scalp point nearest the target, every
+        handle angle, and tilts within ``max_tilt_deg`` of the scalp normal, with the coil
+        resting ``clearance_mm`` from the scalp. It grows the window when the best pose sits on
+        its rim. Every pose it can return rests on the head, so none intersects it.
+
+        The objective is linear in the field, so one adjoint solve scores every pose by
+        reciprocity, and the best is scored exactly. ``search_options`` go to
+        :func:`cunibs.placement.search.search_contact` (``max_radius_mm``, ``scan_step_mm``,
+        ``scan_angle_deg``, ``scan_tilt_deg``, ``n_starts``). Pass the result's ``pose`` to
+        :meth:`simulate` for the full field.
+        """
+        from cunibs.placement.targeted import target_coil
+
+        return target_coil(
+            self,
+            coil,
+            target,
+            clearance_mm=clearance_mm,
+            radius_mm=radius_mm,
+            max_tilt_deg=max_tilt_deg,
+            didt=didt,
+            **search_options,
+        )
 
     def _poses(self, coil: Coil, sites: Sequence[Placement | CoilPose]) -> list[CoilPose]:
         """Each request's pose: sites placed at rest, and poses as given, after one check of

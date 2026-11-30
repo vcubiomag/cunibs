@@ -15,6 +15,7 @@ from cunibs.coil import Coil, bundled_coils
 from cunibs.fem import RECOVERY_MODES, Recovery
 from cunibs.mesh import HeadMesh, MeshReport, load_mesh, validate_mesh
 from cunibs.placement import CoilIntersectsHeadWarning, CoilPose, Placement
+from cunibs.placement.targeted import TargetedPlacement
 from cunibs.simulation import FieldResult, Subject
 from cunibs.uq import ConductivityUQConfig, ConductivityUQResult, ConductivityUQSummary
 
@@ -36,6 +37,7 @@ __all__ = [
     "ResolvedTarget",
     "Subject",
     "Target",
+    "TargetedPlacement",
     "__version__",
     "adm",
     "bundled_coils",

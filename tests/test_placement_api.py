@@ -341,3 +341,25 @@ def test_reference_head_places_at_its_cap(reference_mesh_path):
             assert handle[0] < 0.0 and handle[1] < 0.0
             assert pose.clearance_mm >= 4.0 - 1e-3
             assert subject.clearance(coil, pose) == pytest.approx(pose.clearance_mm, abs=1e-5)
+
+
+@pytest.mark.gpu
+@pytest.mark.reference
+@pytest.mark.slow
+def test_target_returns_the_search_pose(reference_mesh_path):
+    from cunibs import Coil, Subject, Target
+    from cunibs.head import project_to_scalp
+
+    coil = Coil.load("MagVenture_C-B70")
+    with Subject.from_mesh(reference_mesh_path) as subject:
+        proj, inward = project_to_scalp(subject, subject.electrodes["C3"])
+        plan = subject.target(coil, Target(proj[0] + 20.0 * inward[0], radius_mm=10.0))
+        assert plan.pose.clearance_mm >= 4.0 - 1e-3
+        assert plan.pose.tilt_deg <= 20.0 + 1e-6
+        np.testing.assert_array_equal(plan.pose.matrix, plan.search.pose)
+        assert plan.objective == plan.search.objective
+        assert plan.objective == pytest.approx(float(np.linalg.norm(plan.E)))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            forward = subject.simulate(coil, plan.pose, recovery="raw")
+        assert forward.pose == plan.pose

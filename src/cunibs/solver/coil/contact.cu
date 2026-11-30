@@ -430,6 +430,505 @@ __global__ void __launch_bounds__(kBlock)
     m[15] = 1.0;
 }
 
+// The field lattice a dipole at lateral radius rho from the press axis reads: level l spans
+// rho < r0 (2^(l+1) - 1) at spacing step0 2^l, so the reciprocity field, which falls off away from
+// the target, is sampled finely only where it is large.
+__device__ __forceinline__ int field_level(float rho, float r0, int n_levels) {
+    const int l = static_cast<int>(floorf(log2f(1.0f + rho / r0)));
+    return min(max(l, 0), n_levels - 1);
+}
+
+constexpr int kUnsampled = 4;
+
+// A pose is scored by a team of kTeamWarps warps, a whole block: a fixed split, so a pose's
+// arithmetic does not depend on how many poses are scored with it. red is the block's shared
+// scratch for the team's reductions.
+constexpr int kTeamWarps = 4;
+constexpr int kTeam = kTeamWarps * kWarp;
+// A refinement scores few poses at a time, each on the critical path, so it gives each a larger
+// team.
+constexpr int kRefineTeamWarps = 8;
+constexpr int kRefineTeam = kRefineTeamWarps * kWarp;
+
+// Superclusters a team can open at once; the bundled coils have at most a few hundred.
+constexpr int kMaxSupers = 1024;
+
+template <int W>
+struct TeamScratch {
+    float h[W];
+    int arg[W];
+    double e[W][3];
+    int flags;
+    int n_open;
+    int open[kMaxSupers];
+};
+
+// The seat of a pose with axes (ax, ay, az) at (u, v): the largest map height less axial offset
+// over the contact points. Each supercluster's head-most point bounds it from below. Each
+// supercluster is then bounded from above by the map's maximum over its footprint, and only the
+// ones that could hold a higher point are opened: their clusters are bounded the same way and only
+// the clusters that could are read point by point, each warp taking its own superclusters with its
+// own running seat. A warp's running seat never exceeds the pose's, so every cluster that holds
+// the highest point is read, and the team's maximum is exact, whatever order the superclusters
+// passed in. A hint, a point near the top for this pose such as the one that seated a pose close
+// by, tightens the first bound so fewer clusters open; the seat does not depend on it. With arg the
+// point that seats the pose is written there.
+template <int W>
+__device__ __forceinline__ float pose_seat(const PoseArgs& A, float u, float v,
+                                           const float (&ax)[3], const float (&ay)[3],
+                                           const float (&az)[3], int& flags, TeamScratch<W>& red,
+                                           int hint = -1, int* arg = nullptr) {
+    const int lane = static_cast<int>(threadIdx.x % kWarp);
+    const int wt = static_cast<int>(threadIdx.x / kWarp);
+    auto place = [&](float cx, float cy, float cz, float (&w)[3]) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) w[i] = fmaf(cx, ax[i], fmaf(cy, ay[i], cz * az[i]));
+    };
+    auto exact = [&](int k) {
+        float w[3];
+        place(__ldg(A.points + 3 * k), __ldg(A.points + 3 * k + 1), __ldg(A.points + 3 * k + 2),
+              w);
+        return map_at(A.height, A.g, u + w[0], v + w[1], flags) - w[2];
+    };
+    // The highest of (value, point) pairs, the lower point on a tie.
+    auto take = [](float& h, int& at, float v, int k) {
+        if (v > h || (v == h && k < at)) {
+            h = v;
+            at = k;
+        }
+    };
+    auto warp_top = [&](float& h, int& at) {
+        for (int off = kWarp / 2; off > 0; off /= 2) {
+            const float oh = __shfl_xor_sync(kFullWarp, h, off);
+            const int oa = __shfl_xor_sync(kFullWarp, at, off);
+            take(h, at, oh, oa);
+        }
+    };
+    float h = -CUDART_INF_F;
+    int at = INT_MAX;
+    for (int k = threadIdx.x; k < A.n_supers; k += (W * kWarp)) {
+        const int r = __ldg(A.sup_rep + k);
+        take(h, at, exact(r), r);
+    }
+    if (threadIdx.x == 0 && hint >= 0) take(h, at, exact(hint), hint);
+    warp_top(h, at);
+    if (lane == 0) {
+        red.h[wt] = h;
+        red.arg[wt] = at;
+    }
+    if (threadIdx.x == 0) red.n_open = 0;
+    __syncthreads();
+    for (int w = 0; w < W; ++w) take(h, at, red.h[w], red.arg[w]);
+    for (int k = threadIdx.x; k < A.n_supers; k += (W * kWarp)) {
+        const float bound = box_bound(A.rmq, A.rmq_levels, A.g, u, v, ax, ay, az,
+                                      __ldg(A.supers + k), __ldg(A.sup_ext + k), flags);
+        if (bound > h) red.open[atomicAdd(&red.n_open, 1)] = k;
+    }
+    __syncthreads();
+    const int n_open = red.n_open;
+    for (int i = wt; i < n_open; i += W) {
+        const int sup = red.open[i];
+        const int c_lo = __ldg(A.sup_ptr + sup), c_hi = __ldg(A.sup_ptr + sup + 1);
+        for (int base = c_lo; base < c_hi; base += kWarp) {
+            const int k = base + lane;
+            float bound = -CUDART_INF_F;
+            if (k < c_hi) {
+                bound = box_bound(A.rmq, A.rmq_levels, A.g, u, v, ax, ay, az,
+                                  __ldg(A.clusters + k), __ldg(A.cl_ext + k), flags);
+            }
+            unsigned queue = __ballot_sync(kFullWarp, bound > h);
+            while (queue != 0u) {
+                const int src = __ffs(queue) - 1;
+                queue &= queue - 1u;
+                if (__shfl_sync(kFullWarp, bound, src) <= h) continue;
+                const int c = base + src;
+                const int lo = __ldg(A.cl_ptr + c), hi = __ldg(A.cl_ptr + c + 1);
+                float best = -CUDART_INF_F;
+                int best_at = INT_MAX;
+                for (int j = lo + lane; j < hi; j += kWarp) take(best, best_at, exact(j), j);
+                warp_top(best, best_at);
+                take(h, at, best, best_at);
+            }
+        }
+    }
+    __syncthreads();
+    if (lane == 0) {
+        red.h[wt] = h;
+        red.arg[wt] = at;
+    }
+    __syncthreads();
+    for (int w = 0; w < W; ++w) take(h, at, red.h[w], red.arg[w]);
+    if (arg != nullptr && threadIdx.x == 0) *arg = at;
+    __syncthreads();
+    return h;
+}
+
+// Floats per field node: its 3 D map-frame components, padded to whole float4s.
+template <int D>
+__host__ __device__ constexpr int node_floats() {
+    return (3 * D + 3) / 4 * 4;
+}
+
+// How a pose reads the field: only marking the corners it needs, reading with a check that each is
+// sampled (marking and flagging when one is not), or reading unchecked. Unsampled nodes hold NaN,
+// so an unchecked read of one shows in the result.
+enum class Read { Mark, Checked, Fast };
+
+// The target functional of a seated pose, didt sum_j m_j . Q_d(s_j), dipoles over the warp's
+// lanes, Q read trilinearly from the level lattices; the warp's sum ends in every lane.
+template <int D, Read MODE, int W>
+__device__ __forceinline__ void pose_functional(const PoseArgs& A, float u, float v, float h,
+                                const float (&ax)[3], const float (&ay)[3], const float (&az)[3],
+                                cuda::std::array<double, D>& e, int& flags, TeamScratch<W>& red) {
+    auto place = [&](float cx, float cy, float cz, float (&w)[3]) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) w[i] = fmaf(cx, ax[i], fmaf(cy, ay[i], cz * az[i]));
+    };
+    for (int d = 0; d < D; ++d) e[d] = 0.0;
+    for (int j = threadIdx.x; j < A.n_dip; j += (W * kWarp)) {
+        float w[3];
+        place(__ldg(A.dip_pos + 3 * j), __ldg(A.dip_pos + 3 * j + 1), __ldg(A.dip_pos + 3 * j + 2),
+              w);
+        const float x = u + w[0], y = v + w[1], z = h + w[2];
+        const FieldLevel L = A.levels[field_level(sqrtf(fmaf(x, x, y * y)), A.r0, A.n_levels)];
+        const float fx = (x - L.x0) * L.inv, fy = (y - L.y0) * L.inv, fz = (z - L.z0) * L.inv;
+        const float ix = floorf(fx), iy = floorf(fy), iz = floorf(fz);
+        if (!(ix >= 0.0f && iy >= 0.0f && iz >= 0.0f && ix < static_cast<float>(L.nx - 1) &&
+              iy < static_cast<float>(L.ny - 1) && iz < static_cast<float>(L.nz - 1))) {
+            flags |= kOffMap;
+            continue;
+        }
+        const std::int64_t sy = L.nz, sx = static_cast<std::int64_t>(L.ny) * L.nz;
+        const std::int64_t node = L.node_off + static_cast<std::int64_t>(ix) * sx +
+                                  static_cast<std::int64_t>(iy) * sy + static_cast<int>(iz);
+        // A cell is marked by its lowest corner alone; sampling takes the cell's other corners
+        // with it.
+        if constexpr (MODE == Read::Mark) {
+            A.need[node] = 1;
+            continue;
+        } else {
+            if constexpr (MODE == Read::Checked) {
+                bool ok = true;
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    ok = ok && __ldg(A.sampled + node + ((c >> 2) & 1) * sx +
+                                     ((c >> 1) & 1) * sy + (c & 1));
+                }
+                if (!ok) {
+                    A.need[node] = 1;
+                    flags |= kUnsampled;
+                    continue;
+                }
+            }
+            constexpr int NF = node_floats<D>();
+            const float tx = fx - ix, ty = fy - iy, tz = fz - iz;
+            float qv[3 * D] = {};
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int bx = (c >> 2) & 1, by = (c >> 1) & 1, bz = c & 1;
+                const float wgt =
+                    (bx ? tx : 1.0f - tx) * (by ? ty : 1.0f - ty) * (bz ? tz : 1.0f - tz);
+                const float4* val = reinterpret_cast<const float4*>(A.q) +
+                                    (node + bx * sx + by * sy + bz) * (NF / 4);
+                float r[NF];
+#pragma unroll
+                for (int t = 0; t < NF / 4; ++t) {
+                    const float4 x = __ldg(val + t);
+                    r[4 * t] = x.x;
+                    r[4 * t + 1] = x.y;
+                    r[4 * t + 2] = x.z;
+                    r[4 * t + 3] = x.w;
+                }
+#pragma unroll
+                for (int t = 0; t < 3 * D; ++t) qv[t] = fmaf(wgt, r[t], qv[t]);
+            }
+            float m[3];
+            place(__ldg(A.dip_mom + 3 * j), __ldg(A.dip_mom + 3 * j + 1),
+                  __ldg(A.dip_mom + 3 * j + 2), m);
+#pragma unroll
+            for (int d = 0; d < D; ++d) {
+                e[d] += static_cast<double>(m[0] * qv[3 * d] + m[1] * qv[3 * d + 1] +
+                                            m[2] * qv[3 * d + 2]);
+            }
+        }
+    }
+    // The team's sum, in a fixed order: each warp's by shuffles, then the warps' in order. Every
+    // thread ends with it.
+    if constexpr (MODE != Read::Mark) {
+        const int lane = static_cast<int>(threadIdx.x % kWarp);
+        const int wt = static_cast<int>(threadIdx.x / kWarp);
+        for (int d = 0; d < D; ++d) {
+            double x = e[d];
+            for (int off = kWarp / 2; off > 0; off /= 2) x += __shfl_xor_sync(kFullWarp, x, off);
+            if (lane == 0) red.e[wt][d] = x;
+        }
+        __syncthreads();
+        for (int d = 0; d < D; ++d) {
+            double x = 0.0;
+            for (int w = 0; w < W; ++w) x += red.e[w][d];
+            e[d] = A.didt * x;
+        }
+        __syncthreads();
+    }
+}
+
+// The team's flags, OR-ed, in every thread.
+template <int W>
+__device__ __forceinline__ int team_flags(int flags, TeamScratch<W>& red) {
+    for (int off = kWarp / 2; off > 0; off /= 2) flags |= __shfl_xor_sync(kFullWarp, flags, off);
+    if (threadIdx.x == 0) red.flags = 0;
+    __syncthreads();
+    if (threadIdx.x % kWarp == 0 && flags) atomicOr(&red.flags, flags);
+    __syncthreads();
+    const int f = red.flags;
+    __syncthreads();
+    return f;
+}
+
+template <int D>
+__device__ __forceinline__ double objective_of(const cuda::std::array<double, D>& e,
+                                               bool magnitude) {
+    if (!magnitude) return e[0];
+    double s = 0.0;
+    for (int d = 0; d < D; ++d) s += e[d] * e[d];
+    return sqrt(s);
+}
+
+// One team per pose: seat, then the functional, or with Read::Mark only the corners it needs.
+// With seat_in, the seats a previous pass found for the same poses are taken as they are.
+template <int D, Read MODE>
+__global__ void __launch_bounds__(kTeam, 4)
+    contact_evaluate_kernel(const double* __restrict__ params, int n_poses, PoseArgs A,
+                            const float* __restrict__ seat_in, double* __restrict__ out,
+                            float* __restrict__ seat, int* __restrict__ flags_out) {
+    __shared__ TeamScratch<kTeamWarps> red;
+    const int pose = static_cast<int>(blockIdx.x);
+    const double* p = params + static_cast<std::int64_t>(pose) * 5;
+    const float u = static_cast<float>(p[0]), v = static_cast<float>(p[1]);
+    int flags = 0;
+    float ax[3], ay[3], az[3];
+    pose_axes(u, v, static_cast<float>(p[2]), static_cast<float>(p[3]),
+              static_cast<float>(p[4]), A.nmap, A.ng, ax, ay, az, flags);
+    const float h = seat_in != nullptr ? seat_in[pose] : pose_seat(A, u, v, ax, ay, az, flags, red);
+    cuda::std::array<double, D> e;
+    pose_functional<D, MODE, kTeamWarps>(A, u, v, h, ax, ay, az, e, flags, red);
+    flags = team_flags(flags, red);
+    if (threadIdx.x == 0) {
+        if constexpr (MODE != Read::Mark) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) out[static_cast<std::int64_t>(pose) * D + d] = e[d];
+        }
+        seat[pose] = h;
+        flags_out[pose] = flags;
+    }
+}
+
+// A trust-region search per start, kRefineWarps candidates per iteration. Every iteration candidate
+// w scores the start's centre moved by stencil[w] steps (the centre, +-1 along each axis and the
+// (+,+) and (-,-) diagonal of each pair of axes), and the last warp the maximum of the quadratic
+// fitted to the previous stencil. fit (21, kStencil) maps stencil scores to the quadratic's
+// coefficients: constant, gradient, then the upper triangle of the Hessian (diagonal halved).
+// The start moves to the best point scored when it gains more than `gain` relative, and then grows
+// its steps if the model's point won at the trust region's edge, or sets them to twice the model's
+// move inside it; otherwise it halves them. It stops when the lateral step falls below tol times
+// its first value, or after max_iter. A pose that reads an unsampled cell marks it and ends the
+// search with flag 4, leaving the state to resume from once it is sampled.
+constexpr int kRefineWarps = 32;
+constexpr int kStencil = 31;
+constexpr int kCoef = 21;
+
+__device__ __forceinline__ void stencil_offset(int w, double (&o)[5]) {
+    for (int k = 0; k < 5; ++k) o[k] = 0.0;
+    if (w == 0) return;
+    if (w <= 10) {
+        o[(w - 1) / 2] = (w % 2) ? 1.0 : -1.0;
+        return;
+    }
+    // Pairs (i, j), i < j, in order; two diagonals each.
+    int q = (w - 11) / 2, i = 0;
+    while (q >= 4 - i) {
+        q -= 4 - i;
+        ++i;
+    }
+    const int j = i + 1 + q;
+    const double sgn = (w % 2) ? 1.0 : -1.0;
+    o[i] = sgn;
+    o[j] = sgn;
+}
+
+// The maximiser of g.x + x' H x / 2 when H is negative definite, clipped to the unit box, else
+// zero. A Cholesky of -H in place.
+__device__ void model_step(const double (&g)[5], double (&h)[5][5], double (&x)[5]) {
+    double l[5][5] = {};
+    for (int i = 0; i < 5; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            double s = -h[i][j];
+            for (int k = 0; k < j; ++k) s -= l[i][k] * l[j][k];
+            if (i == j) {
+                if (!(s > 0.0)) {
+                    for (int k = 0; k < 5; ++k) x[k] = 0.0;
+                    return;
+                }
+                l[i][i] = sqrt(s);
+            } else {
+                l[i][j] = s / l[j][j];
+            }
+        }
+    }
+    // -H x = g: L L' x = g.
+    double y[5];
+    for (int i = 0; i < 5; ++i) {
+        double s = g[i];
+        for (int k = 0; k < i; ++k) s -= l[i][k] * y[k];
+        y[i] = s / l[i][i];
+    }
+    for (int i = 4; i >= 0; --i) {
+        double s = y[i];
+        for (int k = i + 1; k < 5; ++k) s -= l[k][i] * x[k];
+        x[i] = fmin(1.0, fmax(-1.0, s / l[i][i]));
+    }
+}
+
+// The search's state per start lives in global memory: centre x, objective fx, steps, model
+// step, iteration count, a done flag, and each iteration's candidates and scores.
+struct RefineState {
+    double* x;
+    double* fx;
+    double* step;
+    double* model;
+    int* iters;
+    int* done;
+    int* flags;
+    double* cand;
+    double* score;
+    // The point that seated each start's pose and each candidate, -1 before the first.
+    int* contact;
+    int* cand_contact;
+};
+
+// The update a start makes from its scored stencil and the quadratic's coefficients: move to the
+// best score if it gains, and grow or shrink the trust region. One thread.
+__device__ __noinline__ void refine_update(const RefineState& S, int start,
+                                           const double* __restrict__ step0,
+                                           const double (&coef)[kCoef], double tol, double gain,
+                                           int max_iter) {
+    double* x = S.x + start * 5;
+    double* st = S.step + start * 5;
+    double* md = S.model + start * 5;
+    const double* f = S.score + start * kRefineWarps;
+    const double* cand = S.cand + start * kRefineWarps * 5;
+    if (S.flags[start]) {
+        S.done[start] = 1;
+        return;
+    }
+    double g[5], hm[5][5], m[5];
+    for (int k = 0; k < 5; ++k) g[k] = coef[1 + k];
+    int at = 6;
+    for (int i = 0; i < 5; ++i) {
+        for (int j = i; j < 5; ++j) hm[i][j] = hm[j][i] = coef[at++];
+    }
+    model_step(g, hm, m);
+    int best = 0;
+    for (int w = 1; w < kRefineWarps; ++w) {
+        if (f[w] > f[best]) best = w;
+    }
+    // A candidate's contact is near the top for the next stencil's, which sit within a step of it.
+    const int* cc = S.cand_contact + start * kRefineWarps;
+    S.contact[start] = cc[0];
+    if (f[best] > S.fx[start] * (1.0 + gain)) {
+        S.contact[start] = cc[best];
+        double reach = 0.0;
+        for (int k = 0; k < 5; ++k) {
+            const double moved = cand[best * 5 + k] - x[k];
+            reach = fmax(reach, fabs(moved / st[k]));
+            m[k] = fmin(1.0, fmax(-1.0, m[k] - moved / st[k]));
+            x[k] = cand[best * 5 + k];
+        }
+        S.fx[start] = f[best];
+        if (best == kStencil) {
+            const double grow = reach > 0.99 ? 2.0 : fmax(0.25, 2.0 * reach);
+            for (int k = 0; k < 5; ++k) st[k] = fmin(st[k] * grow, 4.0 * step0[k]);
+        }
+    } else {
+        for (int k = 0; k < 5; ++k) st[k] *= 0.5;
+    }
+    for (int k = 0; k < 5; ++k) md[k] = m[k];
+    const int it = ++S.iters[start];
+    S.done[start] = (st[0] < tol * step0[0] || it >= max_iter) ? 1 : 0;
+}
+
+// One trust-region iteration's scoring for every live start: block b scores candidate
+// b % kRefineWarps of start b / kRefineWarps. Ordinary launches, so any number of starts run at
+// once; refine_update_kernel then moves each start.
+template <int D>
+__global__ void __launch_bounds__(kRefineTeam)
+    refine_score_kernel(RefineState S, const double* __restrict__ step0, PoseArgs A,
+                        bool magnitude, double cap, double window, double hx, double hy) {
+    __shared__ TeamScratch<kRefineTeamWarps> red;
+    const int start = static_cast<int>(blockIdx.x) / kRefineWarps;
+    const int w = static_cast<int>(blockIdx.x) % kRefineWarps;
+    if (S.done[start]) return;
+    double c[5];
+    double o[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+    if (w < kStencil) {
+        stencil_offset(w, o);
+    } else {
+        for (int k = 0; k < 5; ++k) o[k] = S.model[start * 5 + k];
+    }
+    for (int k = 0; k < 5; ++k) c[k] = S.x[start * 5 + k] + o[k] * S.step[start * 5 + k];
+    // The search keeps the coil's hotspot (hx, hy), turned by the handle angle, in its window and
+    // the tilt under its cap: a candidate past either is pulled back onto it.
+    const double ch = cos(c[2]), sh = sin(c[2]);
+    const double ox = ch * hx - sh * hy, oy = sh * hx + ch * hy;
+    const double px = c[0] + ox, py = c[1] + oy;
+    const double rho = sqrt(px * px + py * py);
+    if (rho > window) {
+        c[0] = px * (window / rho) - ox;
+        c[1] = py * (window / rho) - oy;
+    }
+    const double tilt = sqrt(c[3] * c[3] + c[4] * c[4]);
+    if (tilt > cap) {
+        c[3] *= cap / tilt;
+        c[4] *= cap / tilt;
+    }
+    int flags = 0;
+    const float u = static_cast<float>(c[0]), v = static_cast<float>(c[1]);
+    float ax[3], ay[3], az[3];
+    pose_axes(u, v, static_cast<float>(c[2]), static_cast<float>(c[3]),
+              static_cast<float>(c[4]), A.nmap, A.ng, ax, ay, az, flags);
+    const float h = pose_seat(A, u, v, ax, ay, az, flags, red, S.contact[start],
+                              S.cand_contact + start * kRefineWarps + w);
+    cuda::std::array<double, D> e;
+    pose_functional<D, Read::Checked, kRefineTeamWarps>(A, u, v, h, ax, ay, az, e, flags, red);
+    flags = team_flags(flags, red);
+    if (threadIdx.x == 0) {
+        S.score[start * kRefineWarps + w] = flags ? -CUDART_INF : objective_of<D>(e, magnitude);
+        for (int k = 0; k < 5; ++k) S.cand[(start * kRefineWarps + w) * 5 + k] = c[k];
+        if (flags) atomicOr(S.flags + start, flags);
+    }
+}
+
+// A warp per start: each lane fits one of the quadratic's coefficients, summed in stencil order,
+// and lane 0 moves the start.
+__global__ void refine_update_kernel(RefineState S, int n_starts, const double* __restrict__ step0,
+                                     const double* __restrict__ fit, double tol, double gain,
+                                     int max_iter) {
+    const int start = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / kWarp);
+    const int lane = static_cast<int>(threadIdx.x % kWarp);
+    if (start >= n_starts || S.done[start]) return;
+    const double* f = S.score + start * kRefineWarps;
+    double mine = 0.0;
+    if (lane < kCoef) {
+        for (int w = 0; w < kStencil; ++w) mine += fit[lane * kStencil + w] * f[w];
+    }
+    double coef[kCoef];
+#pragma unroll
+    for (int r = 0; r < kCoef; ++r) coef[r] = __shfl_sync(kFullWarp, mine, r);
+    if (lane == 0) refine_update(S, start, step0, coef, tol, gain, max_iter);
+}
+
+constexpr std::array kFieldDirections = {1, 3};
+
 }  // namespace
 
 void launch_contact_map(const float* verts, const float* normals, int n_tri,
@@ -468,6 +967,48 @@ void launch_contact_pose(const double* params, int n_poses, const ContactFrame& 
                    reinterpret_cast<const float4*>(clusters),
                    reinterpret_cast<const float4*>(cl_ext), cl_ptr, n_clusters, points, frames,
                    seat, flags);
+}
+
+void launch_contact_evaluate(const double* params, int n_poses, const PoseArgs& args,
+                             int n_dir, bool mark, const float* seat_in, double* out, float* seat,
+                             int* flags, cudaStream_t stream) {
+    if (args.n_clusters <= 0) throw std::invalid_argument("contact_evaluate: no contact points");
+    dispatch<kFieldDirections>(n_dir, "contact_evaluate: n_dir must be 1 or 3", [&]<int D>() {
+        if (n_poses <= 0) return;
+        if (mark) {
+            contact_evaluate_kernel<D, Read::Mark>
+                <<<n_poses, kTeam, 0, stream>>>(params, n_poses, args, seat_in, out, seat, flags);
+        } else {
+            contact_evaluate_kernel<D, Read::Fast>
+                <<<n_poses, kTeam, 0, stream>>>(params, n_poses, args, seat_in, out, seat, flags);
+        }
+    });
+}
+
+void launch_contact_refine(double* x, double* fx, double* step, double* model, int* iters,
+                           int* done, int* flags, double* cand, double* score, int* contact,
+                           int* cand_contact, int n_starts,
+                           const double* step0, const double* fit, const PoseArgs& args,
+                           int n_dir, bool magnitude, double cap, double window, double hx,
+                           double hy, double tol,
+                           double gain, int n_iter, int max_iter, cudaStream_t stream) {
+    if (n_starts <= 0) return;
+    RefineState S{x, fx, step, model, iters, done, flags, cand, score, contact, cand_contact};
+    dispatch<kFieldDirections>(n_dir, "contact_refine: n_dir must be 1 or 3", [&]<int D>() {
+        for (int it = 0; it < n_iter; ++it) {
+            refine_score_kernel<D><<<n_starts * kRefineWarps, kRefineTeam, 0, stream>>>(
+                S, step0, args, magnitude, cap, window, hx, hy);
+            launch_threads(static_cast<std::int64_t>(n_starts) * kWarp, refine_update_kernel,
+                           stream, S, n_starts, step0, fit, tol, gain, max_iter);
+        }
+    });
+}
+
+int field_node_floats(int n_dir) {
+    int r = 0;
+    dispatch<kFieldDirections>(n_dir, "field: n_dir must be 1 or 3",
+                               [&]<int D>() { r = node_floats<D>(); });
+    return r;
 }
 
 namespace {
