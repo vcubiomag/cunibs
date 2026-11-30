@@ -125,7 +125,9 @@ private:
     int degree_ = 1;
     bool smoother_set_ = false;
     int coarse_n_ = 0;
-    DeviceBuffer<float> coarse_ainv_;
+    // The coarse inverse / coarse_scale_, in fp16 (see set_coarse).
+    DeviceBuffer<__half> coarse_ainv_;
+    float coarse_scale_ = 1.0f;
     DeviceBuffer<float> coarse_b_;
     DeviceBuffer<float> coarse_x_;
     int block_k_ = 0;

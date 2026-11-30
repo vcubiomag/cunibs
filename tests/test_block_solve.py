@@ -527,8 +527,8 @@ def test_rebuild_preconditioner_restores_the_full_hierarchy(
     pairs production uses, so on the patch it coarsens 8403 -> 1936 -> 465 where production goes
     straight to 465. Two coarsening levels against one, over the same matrix and down to the
     same dense coarse solve: a different rate reaching the same answer, which is the property
-    under test. It also covers the multi-level recursion, which the patch's own hierarchy does
-    not reach.
+    under test. dense_rows=0 keeps the substitute coarsening past 1936. It also covers the
+    multi-level recursion, which the patch's own hierarchy does not reach.
     """
     from cunibs.fem.solve import AggregationParams, build_native_vcycle
 
@@ -541,7 +541,10 @@ def test_rebuild_preconditioner_restores_the_full_hierarchy(
 
     a = ctx.solver.matrix()
     other = build_native_vcycle(
-        a.indptr, a.indices, a.data.astype(cp.float32), AggregationParams(rounds=1)
+        a.indptr,
+        a.indices,
+        a.data.astype(cp.float32),
+        AggregationParams(rounds=1, dense_rows=0),
     )
     assert other.n_levels() > good_levels, "the substitute must be a different hierarchy"
     ctx.solver.precond = other

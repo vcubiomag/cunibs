@@ -137,13 +137,16 @@ def _galerkin(a: csp.csr_matrix, p: csp.csr_matrix) -> csp.csr_matrix:
 class AggregationParams:
     """Hierarchy shape controls.
 
-    ``min_coarse_rows`` bounds the dense coarse solve, whose inverse costs O(n_coarse^2)
-    memory. It applies to the *next* level's size, so the coarsest level sits above it: 465
-    rows on the test patch.
+    ``min_coarse_rows`` is the smallest coarse space an aggregation may produce: it applies to the
+    *next* level's size. ``dense_rows`` ends the hierarchy at the first level that small, which
+    is solved through its dense inverse, O(n^2) memory.
     """
 
     min_coarse_rows: int = 128
     max_levels: int = 50
+    # A level this small is the coarsest and is solved densely, which costs one product with its
+    # inverse (64 MB at the limit) where smoothing it costs eight latency-bound launches per cycle.
+    dense_rows: int = 4096
     # Pairwise passes composed into one level's aggregation. See _aggregate: smoothed
     # aggregation over a single pass does not fit in memory on a head mesh.
     rounds: int = 2
@@ -242,7 +245,7 @@ def aggregation_levels(
     stream = cp.cuda.get_current_stream().ptr
     levels: list[AggregationLevel] = []
     for _ in range(params.max_levels):
-        if a.shape[0] <= params.min_coarse_rows:
+        if a.shape[0] <= max(params.min_coarse_rows, params.dense_rows):
             break
         agg, n_coarse = _aggregate(a, params, stream)
         if agg is None:

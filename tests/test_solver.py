@@ -206,11 +206,18 @@ def test_smoother_degree_changes_the_rate_not_the_answer(cp, two_region_mesh):
     blown iteration count rather than as a crash.
     """
     from cunibs.fem import build_context
-    from cunibs.fem.solve import BLOCK_SIZES, MAX_BLOCK, SmootherParams, build_native_vcycle
+    from cunibs.fem.solve import (
+        BLOCK_SIZES,
+        MAX_BLOCK,
+        AggregationParams,
+        SmootherParams,
+        build_native_vcycle,
+    )
 
     solver = build_context(two_region_mesh).solver
-    # With no level the V-cycle is the dense coarse inverse and no smoother ever runs.
-    assert solver.precond.n_levels() >= 1
+    # The mesh is small enough for production to solve it densely, which runs no smoother, so the
+    # hierarchies here coarsen regardless of size.
+    coarsen = AggregationParams(dense_rows=0)
     a = solver.matrix()
     values = a.data.astype(cp.float32)
     n = int(solver.idx.shape[0])
@@ -225,8 +232,10 @@ def test_smoother_degree_changes_the_rate_not_the_answer(cp, two_region_mesh):
     iterations = []
     for degree in (1, 2, 3, 4):
         precond = build_native_vcycle(
-            a.indptr, a.indices, values, smoother=SmootherParams(degree=degree)
+            a.indptr, a.indices, values, coarsen, smoother=SmootherParams(degree=degree)
         )
+        # With no level the V-cycle is the dense coarse inverse and no smoother ever runs.
+        assert precond.n_levels() >= 1
         x = cp.empty(n, dtype=cp.float64)
         iters, _ = solver.pcg.solve_mixed(
             precond,

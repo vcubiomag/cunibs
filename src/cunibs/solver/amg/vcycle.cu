@@ -419,22 +419,22 @@ __global__ void __launch_bounds__(kBlock)
 // whose row is past the end still reach the shuffle with zero accumulators, which is why the mask
 // is the full warp.
 //
-// The coarsest system is only a few hundred rows, but it is one launch on the critical path of
-// every V-cycle. A thread per row would read ainv[row * n + j] with a warp's lanes n floats apart,
+// The coarsest system is a few thousand rows at most, but it is one launch on the critical path
+// of every V-cycle. A thread per row would read ainv[row * n + j] with a warp's lanes n floats apart,
 // a separate sector per useful value; striding a warp along the row makes each load one
 // contiguous 128-byte transaction.
 template <int K>
 __global__ void __launch_bounds__(kBlock)
-    vc_coarse_gemv_kernel(int n, const float* __restrict__ ainv, const float* __restrict__ b,
-                          float* __restrict__ x) {
+    vc_coarse_gemv_kernel(int n, const __half* __restrict__ ainv, float scale,
+                          const float* __restrict__ b, float* __restrict__ x) {
     const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) / kWarp;
     const int lane = static_cast<int>(threadIdx.x) % kWarp;
     cuda::std::array<float, K> sum{};
     if (row < n) {
-        const Mat2View<const float> a_inv(ainv, n, n);
+        const Mat2View<const __half> a_inv(ainv, n, n);
         const WidthView<const float, K> brows(b, n);
         for (int j = lane; j < n; j += kWarp) {
-            const float a = a_inv(row, j);
+            const float a = __half2float(a_inv(row, j));
             cuda::std::array<float, K> bv;
             load_row<K>(&brows(j, 0), bv);
 #pragma unroll
@@ -442,6 +442,8 @@ __global__ void __launch_bounds__(kBlock)
         }
     }
     warp_reduce_sum<kWarp>(sum);
+#pragma unroll
+    for (int c = 0; c < K; ++c) sum[c] *= scale;
     if (row < n && lane == 0) store_row<K>(&WidthView<float, K>(x, n)(row, 0), sum);
 }
 
@@ -525,9 +527,10 @@ void launch_cheby_first(const Level& l, const float* b, float alpha0, float c_cu
 }
 
 template <int K>
-void launch_coarse_gemv(int n, const float* ainv, const float* b, float* x,
+void launch_coarse_gemv(int n, const __half* ainv, float scale, const float* b, float* x,
                         cudaStream_t stream) {
-    launch_threads(std::int64_t{n} * kWarp, vc_coarse_gemv_kernel<K>, stream, n, ainv, b, x);
+    launch_threads(std::int64_t{n} * kWarp, vc_coarse_gemv_kernel<K>, stream, n, ainv, scale, b,
+                   x);
 }
 
 // Setup-only: one thread per row takes the row's max |a_ij| as its scale, then lays the row out
@@ -649,6 +652,20 @@ __global__ void __launch_bounds__(kBlock)
     vc_round_half_kernel(int n, const float* __restrict__ src, __half* __restrict__ dst) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+// The largest |src|, as the bits of a non-negative float, which order as unsigned integers do.
+__global__ void __launch_bounds__(kBlock)
+    vc_abs_max_kernel(int n, const float* __restrict__ src, unsigned int* __restrict__ out) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) atomicMax(out, __float_as_uint(fabsf(src[i])));
+}
+
+__global__ void __launch_bounds__(kBlock)
+    vc_scale_half_kernel(int n, const float* __restrict__ src, float inv,
+                         __half* __restrict__ dst) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) dst[i] = __float2half_rn(src[i] * inv);
 }
 
 constexpr const char* kBadK = "V-cycle block apply supports k in {1, 2, 4, 8}";
@@ -797,7 +814,25 @@ void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const
 void NativeVCycle::set_coarse(int n, const float* ainv, cudaStream_t stream) {
     if (finalized_) throw std::runtime_error("NativeVCycle: set_coarse after finalize");
     if (n <= 0) throw std::invalid_argument("NativeVCycle: coarse size must be positive");
-    coarse_ainv_ = device_clone(ainv, static_cast<std::size_t>(n) * n, stream, "coarse ainv");
+    // In fp16 over one scale, its largest entry: the coarse solve is only part of a
+    // preconditioner, and the inverse of a few thousand rows is tens of MB the product reads every
+    // cycle. One scale for the whole matrix rounds a_ij and a_ji alike, so it stays symmetric, and
+    // with it the cycle.
+    const std::size_t count = static_cast<std::size_t>(n) * n;
+    const ScratchBuffer<float> staged =
+        scratch_alloc<float>(count, stream, "vcycle", "coarse ainv");
+    copy_async(staged.get(), ainv, count, stream, "vcycle", "coarse ainv");
+    const ScratchBuffer<unsigned int> amax =
+        scratch_alloc<unsigned int>(1, stream, "vcycle", "amax");
+    zero_async(amax.get(), 1, stream, "vcycle", "amax");
+    launch_threads(static_cast<std::int64_t>(count), vc_abs_max_kernel, stream,
+                   static_cast<int>(count), staged.get(), amax.get());
+    const unsigned int bits = read_back(amax.get(), stream, "vcycle", "amax");
+    coarse_scale_ = bits != 0 ? __builtin_bit_cast(float, bits) : 1.0f;
+    coarse_ainv_ = device_alloc<__half>(count, "coarse ainv");
+    launch_threads(static_cast<std::int64_t>(count), vc_scale_half_kernel, stream,
+                   static_cast<int>(count), staged.get(), 1.0f / coarse_scale_,
+                   coarse_ainv_.get());
     sync_stream(stream, "vcycle", "coarse copy");
     coarse_n_ = n;
 }
@@ -843,7 +878,7 @@ void NativeVCycle::ensure_block_buffers(int k) {
 template <int K>
 void NativeVCycle::run_cycle(const float* b, float* x, cudaStream_t stream) {
     if (levels_.empty()) {
-        launch_coarse_gemv<K>(coarse_n_, coarse_ainv_.get(), b, x, stream);
+        launch_coarse_gemv<K>(coarse_n_, coarse_ainv_.get(), coarse_scale_, b, x, stream);
         return;
     }
 
@@ -906,7 +941,8 @@ void NativeVCycle::run_cycle(const float* b, float* x, cudaStream_t stream) {
         launch_restrict<K>(lvl, lr, next_b, stream);
     }
 
-    launch_coarse_gemv<K>(coarse_n_, coarse_ainv_.get(), coarse_b_.get(), coarse_x_.get(), stream);
+    launch_coarse_gemv<K>(coarse_n_, coarse_ainv_.get(), coarse_scale_, coarse_b_.get(),
+                          coarse_x_.get(), stream);
 
     // xc is the coarser level's smoothed correction, wherever its sweep left it.
     const float* xc = coarse_x_.get();
