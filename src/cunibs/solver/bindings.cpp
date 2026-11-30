@@ -47,8 +47,10 @@ using f32_2d = Dev<float, -1, -1>;
 using i32_1d = Dev<int32_t, -1>;
 using i64_1d = Dev<int64_t, -1>;
 using u8_1d = Dev<uint8_t, -1>;
+using i8_1d = Dev<int8_t, -1>;
 using u8_2d = Dev<uint8_t, -1, -1>;
 using u32_1d = Dev<uint32_t, -1>;
+using u64_1d = Dev<uint64_t, -1>;
 using Rows3d = Dev<double, -1, 3>;
 using Rows3f = Dev<float, -1, 3>;
 using Rows4f = Dev<float, -1, 4>;
@@ -560,6 +562,23 @@ NB_MODULE(_solver_ext, m) {
         native_call, dev("dadt_elm"), dev("g"), dev("neg_vc"), dev("ptr"), dev("idx"), dev("b"),
         nb::arg("stream"),
         "Deterministic node-centric RHS assembly; writes into caller-allocated b.");
+
+    m.def(
+        "rhs_assemble_parts",
+        [](const In<Rows3f>& dadt_elm, const In<TetGradf>& g, const In<f32_1d>& neg_vc,
+           const In<i8_1d>& part, const In<i32_1d>& ptr, const In<i32_1d>& idx, const f32_2d& b,
+           Stream stream) {
+            require(ptr.shape(0) == b.shape(1) + 1, "rhs_assemble_parts: ptr must be n_nodes + 1");
+            require(dadt_elm.shape(0) == g.shape(0) && neg_vc.shape(0) == g.shape(0) &&
+                        part.shape(0) == g.shape(0),
+                    "rhs_assemble_parts: dadt_elm, g, neg_vc and part must be per tetrahedron");
+            launch_rhs_parts(dadt_elm.data(), g.data(), neg_vc.data(), part.data(), ptr.data(),
+                             idx.data(), b.data(), extent(b), extent(b, 1), stream);
+        },
+        native_call, dev("dadt_elm"), dev("g"), dev("neg_vc"), dev("part"), dev("ptr"), dev("idx"),
+        dev("b"), nb::arg("stream"),
+        "Every part's RHS in one pass: b[q] sums, in rhs_assemble's order, the contributions of "
+        "the elements with part[e] == q.");
 
     m.def(
         "tet_lowest_node",
@@ -1077,6 +1096,112 @@ NB_MODULE(_solver_ext, m) {
         "for, then the quantiles qs, then the volume at or above fracs[f] times quantile "
         "qs[anchor]. The centre of gravity is taken over the elements at or above cog_frac times "
         "quantile qs[anchor].");
+
+    m.def("draw_stats_work_size", &draw_stats_work_size, nb::arg("k"), nb::arg("n_targets"),
+          nb::arg("n"), "Bytes of workspace draw_stats needs.");
+    m.def(
+        "draw_stats",
+        [](const std::vector<In<f32_1d>>& fields, std::optional<In<i32_1d>> mom_idx,
+           const In<i32_1d>& gm_pos, const f64_1d& sum_e, const f64_1d& sumsq_e,
+           const In<i32_1d>& index, const In<u64_1d>& wq, const In<f64_1d>& w,
+           const In<Rows3d>& bary, std::uint64_t total, double scale,
+           const std::vector<double>& qs, int n_q, int anchor, double frac, const u8_1d& work,
+           const f64_2d& out, Stream stream) {
+            const int k = block_width(fields.size(), "draw_stats: between 1 and 8 fields");
+            const std::size_t n_mom = sum_e.shape(0);
+            const std::size_t n = index.shape(0);
+            const auto ptrs =
+                pack<const float*>(fields, k, fields[0].shape(0), "draw_stats: bad field sizes");
+            require(sumsq_e.shape(0) == n_mom && gm_pos.shape(0) == n_mom &&
+                        (!mom_idx || mom_idx->shape(0) == n_mom) &&
+                        (mom_idx || n_mom == fields[0].shape(0)),
+                    "draw_stats: sum_e, sumsq_e, gm_pos and mom_idx must share a length");
+            require(wq.shape(0) == n && w.shape(0) == n && bary.shape(0) == n,
+                    "draw_stats: wq, w and bary must be per region element");
+            require(n == 0 || (extent(out) == k && extent(out, 1) == n_q + 4),
+                    "draw_stats: out must be (k, n_q + 4)");
+            launch_draw_stats(ptrs.data(), k, narrow(n_mom), mom_idx ? mom_idx->data() : nullptr,
+                              gm_pos.data(), sum_e.data(), sumsq_e.data(), narrow(n),
+                              index.data(), reinterpret_cast<const std::uint64_t*>(wq.data()),
+                              w.data(), bary.data(), total, scale, qs.data(),
+                              narrow(qs.size()), n_q, anchor, frac, work.data(), work.shape(0),
+                              out.data(), stream);
+        },
+        native_call, dev("fields"), nb::arg("mom_idx").noconvert().none(), dev("gm_pos"), dev("sum_e"),
+        dev("sumsq_e"), dev("index"), dev("wq"), dev("w"), dev("bary"), nb::arg("total"),
+        nb::arg("scale"), nb::arg("qs"), nb::arg("n_q"), nb::arg("anchor"), nb::arg("frac"),
+        dev("work"), dev("out"), nb::arg("stream"),
+        "One block of draws in three passes: the running moments at mom_idx (every element when "
+        "None), then over the region the weighted quantiles qs by radix select, the first n_q "
+        "into out, the volume at or above frac times quantile qs[anchor] and its centre of "
+        "gravity: out is (k, n_q + 4). wq are the region's volumes in fixed point, scale units "
+        "per m^3, summing to total.");
+    m.def(
+        "roi_means",
+        [](const std::vector<In<f32_1d>>& fields, const In<i32_1d>& roi_ptr,
+           const In<i32_1d>& elem, const In<f64_1d>& weight, const f64_2d& out, Stream stream) {
+            const int k = block_width(fields.size(), "roi_means: between 1 and 8 fields");
+            const auto ptrs =
+                pack<const float*>(fields, k, fields[0].shape(0), "roi_means: bad field sizes");
+            const int n_roi = narrow(roi_ptr.shape(0)) - 1;
+            require(elem.shape(0) == weight.shape(0) && extent(out) == k &&
+                        extent(out, 1) == n_roi,
+                    "roi_means: out must be (k, n_roi) and elem and weight one length");
+            launch_roi_means(ptrs.data(), k, roi_ptr.data(), elem.data(), weight.data(), n_roi,
+                             out.data(), stream);
+        },
+        native_call, dev("fields"), dev("roi_ptr"), dev("elem"), dev("weight"), dev("out"),
+        nb::arg("stream"),
+        "out (k, n_roi): each field's weighted mean over each ROI, summed in a fixed order.");
+
+    m.def(
+        "row_dot_f32",
+        [](const In<f32_2d>& a, const In<f32_2d>& s, const f64_2d& out, Stream stream) {
+            const std::size_t n = a.shape(0);
+            const std::size_t p = a.shape(1);
+            const std::size_t k = s.shape(0);
+            require(s.shape(1) == p && extent(out) == n && extent(out, 1) == k,
+                    "row_dot_f32: a must be (n, p), s (k, p) and out (n, k)");
+            launch_row_dot_f32(a.data(), s.data(), out.data(), narrow(n), narrow(p), narrow(k),
+                               stream);
+        },
+        native_call, dev("a"), dev("s"), dev("out"), nb::arg("stream"),
+        "out = a @ s.T in fp32 for a tall, narrow fp32 a, each entry summed in term order and "
+        "widened to fp64. A column's result does not depend on k.");
+
+    m.def("gram_work_size", &gram_work_size, nb::arg("m"), nb::arg("k"),
+          "Doubles of scratch gram needs for an (n, m) v and k columns of w.");
+    m.def(
+        "gram",
+        [](const In<f64_2d>& v, const std::vector<In<f64_2d>>& pieces,
+           const std::vector<bool>& transposed, bool upper, const f64_1d& work, const f64_2d& out,
+           Stream stream) {
+            const std::size_t n = v.shape(0);
+            require(!pieces.empty() && pieces.size() <= kGramMaxPieces &&
+                        transposed.size() == pieces.size(),
+                    "gram: between 1 and 4 pieces of w, each with a transposed flag");
+            GramPieces w{};
+            w.n_pieces = narrow(pieces.size());
+            int k = 0;
+            for (std::size_t i = 0; i < pieces.size(); ++i) {
+                const auto& piece = pieces[i];
+                const std::size_t rows = transposed[i] ? piece.shape(1) : piece.shape(0);
+                require(rows == n, "gram: every piece of w must have v's n rows");
+                w.ptr[i] = piece.data();
+                w.k[i] = narrow(transposed[i] ? piece.shape(0) : piece.shape(1));
+                w.transposed[i] = transposed[i];
+                k += w.k[i];
+            }
+            const int m = narrow(v.shape(1));
+            require(extent(out) == m && extent(out, 1) == k, "gram: out must be (m, k)");
+            require(work.shape(0) >= gram_work_size(m, k), "gram: workspace too small");
+            launch_gram(v.data(), narrow(n), m, w, upper, work.data(), out.data(), stream);
+        },
+        native_call, dev("v"), dev("pieces"), nb::arg("transposed"), nb::arg("upper"), dev("work"),
+        dev("out"), nb::arg("stream"),
+        "out = v^T w for a tall, narrow v, with w given as column pieces, each (n, k_i) or "
+        "transposed (k_i, n); every entry summed in an order set by n alone. With upper, only "
+        "a <= b is summed and mirrored.");
 
     m.def(
         "accumulate_moments_block",

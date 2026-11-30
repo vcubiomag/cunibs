@@ -10,6 +10,32 @@ void launch_p1_gradients(const double* nodes_mm, const int* tet_nodes, double* g
 
 // The per-element RHS gathered at each node; UQ forms its per-tissue right-hand sides with it, one
 // call per tissue's conductivities.
+// One block of k <= kMaxStageBlock conductivity draws, in three passes over the fields. The running
+// moments: sum_e and sumsq_e (n_mom) take every draw's |E| and |E|^2, in draw order, at the
+// elements mom_idx (every element when null). Over the region (n elements, index; gm_pos maps each
+// moment element to its region position or -1; wq the volumes in fixed point, scale units per
+// m^3, summing to total; w in m^3): the weighted quantiles qs[t] for t < nt, the first n_q of them
+// written to out, then the volume at or above frac times quantile qs[anchor] and that volume's
+// centre of gravity. out is (k, n_q + 4). n == 0 does the moments alone. work holds
+// draw_stats_work_size(k, nt, n) bytes. The quantiles are the sorted summary's (summary.cu).
+inline constexpr int kMaxSelectTargets = 16;
+std::size_t draw_stats_work_size(int k, int n_targets, int n);
+void launch_draw_stats(const float* const* fields, int k, int n_mom, const int* mom_idx,
+                       const int* gm_pos, double* sum_e, double* sumsq_e, int n,
+                       const int* index, const std::uint64_t* wq, const double* w,
+                       const double* bary, std::uint64_t total, double scale, const double* qs,
+                       int nt, int n_q, int anchor, double frac, void* work,
+                       std::size_t work_bytes, double* out, cudaStream_t stream);
+// out (k, n_roi): each draw's volume-weighted mean over ROI r, whose elements and weights are
+// [roi_ptr[r], roi_ptr[r + 1]) of elem and weight.
+void launch_roi_means(const float* const* fields, int k, const int* roi_ptr, const int* elem,
+                      const double* weight, int n_roi, double* out, cudaStream_t stream);
+
+// b (n_parts, n_nodes): the RHS of each part's elements, part[e] in [0, n_parts).
+inline constexpr int kMaxRhsParts = 12;
+void launch_rhs_parts(const float* dadt_elm, const float* g, const float* neg_vc,
+                      const std::int8_t* part, const int* ptr, const int* idx, float* b,
+                      int n_parts, int n_nodes, cudaStream_t stream);
 void launch_rhs(const float* dadt_elm, const float* g, const float* neg_vc, const int* ptr,
                 const int* idx, float* b, int n_nodes, cudaStream_t stream);
 
@@ -235,6 +261,28 @@ void launch_accumulate_moments_block(const float* const* magn, int k, double* su
 // out (n, k) = a (n, p) times s (k, p) transposed, each entry summed in term order.
 void launch_row_dot(const double* a, const double* s, double* out, int n, int p, int k,
                     cudaStream_t stream);
+// out (n, k) fp64 = a s^T for fp32 a (n, p) and s (k, p), each entry summed in fp32 in term order.
+void launch_row_dot_f32(const float* a, const float* s, double* out, int n, int p, int k,
+                        cudaStream_t stream);
+
+// out (m, k) = v^T w for a tall, narrow fp64 v (n, m), with w given as column pieces in order, each
+// (n, k_i) or, transposed, (k_i, n). With `upper` (k == m) only a <= b is summed and mirrored.
+// Every entry is summed in an order set by n alone. work holds gram_work_size(m, k) doubles.
+inline constexpr int kGramRows = 32;
+inline constexpr int kGramMaxCols = 32;
+inline constexpr int kGramThreads = 256;
+inline constexpr int kGramBlocks = 256;
+inline constexpr int kGramMaxPieces = 4;
+inline constexpr int kRowDotRows = 32;
+struct GramPieces {
+    const double* ptr[kGramMaxPieces];
+    int k[kGramMaxPieces];
+    bool transposed[kGramMaxPieces];
+    int n_pieces;
+};
+std::size_t gram_work_size(int m, int k);
+void launch_gram(const double* v, int n, int m, const GramPieces& w, bool upper, double* work,
+                 double* out, cudaStream_t stream);
 // x0 (n, k) = q (q^T b) for an A-orthonormal fp32 basis q (n, m) and b (n, k), each column's
 // arithmetic independent of k. work holds sweep_seed_work_size(n, m, k) doubles.
 std::int64_t sweep_seed_work_size(int n, int m, int k);

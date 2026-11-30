@@ -185,10 +185,13 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
 }
 
 // The affine operator in difference form, each part's segment summed as bcsrmv_diff_kernel sums a
-// row, with that part's own row sum on its diagonal slot. One thread per row carries all K
-// columns, so a gathered row of x is one or two vector loads; each column still takes the same
-// terms in the same order, so its arithmetic does not depend on K. At K = 8 the kSpmvMinBlocks
-// floor would leave too few registers for the three K-wide arrays and spill them.
+// row, with that part's own row sum on its diagonal slot. kTpr lanes share a row, each walking
+// every kTpr-th slot of every segment and applying the column's sigma to its own share of the
+// segment, and the lanes combine once at the end of the row. A warp then covers half as many rows
+// as one thread a row would, so the neighbours it gathers overlap far more in L1, which is what
+// bounds this kernel. Every column takes the same terms in the same order whatever K is, so its
+// arithmetic does not depend on the block width. At K = 8 the kSpmvMinBlocks floor would leave
+// too few registers for the three K-wide arrays and spill them.
 template <int K>
 __global__ void __launch_bounds__(kBlock, K >= 8 ? 4 : kSpmvMinBlocks)
     affine_diff_kernel(int n, const int* __restrict__ order, const int* __restrict__ seg_ptr,
@@ -196,28 +199,33 @@ __global__ void __launch_bounds__(kBlock, K >= 8 ? 4 : kSpmvMinBlocks)
                        const std::int16_t* __restrict__ cols, const float* __restrict__ vals,
                        const float* __restrict__ sigma, int n_terms, const float* __restrict__ x,
                        float* __restrict__ y) {
-    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= n) return;
-    const int row = order[slot];
-    const WidthView<const float, K> xv(x, n);
-    cuda::std::array<float, K> xr, acc{};
-    load_row<K>(&xv(row, 0), xr);
-    for (int g = seg_ptr[row]; g < seg_ptr[row + 1]; ++g) {
-        cuda::std::array<float, K> part{};
-        for (int j = seg_start[g]; j < seg_start[g + 1]; ++j) {
-            const float v = vals[j];
-            cuda::std::array<float, K> xc;
-            load_row<K>(&xv(slot_column(cols, j, row), 0), xc);
+    const int slot = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x) / kTpr;
+    const int lane = static_cast<int>(threadIdx.x) % kTpr;
+    cuda::std::array<float, K> acc{};
+    int row = 0;
+    if (slot < n) {
+        row = order[slot];
+        const WidthView<const float, K> xv(x, n);
+        cuda::std::array<float, K> xr;
+        load_row<K>(&xv(row, 0), xr);
+        for (int g = seg_ptr[row]; g < seg_ptr[row + 1]; ++g) {
+            cuda::std::array<float, K> part{};
+            for (int j = seg_start[g] + lane; j < seg_start[g + 1]; j += kTpr) {
+                const float v = vals[j];
+                cuda::std::array<float, K> xc;
+                load_row<K>(&xv(slot_column(cols, j, row), 0), xc);
 #pragma unroll
-            for (int c = 0; c < K; ++c) part[c] = diff_term(cols, j, v, xc[c], xr[c], part[c]);
-        }
-        const int term = seg_term[g];
+                for (int c = 0; c < K; ++c) part[c] = diff_term(cols, j, v, xc[c], xr[c], part[c]);
+            }
+            const int term = seg_term[g];
 #pragma unroll
-        for (int c = 0; c < K; ++c) {
-            acc[c] = __fmaf_rn(sigma[c * n_terms + term], part[c], acc[c]);
+            for (int c = 0; c < K; ++c) {
+                acc[c] = __fmaf_rn(sigma[c * n_terms + term], part[c], acc[c]);
+            }
         }
     }
-    store_row<K>(&WidthView<float, K>(y, n)(row, 0), acc);
+    warp_reduce_sum<kTpr>(acc);
+    if (slot < n && lane == 0) store_row<K>(&WidthView<float, K>(y, n)(row, 0), acc);
 }
 
 // Setup only. Whether segment g, [bounds[g], bounds[g + 1]), sums to more than a rounding residue
@@ -897,7 +905,8 @@ void launch_bcsrmv_diff_block(int n, int k, const int* row_ptr, const std::int16
 void launch_affine_diff_block(int n, int k, const AffineSlots& op, const float* vals,
                               const float* sigma, const float* x, float* y, cudaStream_t stream) {
     dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
-        launch_threads(n, affine_diff_kernel<K>, stream, n, op.order.get(), op.seg_ptr.get(),
+        launch_threads(std::int64_t{n} * kTpr, affine_diff_kernel<K>, stream, n, op.order.get(),
+                       op.seg_ptr.get(),
                        op.seg_start.get(), op.seg_term.get(), op.cols.get(), vals, sigma,
                        op.n_terms, x, y);
     });

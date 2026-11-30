@@ -2,6 +2,10 @@
 #include "core/launch.cuh"
 #include "fem/fem.hpp"
 
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+
 // Assign one thread per node to avoid atomic updates and fix the sum order.
 //   b[node] = Σ_{(e,i): tet_nodes[e,i]=node}  neg_vc[e] · dot(dadt_elm[e], g[e,i])
 // ``neg_vc[e] = -vols[e] * cond[e]``.
@@ -27,6 +31,39 @@ __global__ void rhs_kernel(const float* __restrict__ dadt_elm, const float* __re
         acc += neg_vc[e] * dot;
     }
     b[node] = acc;
+}
+
+// The right-hand sides of every part of the conductivity-UQ operator in one pass. part[e] names the
+// part element e belongs to and neg_vc[e] its -volume x conductivity, with conductivity one in a
+// varying tissue. b[q] takes, corner by corner in rhs_kernel's order, the contributions of the
+// elements of part q only. The part is matched by an unrolled compare so the accumulators stay in
+// registers.
+__global__ void rhs_parts_kernel(const float* __restrict__ dadt_elm, const float* __restrict__ g,
+                                 const float* __restrict__ neg_vc,
+                                 const std::int8_t* __restrict__ part, const int* __restrict__ ptr,
+                                 const int* __restrict__ idx, float* __restrict__ b, int n_parts,
+                                 int n_nodes) {
+    const int node = blockIdx.x * blockDim.x + threadIdx.x;
+    if (node >= n_nodes) return;
+
+    const auto dadt = unsized<Vec3View<const float>>(dadt_elm);
+    const auto gv = unsized<Vec3View<const float>>(g);
+    float acc[kMaxRhsParts] = {};
+    for (int p = ptr[node]; p < ptr[node + 1]; ++p) {
+        const int c = idx[p];
+        const int e = c >> 2;
+        const float dot = dadt(e, 0) * gv(c, 0) + dadt(e, 1) * gv(c, 1) + dadt(e, 2) * gv(c, 2);
+        const float v = neg_vc[e];
+        const int q = part[e];
+#pragma unroll
+        for (int t = 0; t < kMaxRhsParts; ++t) {
+            if (t == q) acc[t] = __fmaf_rn(v, dot, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kMaxRhsParts; ++t) {
+        if (t < n_parts) b[static_cast<std::int64_t>(t) * n_nodes + node] = acc[t];
+    }
 }
 
 // The forward path's RHS as one assembled operator on the nodal field. dA/dt reaches an element
@@ -119,6 +156,17 @@ __global__ void __launch_bounds__(kBlock)
 void launch_rhs(const float* dadt_elm, const float* g, const float* neg_vc, const int* ptr,
                 const int* idx, float* b, int n_nodes, cudaStream_t stream) {
     launch_threads(n_nodes, rhs_kernel, stream, dadt_elm, g, neg_vc, ptr, idx, b, n_nodes);
+}
+
+void launch_rhs_parts(const float* dadt_elm, const float* g, const float* neg_vc,
+                      const std::int8_t* part, const int* ptr, const int* idx, float* b,
+                      int n_parts, int n_nodes, cudaStream_t stream) {
+    if (n_parts < 1 || n_parts > kMaxRhsParts) {
+        throw std::invalid_argument("rhs_parts: between 1 and " + std::to_string(kMaxRhsParts) +
+                                    " parts");
+    }
+    launch_threads(n_nodes, rhs_parts_kernel, stream, dadt_elm, g, neg_vc, part, ptr, idx, b,
+                   n_parts, n_nodes);
 }
 
 void launch_rhs_operator_fill(const double* g, const double* scale, const int* tet_nodes,
