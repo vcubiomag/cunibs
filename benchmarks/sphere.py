@@ -2,8 +2,9 @@
 
 Backs the sphere results of both manuscripts. The induced field of a coil outside a spherically
 symmetric conductor is known exactly (Heller and van Hulsteyn 1992), so this is the one place a
-true error can be quoted rather than a disagreement. The coil sits 10 mm above the pole of a
-three-shell ball (brain, skull, scalp; ``_exact.ball_mesh``) refined over four levels.
+true error can be quoted rather than a disagreement. The coil rests over the pole of a three-shell
+ball (brain, skull, scalp; ``_exact.ball_mesh``) refined over four levels, its casing 10 mm off
+the scalp.
 
 Per level, cuNIBS is scored with each recovery rule at the default tolerance, and ``raw`` again
 at a tolerance of 1e-10. SimNIBS solves the same mesh and frame with its direct solver, so only
@@ -25,7 +26,7 @@ from benchmarks._simnibs import mesh_arrays
 from cunibs import RECOVERY_MODES as MODES
 
 SUBDIVISIONS = (2, 3, 4, 5)
-DISTANCE_MM = 10.0
+CLEARANCE_MM = 10.0
 TIGHT_TOLERANCE = 1e-10
 
 
@@ -54,11 +55,15 @@ def _cross_check(ctx: _run.Context) -> dict:
 def _level(ctx: _run.Context, subdivisions: int, coil) -> dict:
     from cunibs import Placement, Subject
 
-    subject = Subject(_exact.ball_mesh(subdivisions))
+    radius = _exact.BALL_RADII_MM[-1]
+    # The ball faces +y with its left at -x; the handle points anterior over the pole.
+    fiducials = {"LPA": [-radius, 0.0, 0.0], "RPA": [radius, 0.0, 0.0]}
+    subject = Subject(_exact.ball_mesh(subdivisions), fiducials=fiducials)
     mesh = subject.mesh
     nodes, tets, tags = mesh.nodes_mm, mesh.tet_nodes, mesh.tet_tags
-    radius = _exact.BALL_RADII_MM[-1]
-    placement = Placement([0, 0, radius], [0, 60, radius], DISTANCE_MM)
+    placement = subject.place(
+        coil, Placement([0.0, 0.0, radius], 180.0, clearance_mm=CLEARANCE_MM)
+    )
     frame = _data.frames(subject, [placement])[0]
     dipoles = coil.positions_m * 1e3 @ frame[:3, :3].T + frame[:3, 3]
     exact = _exact.induced_e(

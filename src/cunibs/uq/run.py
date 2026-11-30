@@ -10,7 +10,7 @@ import numpy as np
 from cunibs import metrics
 from cunibs._common import NO_ROIS
 from cunibs.fem.assembly import conductivity_per_tet
-from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
+from cunibs.fem.placement import coil_dadt_at_nodes
 from cunibs.fem.recovery import RecoveredField, RecoveryOperator, apply_recovery_into
 from cunibs.fem.solve import (
     MAX_BLOCK,
@@ -19,6 +19,7 @@ from cunibs.fem.solve import (
     _dadt_node_to_elm,
     _pad_block,
 )
+from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
     SUMMARY_LAYOUT,
     accumulate_moments_block,
@@ -35,7 +36,7 @@ if TYPE_CHECKING:
     from cunibs.adm.target import ResolvedTarget
     from cunibs.coil import Coil
     from cunibs.fem.solve import SolverContext
-    from cunibs.simulation import Placement
+    from cunibs.placement.pose import Placement
     from cunibs.uq.assembly import ConductivityUQPrecompute
 
 
@@ -311,9 +312,10 @@ def run_conductivity_uq(
     ctx: SolverContext,
     pre: ConductivityUQPrecompute,
     coil: Coil,
-    placement: Placement,
+    placement: Placement | CoilPose,
     config: ConductivityUQConfig,
     *,
+    pose: CoilPose | None = None,
     didt: float = 1e6,
     record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
     focality_frac: float = 0.5,
@@ -323,6 +325,10 @@ def run_conductivity_uq(
     width: int = MAX_BLOCK,
 ) -> ConductivityUQResult:
     """Solve one placement across ``config.n_samples`` conductivity draws; return |E| moments.
+
+    ``placement`` is recorded in the result. The coil sits at ``pose``, or at ``placement`` when
+    that is a :class:`~cunibs.CoilPose`; a :class:`~cunibs.Placement` needs its pose from
+    :meth:`~cunibs.Subject.place`.
 
     ``didt`` is the coil current's rate of change in A/s; the field is linear in it.
 
@@ -364,9 +370,14 @@ def run_conductivity_uq(
     sig_f32 = sigmas.astype(cp.float32)
     sigmas_host = cp.asnumpy(sigmas)
 
-    transform = compute_coil_transform(
-        ctx, placement.center_mm, placement.handle_mm, placement.distance_mm
-    )
+    if pose is None:
+        if not isinstance(placement, CoilPose):
+            raise TypeError(
+                "run_conductivity_uq needs the coil's pose: pass pose=subject.place(coil, "
+                "placement), or a CoilPose as the placement."
+            )
+        pose = placement
+    transform = pose.matrix
     dadt_nodes = coil_dadt_at_nodes(
         coil.positions_m, coil.moments, transform, didt, ctx.nodes_mm
     )

@@ -15,11 +15,11 @@ import pytest
 
 from cunibs import (
     RECOVERY_MODES,
+    CoilPose,
     ConductivityUQConfig,
     ConductivityUQResult,
     FieldResult,
     HeadMesh,
-    Placement,
     ResolvedTarget,
     Subject,
     resolve_target,
@@ -31,7 +31,10 @@ from cunibs.mesh import load_mesh
 
 pytestmark = pytest.mark.gpu
 
-PLACEMENT = Placement([50, 50, 100], [50, 100, 100])
+# The coil 4 mm above the centre of the cube's top face, its handle along +y.
+PLACEMENT = CoilPose(
+    [[-1.0, 0.0, 0.0, 50.0], [0.0, 1.0, 0.0, 50.0], [0.0, 0.0, -1.0, 104.0], [0, 0, 0, 1.0]]
+)
 
 
 @pytest.mark.realmesh

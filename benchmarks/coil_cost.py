@@ -23,8 +23,6 @@ def run(ctx: _run.Context) -> dict:
     from cunibs.fem import coil_dadt_at_nodes
 
     sid, path, subject = _data.reference(ctx)
-    (placement,) = _data.placements(subject, path, labels=("C3",))
-    frame = cp.asarray(_data.frames(subject, [placement])[0])
     nodes = subject.context.nodes_mm
     n_tets = subject.mesh.n_tets
     names = sorted(bundled_coils())
@@ -33,12 +31,15 @@ def run(ctx: _run.Context) -> dict:
     rows = []
     for name in names[:4] if ctx.quick else names:
         coil = Coil.load(name)
+        # Each coil rests on the scalp its own way.
+        (placement,) = _data.placements(subject, path, labels=("C3",), coil=coil)
+        frame = cp.asarray(_data.frames(subject, [placement])[0])
         whole = _measure.timed(
-            lambda c=coil: subject.simulate(c, placement, _data.DIDT, magnitude=True), n
+            lambda c=coil, p=placement: subject.simulate(c, p, _data.DIDT, magnitude=True), n
         )
         dadt = _measure.timed(
-            lambda c=coil: coil_dadt_at_nodes(
-                c.positions_m, c.moments, frame, _data.DIDT, nodes
+            lambda c=coil, f=frame: coil_dadt_at_nodes(
+                c.positions_m, c.moments, f, _data.DIDT, nodes
             ),
             n,
         )

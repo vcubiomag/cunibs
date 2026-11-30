@@ -182,11 +182,9 @@ def test_apply_is_bit_reproducible_and_block_width_invariant(cp, cube_op):
 
 
 def test_unknown_mode_and_nodal_without_recovery_are_rejected(
-    refined_cube_subject, figure8_coil
+    refined_cube_subject, figure8_coil, cube_pose
 ):
-    from cunibs import Placement
-
-    placement = Placement([50.0, 50.0, 130.0], [50.0, 100.0, 130.0], 4.0)
+    placement = cube_pose([50.0, 50.0, 130.0], [50.0, 100.0, 130.0])
     with pytest.raises(ValueError, match="Unknown recovery"):
         refined_cube_subject.simulate(figure8_coil, placement, 1e6, recovery="nope")
     with pytest.raises(ValueError, match="Unknown recovery"):
@@ -319,14 +317,14 @@ def test_recovered_field_is_reproducible_and_block_width_invariant(
     patch_subject, d70_coil, patch_top_mm, mode
 ):
     """Eight placements that differ, since a width past the sweep's length changes no chunk."""
-    from cunibs import Placement
+    from cunibs.placement import scalp_normal_poses
     from cunibs.simulation import _block_width
 
     angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
     handles = patch_top_mm + 50.0 * np.stack(
         [np.cos(angles), np.sin(angles), 0 * angles], axis=1
     )
-    sites = [Placement(patch_top_mm, handle) for handle in handles]
+    sites = scalp_normal_poses(patch_subject, [patch_top_mm] * len(handles), handles)
 
     def magn(k):
         with _block_width(k):

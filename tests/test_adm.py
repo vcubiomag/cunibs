@@ -23,6 +23,13 @@ DIST = 4.0
 DIDT = 1e6
 
 
+def _pose(subject, center, handle, distance=DIST):
+    """The coil held along the scalp normal at ``center``, its origin ``distance`` out."""
+    from cunibs.placement import scalp_normal_poses
+
+    return scalp_normal_poses(subject, [center], [handle], distance)[0]
+
+
 def _setup(cube_mesh, coil):
     from cunibs.fem import build_context, solve_placement
     from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
@@ -72,10 +79,9 @@ def test_reciprocity_magnitude(cp, cube_mesh, coil):
 
 def test_qfield_reformulation_and_grid_interp(cp, cube_mesh, coil):
     """Steps 3-4: the Q reformulation (exact) and its grid interpolation agree with the functional."""
-    from cunibs.adm.evaluate import evaluate, evaluate_exact, grid_for_placements
+    from cunibs.adm.evaluate import evaluate, evaluate_exact, grid_for_poses
     from cunibs.adm.reciprocity import exact_functional, sample_qfield, solve_adjoint
     from cunibs.adm.target import Target, resolve_target
-    from cunibs.simulation import Placement
 
     ctx, res, dadt_nodes = _setup(cube_mesh, coil)
     tgt_elm = int(cp.argmax(res["magnE"]))
@@ -84,9 +90,9 @@ def test_qfield_reformulation_and_grid_interp(cp, cube_mesh, coil):
     adj = solve_adjoint(ctx, rt)
 
     j = cp.asnumpy(exact_functional(adj.node_weights, dadt_nodes))  # step 2 reference
-    pl = Placement(CENTER, HANDLE, DIST)
+    pl = _pose(ctx, CENTER, HANDLE)
 
-    grid = grid_for_placements(ctx, coil, [pl], spacing_mm=2.0, margin_mm=8.0)
+    grid = grid_for_poses(coil, [pl], spacing_mm=2.0, margin_mm=8.0)
     e_exact = cp.asnumpy(evaluate_exact(adj, coil, pl, DIDT))
     np.testing.assert_allclose(e_exact, j, rtol=1e-3, atol=1e-3)
 
@@ -133,7 +139,6 @@ def test_fourier_matches_brute_angle_sweep(cp, cube_mesh, coil):
     from cunibs.adm.optimize import optimize_placement
     from cunibs.adm.target import Target
     from cunibs.fem import build_context, solve_placement
-    from cunibs.simulation import Placement
 
     ctx = build_context(cube_mesh)
     res0 = solve_placement(ctx, coil.positions_m, coil.moments, CENTER, HANDLE, DIST, DIDT)
@@ -153,7 +158,7 @@ def test_fourier_matches_brute_angle_sweep(cp, cube_mesh, coil):
     x0, y0 = cp.asnumpy(tf[:3, 0]), cp.asnumpy(tf[:3, 1])
     proj = result.best_center_mm
     angles = np.linspace(0, 2 * np.pi, 720, endpoint=False)
-    pls = [Placement(proj, proj + np.cos(a) * y0 + np.sin(a) * x0, DIST) for a in angles]
+    pls = [_pose(ctx, proj, proj + np.cos(a) * y0 + np.sin(a) * x0) for a in angles]
     e = evaluate(recip, coil, pls, DIDT)
     brute_max = float(np.linalg.norm(e, axis=1).max())
 
@@ -164,7 +169,6 @@ def test_directional_optimum_matches_a_brute_angle_sweep(cube_subject, coil):
     """A directional objective is signed, so the optimum is the largest E·ê, not the largest |E·ê|."""
     from cunibs.adm import build_reciprocity, evaluate, optimize_placement
     from cunibs.adm.target import Target
-    from cunibs.simulation import Placement
 
     center = np.array([[50.0, 50.0, 100.0]])
     recip = build_reciprocity(cube_subject, coil, Target([50, 50, 60], [1, 0, 0]), center)
@@ -173,14 +177,14 @@ def test_directional_optimum_matches_a_brute_angle_sweep(cube_subject, coil):
     proj = result.best_center_mm
     angles = np.linspace(0, 2 * np.pi, 720, endpoint=False)
     sweep = [
-        Placement(proj, proj + [50 * np.cos(a), 50 * np.sin(a), 0.0], DIST) for a in angles
+        _pose(cube_subject, proj, proj + [50 * np.cos(a), 50 * np.sin(a), 0.0]) for a in angles
     ]
     brute = evaluate(recip, coil, sweep, DIDT)[:, 0]
 
     assert brute.min() < 0.0 < brute.max()
     assert result.best_objective == pytest.approx(float(brute.max()), rel=5e-3)
     np.testing.assert_allclose(
-        evaluate(recip, coil, result.best_placement, DIDT), result.best_E, rtol=1e-12
+        evaluate(recip, coil, result.best_pose, DIDT), result.best_E, rtol=1e-12
     )
 
 
@@ -257,10 +261,9 @@ def test_resolve_target_reports_how_far_outside_the_region_it_landed(cube_subjec
 def test_a_resolved_target_is_accepted_wherever_a_target_is(cp, cube_subject, coil):
     from cunibs.adm import build_reciprocity, evaluate
     from cunibs.adm.target import Target
-    from cunibs.simulation import Placement
 
     center = np.array([[50.0, 50.0, 100.0]])
-    pl = Placement([50, 50, 100], [50, 150, 100], 4.0)
+    pl = _pose(cube_subject, [50, 50, 100], [50, 150, 100])
     by_target = build_reciprocity(cube_subject.context, coil, Target([50, 50, 60]), center)
     by_roi = build_reciprocity(
         cube_subject.context, coil, cube_subject.roi([50, 50, 60]), center
@@ -315,7 +318,8 @@ def test_optimize_placement_defaults_to_what_the_field_was_built_for(cube_subjec
     )
     implicit = optimize_placement(recip, coil)
     explicit = optimize_placement(recip, coil, centers, distance_mm=6.0)
-    assert implicit.best_placement.distance_mm == 6.0
+    offset = implicit.best_pose.center_mm - implicit.best_center_mm
+    assert np.linalg.norm(offset) == pytest.approx(6.0)
     np.testing.assert_array_equal(implicit.center_objective, explicit.center_objective)
 
 
@@ -377,12 +381,12 @@ def cube_reciprocity(cube_subject, coil):
 
 def test_evaluate_batched_matches_single(cp, cube_reciprocity, coil):
     from cunibs.adm import evaluate
-    from cunibs.simulation import Placement
 
+    ctx = cube_reciprocity.ctx
     pls = [
-        Placement([50, 50, 100], [50, 150, 100], 4.0),
-        Placement([45, 55, 100], [90, 150, 100], 4.0),
-        Placement([55, 45, 100], [10, 150, 100], 6.0),
+        _pose(ctx, [50, 50, 100], [50, 150, 100]),
+        _pose(ctx, [45, 55, 100], [90, 150, 100]),
+        _pose(ctx, [55, 45, 100], [10, 150, 100], 6.0),
     ]
     batched = cp.asnumpy(evaluate(cube_reciprocity, coil, pls, DIDT))
     assert batched.shape == (3, 3)
@@ -390,29 +394,17 @@ def test_evaluate_batched_matches_single(cp, cube_reciprocity, coil):
         np.testing.assert_array_equal(batched[i], evaluate(cube_reciprocity, coil, pl, DIDT))
 
 
-def test_evaluate_frames_matches_the_placement_path(cp, cube_reciprocity, coil):
-    """A frame taken verbatim must give what the same frame derived from a Placement gives.
-
-    This is the contract a cross-code comparison rests on: adopting another code's coil-to-head
-    affine has to be equivalent to re-deriving it here, or the two are evaluating different
-    placements while appearing to agree on the parameters.
-    """
+def test_evaluate_frames_matches_the_pose_path(cp, cube_reciprocity, coil):
+    """A raw frame must give what the same frame as a CoilPose gives."""
     from cunibs.adm import evaluate, evaluate_frames
-    from cunibs.fem.placement import compute_coil_transforms
-    from cunibs.simulation import Placement
 
-    pls = [
-        Placement([50, 50, 100], [50, 150, 100], 4.0),
-        Placement([45, 55, 100], [90, 150, 100], 4.0),
-        Placement([55, 45, 100], [10, 150, 100], 6.0),
-    ]
     ctx = cube_reciprocity.ctx
-    frames = compute_coil_transforms(
-        ctx,
-        cp.asarray([pl.center_mm for pl in pls], dtype=cp.float64),
-        cp.asarray([pl.handle_mm for pl in pls], dtype=cp.float64),
-        cp.asarray([pl.distance_mm for pl in pls], dtype=cp.float64),
-    )
+    pls = [
+        _pose(ctx, [50, 50, 100], [50, 150, 100]),
+        _pose(ctx, [45, 55, 100], [90, 150, 100]),
+        _pose(ctx, [55, 45, 100], [10, 150, 100], 6.0),
+    ]
+    frames = cp.asarray(np.stack([pl.matrix for pl in pls]))
     np.testing.assert_array_equal(
         cp.asnumpy(evaluate_frames(cube_reciprocity, coil, frames, DIDT)),
         cp.asnumpy(evaluate(cube_reciprocity, coil, pls, DIDT)),
@@ -436,19 +428,17 @@ def test_evaluate_frames_ignores_the_scalp(cp, cube_reciprocity, coil):
 def test_evaluate_outside_the_grid_raises(cube_reciprocity, coil):
     """The grid is sized for distance_mm=4; a far larger stand-off leaves it entirely."""
     from cunibs.adm import evaluate
-    from cunibs.simulation import Placement
 
-    far = Placement([50, 50, 100], [50, 150, 100], 200.0)
+    far = _pose(cube_reciprocity.ctx, [50, 50, 100], [50, 150, 100], 200.0)
     with pytest.raises(ValueError, match="outside the reciprocity grid"):
         evaluate(cube_reciprocity, coil, far, DIDT)
 
 
 def test_evaluate_reports_the_offending_sample_in_a_batch(cube_reciprocity, coil):
     from cunibs.adm import evaluate
-    from cunibs.simulation import Placement
 
-    good = Placement([50, 50, 100], [50, 150, 100], 4.0)
-    far = Placement([50, 50, 100], [50, 150, 100], 200.0)
+    good = _pose(cube_reciprocity.ctx, [50, 50, 100], [50, 150, 100])
+    far = _pose(cube_reciprocity.ctx, [50, 50, 100], [50, 150, 100], 200.0)
     with pytest.raises(ValueError, match=r"sample 2 of 3"):
         evaluate(cube_reciprocity, coil, [good, good, far], DIDT)
 
@@ -489,7 +479,6 @@ def test_evaluate_answers_a_dipole_on_each_grid_corner(cp, cube_reciprocity):
 def test_a_single_dipole_at_the_origin_needs_no_margin(cube_subject):
     from cunibs.adm import Target, build_reciprocity, evaluate
     from cunibs.coil import Coil
-    from cunibs.simulation import Placement
 
     dipole = Coil(np.zeros((1, 3)), np.array([[0.0, 0.0, 1.0]]))
     center = [50.0, 50.0, 100.0]
@@ -497,7 +486,8 @@ def test_a_single_dipole_at_the_origin_needs_no_margin(cube_subject):
         cube_subject, dipole, Target([50.0, 50.0, 80.0]), [center], margin_mm=0.0
     )
     assert min(recip.grid.shape) == 2
-    assert np.isfinite(evaluate(recip, dipole, Placement(center, [50.0, 150.0, 100.0]))).all()
+    pose = _pose(cube_subject, center, [50.0, 150.0, 100.0])
+    assert np.isfinite(evaluate(recip, dipole, pose)).all()
 
 
 def test_a_target_compares_by_identity():
@@ -510,9 +500,8 @@ def test_a_target_compares_by_identity():
 
 def test_evaluate_is_linear_in_didt(cp, cube_reciprocity, coil):
     from cunibs.adm import evaluate
-    from cunibs.simulation import Placement
 
-    pl = Placement([50, 50, 100], [50, 150, 100], 4.0)
+    pl = _pose(cube_reciprocity.ctx, [50, 50, 100], [50, 150, 100])
     one = cp.asnumpy(evaluate(cube_reciprocity, coil, pl, 1e6))
     two = cp.asnumpy(evaluate(cube_reciprocity, coil, pl, 2e6))
     np.testing.assert_allclose(two, 2.0 * one, rtol=1e-9)
@@ -535,10 +524,10 @@ def test_optimize_result_fields_consistent(cube_subject, coil):
     assert result.best_objective == pytest.approx(float(objectives.max()), rel=1e-9)
     assert np.linalg.norm(result.best_handle_mm - result.best_center_mm) == pytest.approx(50.0)
 
-    best = result.best_placement
-    np.testing.assert_array_equal(best.center_mm, result.best_center_mm)
-    np.testing.assert_array_equal(best.handle_mm, result.best_handle_mm)
-    assert best.distance_mm == 4.0
+    best = result.best_pose
+    assert np.linalg.norm(best.center_mm - result.best_center_mm) == pytest.approx(4.0)
+    y = (result.best_handle_mm - result.best_center_mm) / 50.0
+    np.testing.assert_allclose(best.rotation[:, 1], y, atol=1e-12)
 
 
 @pytest.fixture(scope="session")
@@ -550,7 +539,7 @@ def patch_target(patch_mesh):
 
 @pytest.mark.realmesh
 def test_reciprocity_matches_forward_on_patch(
-    cp, patch_subject, d70_coil, patch_target, patch_placement
+    cp, patch_subject, d70_coil, patch_target, patch_placement, patch_top_mm
 ):
     """The adjoint functional against ê·E from a forward solve, on multi-tissue geometry.
 
@@ -560,21 +549,19 @@ def test_reciprocity_matches_forward_on_patch(
     from cunibs.adm.reciprocity import exact_functional, solve_adjoint
     from cunibs.adm.target import Target, resolve_target
     from cunibs.fem import solve_placement
-    from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
+    from cunibs.fem.placement import coil_dadt_at_nodes
 
     ctx = patch_subject.context
     res = solve_placement(
         ctx,
         d70_coil.positions_m,
         d70_coil.moments,
-        patch_placement.center_mm,
-        patch_placement.handle_mm,
-        patch_placement.distance_mm,
+        patch_top_mm,
+        patch_top_mm + np.array([0.0, 50.0, 0.0]),
+        DIST,
         DIDT,
     )
-    tf = compute_coil_transform(
-        ctx, patch_placement.center_mm, patch_placement.handle_mm, patch_placement.distance_mm
-    )
+    tf = patch_placement.matrix
     dadt_nodes = coil_dadt_at_nodes(
         d70_coil.positions_m, d70_coil.moments, tf, DIDT, ctx.nodes_mm
     )
@@ -593,7 +580,7 @@ def test_grid_interpolation_error_converges(
     cp, patch_subject, d70_coil, patch_target, patch_placement
 ):
     """Refining the Q-grid must monotonically reduce the interpolation error. Self-validating."""
-    from cunibs.adm.evaluate import evaluate, evaluate_exact, grid_for_placements
+    from cunibs.adm.evaluate import evaluate, evaluate_exact, grid_for_poses
     from cunibs.adm.reciprocity import sample_qfield, solve_adjoint
     from cunibs.adm.target import Target, resolve_target
 
@@ -603,9 +590,7 @@ def test_grid_interpolation_error_converges(
 
     errors = []
     for spacing in (4.0, 2.0, 1.0):
-        grid = grid_for_placements(
-            ctx, d70_coil, [patch_placement], spacing_mm=spacing, margin_mm=8.0
-        )
+        grid = grid_for_poses(d70_coil, [patch_placement], spacing_mm=spacing, margin_mm=8.0)
         exact = cp.asnumpy(evaluate_exact(adj, d70_coil, patch_placement, DIDT))
         approx = cp.asnumpy(evaluate(sample_qfield(adj, grid), d70_coil, patch_placement, DIDT))
         errors.append(float(np.linalg.norm(approx - exact) / np.linalg.norm(exact)))
@@ -677,7 +662,6 @@ def test_optimize_matches_brute_force_on_patch(
     from cunibs.adm.optimize import optimize_placement
     from cunibs.adm.target import Target
     from cunibs.fem.placement import compute_coil_transform
-    from cunibs.simulation import Placement
 
     ctx = patch_subject.context
     centers = patch_top_mm[None]
@@ -690,9 +674,7 @@ def test_optimize_matches_brute_force_on_patch(
     x0, y0 = tf[:3, 0], tf[:3, 1]
     proj = result.best_center_mm
     angles = np.linspace(0, 2 * np.pi, 360, endpoint=False)
-    sweep = [
-        Placement(proj, proj + 50 * (np.cos(a) * y0 + np.sin(a) * x0), 4.0) for a in angles
-    ]
+    sweep = [_pose(ctx, proj, proj + 50 * (np.cos(a) * y0 + np.sin(a) * x0)) for a in angles]
     brute = np.linalg.norm(evaluate(recip, d70_coil, sweep, DIDT), axis=1)
 
     assert result.best_objective == pytest.approx(float(brute.max()), rel=5e-3)
@@ -727,7 +709,6 @@ def test_threads_sharing_a_field_can_sample_it_on_demand(
     from concurrent.futures import ThreadPoolExecutor
 
     from cunibs.adm import Target, build_reciprocity, evaluate
-    from cunibs.simulation import Placement
 
     ctx = patch_subject.context
     corners = patch_top_mm + np.array([[-12.0, -12.0, 0.0], [12.0, 12.0, 0.0]])
@@ -737,7 +718,7 @@ def test_threads_sharing_a_field_can_sample_it_on_demand(
         return build_reciprocity(ctx, d70_coil, target, corners, margin_mm=1.0)
 
     between = [
-        Placement(patch_top_mm + [x, y, 0.0], patch_top_mm + [x, y + 50.0, 0.0])
+        _pose(ctx, patch_top_mm + [x, y, 0.0], patch_top_mm + [x, y + 50.0, 0.0])
         for x in np.linspace(-10.0, 10.0, 6)
         for y in np.linspace(-10.0, 10.0, 6)
     ]
@@ -895,12 +876,11 @@ def test_build_reciprocity_rejects_a_bad_tolerance(cube_subject, coil, tolerance
 def test_evaluate_and_optimize_reject_what_they_cannot_answer(cube_subject, coil):
     from cunibs.adm import build_reciprocity, evaluate, optimize_placement
     from cunibs.adm.target import Target
-    from cunibs.simulation import Placement
 
     center = np.array([50.0, 50.0, 100.0])
     recip = build_reciprocity(cube_subject, coil, Target([50, 50, 60]), center[None])
     with pytest.raises(ValueError, match="didt must be finite"):
-        evaluate(recip, coil, Placement(center, center + [0, 40.0, 0]), float("nan"))
+        evaluate(recip, coil, _pose(cube_subject, center, center + [0, 40.0, 0]), float("nan"))
     with pytest.raises(ValueError, match="resolution must be"):
         optimize_placement(recip, coil, n_samples=1, resolution=1)
     with pytest.raises(ValueError, match="distance_mm must be"):
@@ -910,12 +890,11 @@ def test_evaluate_and_optimize_reject_what_they_cannot_answer(cube_subject, coil
 def test_evaluate_when_dipoles_sit_on_the_grid_faces(cp, cube_mesh):
     """A grid with no margin has the coil's outermost dipoles on its faces, which are in the grid."""
     from cunibs.adm import evaluate
-    from cunibs.adm.evaluate import evaluate_exact, grid_for_placements
+    from cunibs.adm.evaluate import evaluate_exact, grid_for_poses
     from cunibs.adm.reciprocity import sample_qfield, solve_adjoint
     from cunibs.adm.target import Target, resolve_target
     from cunibs.coil import Coil
     from cunibs.fem import build_context
-    from cunibs.simulation import Placement
 
     angle = np.linspace(0.0, 2.0 * np.pi, 24, endpoint=False)
     layers = [
@@ -933,8 +912,8 @@ def test_evaluate_when_dipoles_sit_on_the_grid_faces(cp, cube_mesh):
     adjoint = solve_adjoint(ctx, target)
     for turn in np.linspace(0.1, 3.0, 8):
         handle = [50.0 + 100.0 * np.sin(turn), 50.0 + 100.0 * np.cos(turn), 100.0]
-        pl = Placement([50.0, 50.0, 100.0], handle, 4.0)
-        grid = grid_for_placements(ctx, coil, [pl], spacing_mm=0.5, margin_mm=0.0)
+        pl = _pose(ctx, [50.0, 50.0, 100.0], handle)
+        grid = grid_for_poses(coil, [pl], spacing_mm=0.5, margin_mm=0.0)
         got = evaluate(sample_qfield(adjoint, grid), coil, pl, DIDT)
         exact = cp.asnumpy(evaluate_exact(adjoint, coil, pl, DIDT))
         np.testing.assert_allclose(got, exact, rtol=5e-3, atol=5e-3)

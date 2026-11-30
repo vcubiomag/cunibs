@@ -3,9 +3,11 @@
 A dataset directory holds ``subjects/<id>.h5`` (a head mesh with its EEG caps) and
 ``ladder/<id>_s<NNN>.h5`` (one subject remeshed with every element length scaled by NNN/100).
 
-A target is a 10-10 electrode, the coil 4 mm off the scalp above it, and its handle at 45 degrees
-from posterior, turned about the inward normal. Every placement here is a function of the files
-and those constants, so any machine reproduces it exactly.
+A target is a 10-10 electrode off the midline, the coil resting on the scalp over it at a 4 mm
+casing clearance with its handle 45 degrees posterolateral: the rest pose of
+:meth:`cunibs.Subject.place`, tilted to sit on the curved scalp as a clinician seats it. Every
+placement here is a function of the files and those constants, so any machine reproduces it
+exactly.
 """
 
 from __future__ import annotations
@@ -16,12 +18,11 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import cupy as cp
 import numpy as np
 
 import cunibs
-from cunibs.fem import compute_coil_transforms
-from cunibs.head import project_to_scalp, read_cap
+from cunibs.head import project_to_scalp, read_cap, read_fiducials
+from cunibs.placement.rest import place_sites
 
 if TYPE_CHECKING:
     from benchmarks._run import Context
@@ -30,16 +31,19 @@ GRAY_MATTER = 2
 
 COIL = "MagVenture_C-B70"
 DIDT = 1e6
+CLEARANCE_MM = 4.0
+# The reciprocity searches' candidate frames sit this far out along the scalp normal.
 DISTANCE_MM = 4.0
 HANDLE_ANGLE_DEG = 45.0
-TARGETS = ("C3", "F3", "FCz", "P3")
+# Off the midline, so 45 degrees has a lateral side, and spread over curved scalp: the motor and
+# prefrontal sites, a parietal one, and a temporal one where the coil tilts most.
+TARGETS = ("C3", "F3", "P3", "T7")
 # Every ROI quantity is read over the gray matter within ROI_RADIUS_MM of a point ROI_DEPTH_MM
-# below the target's scalp projection, along the inward normal.
+# below the scalp under the coil, along the inward normal.
 ROI_DEPTH_MM = 20.0
 ROI_RADIUS_MM = 10.0
 
-# Only the handle's direction matters; a long arm keeps it well defined where the scalp is flat.
-_HANDLE_ARM_MM = 60.0
+_coils: dict[str, cunibs.Coil] = {}
 
 
 @dataclass(frozen=True)
@@ -85,35 +89,49 @@ def reference(ctx: Context) -> tuple[str, Path, cunibs.Subject]:
     return sid, path, cunibs.Subject.from_mesh(path)
 
 
-def handle_points(subject, centers_mm, angle_deg: float = HANDLE_ANGLE_DEG) -> np.ndarray:
-    """Handle points at ``angle_deg`` from posterior, about each center's inward scalp normal."""
-    origins, inward = project_to_scalp(subject, centers_mm)
-    posterior = np.array([0.0, -1.0, 0.0])
-    base = posterior - (inward @ posterior)[:, None] * inward
-    base /= np.linalg.norm(base, axis=1, keepdims=True)
-    theta = np.radians(angle_deg)
-    rotated = base * np.cos(theta) + np.cross(inward, base) * np.sin(theta)
-    return origins + _HANDLE_ARM_MM * rotated
-
-
-def placements(subject, mesh_path: Path, labels=TARGETS, angles_deg=(HANDLE_ANGLE_DEG,)):
-    """One :class:`~cunibs.Placement` per (label, angle), labels outermost."""
-    cap = read_cap(mesh_path)
-    centers = np.array([cap[label] for label in labels])
-    out = []
-    for center, *handles in zip(
-        centers, *(handle_points(subject, centers, a) for a in angles_deg), strict=True
-    ):
-        out += [cunibs.Placement(center, h, DISTANCE_MM) for h in handles]
-    return out
+def placements(
+    subject, cap_path: Path, labels=TARGETS, angles_deg=(HANDLE_ANGLE_DEG,), coil=None
+) -> list[cunibs.CoilPose]:
+    """The rest pose of ``coil`` (the benchmark coil by default) at each (label, angle), labels
+    outermost, with the electrodes and fiducials of ``cap_path``'s cap, which ladder rungs carry
+    none of."""
+    if coil is None:
+        coil = _coils.get(COIL) or _coils.setdefault(COIL, cunibs.Coil.load(COIL))
+    sites = [
+        cunibs.Placement(label, float(a), clearance_mm=CLEARANCE_MM)
+        for label in labels
+        for a in angles_deg
+    ]
+    poses, _ = place_sites(
+        subject.context, coil, sites, read_cap(cap_path), read_fiducials(cap_path)
+    )
+    return poses
 
 
 def sites(placements) -> list[tuple]:
-    """The ``(center_mm, handle_mm, distance_mm)`` triples the solver's block calls take."""
-    return [(p.center_mm, p.handle_mm, p.distance_mm) for p in placements]
+    """Stand-in ``(center_mm, handle_mm, distance_mm)`` triples for a solver block call that is
+    also given the poses' ``transforms``, which it solves in their place."""
+    return [(p.center_mm, p.center_mm + p.rotation[:, 1], 0.0) for p in placements]
+
+
+def solve(context, coil, placements, didt: float = DIDT, **kwargs) -> list:
+    """``fem.solve_placements_block`` at the poses themselves."""
+    from cunibs.fem import solve_placements_block
+
+    return solve_placements_block(
+        context,
+        coil.positions_m,
+        coil.moments,
+        sites(placements),
+        didt,
+        transforms=frames(None, placements),
+        **kwargs,
+    )
 
 
 def roi_centers(subject, placements) -> np.ndarray:
+    """A point ``ROI_DEPTH_MM`` below each coil's origin, along the inward normal of the scalp
+    point nearest it."""
     origins, inward = project_to_scalp(subject, np.array([p.center_mm for p in placements]))
     return origins + ROI_DEPTH_MM * inward
 
@@ -123,13 +141,6 @@ def rois(subject, placements) -> list:
     return [subject.roi(c, radius_mm=ROI_RADIUS_MM) for c in roi_centers(subject, placements)]
 
 
-def frames(subject, placements) -> np.ndarray:
-    """The ``(P, 4, 4)`` coil-to-head affines in mm that the solver builds from ``placements``."""
-    return cp.asnumpy(
-        compute_coil_transforms(
-            subject.context,
-            np.array([p.center_mm for p in placements]),
-            np.array([p.handle_mm for p in placements]),
-            np.array([p.distance_mm for p in placements]),
-        )
-    )
+def frames(_subject, placements) -> np.ndarray:
+    """The ``(P, 4, 4)`` coil-to-head affines in mm of ``placements``."""
+    return np.stack([np.asarray(p) for p in placements])

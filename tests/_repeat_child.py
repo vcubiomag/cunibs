@@ -9,9 +9,10 @@ from pathlib import Path
 
 import numpy as np
 
-from cunibs import ConductivityUQConfig, Placement, Subject, load_mesh
+from cunibs import ConductivityUQConfig, Subject, load_mesh
 from cunibs.adm import Target, build_reciprocity, evaluate
 from cunibs.coil import Coil
+from cunibs.placement import scalp_normal_poses
 
 
 def _digest(*arrays: np.ndarray) -> str:
@@ -28,15 +29,13 @@ def digests(mesh_path: Path) -> dict[str, str]:
     centroids = mesh.nodes_mm[mesh.skin_tris].mean(axis=1)
     top = centroids[np.argsort(centroids[:, 2])[-90:]][::10]
     angles = np.linspace(0.0, 6.0, len(top))
-    placements = [
-        Placement(c, c + 40.0 * np.array([np.cos(a), np.sin(a), 0.0]))
-        for c, a in zip(top, angles, strict=True)
-    ]
+    handles = top + 40.0 * np.stack([np.cos(angles), np.sin(angles), 0 * angles], axis=1)
     gray = mesh.tet_barycenters_mm[mesh.tet_tags == 2]
     target = Target(gray[np.argmax(gray[:, 2])] - np.array([0.0, 0.0, 4.0]))
 
     out = {}
     with Subject(mesh) as subject:
+        placements = scalp_normal_poses(subject, top, handles)
         sweep = subject.iter_simulate(
             coil, placements, magnitude=True, vectors=True, potential=True
         )

@@ -1,0 +1,343 @@
+"""The placement API: sites resting on the scalp, posed coils and their clearance, and targeting.
+
+Geometry is checked on a sphere scalp, where the rest and the clearances have closed forms or a
+brute force to compare against; the Subject methods on the cube and the reference head.
+"""
+
+from __future__ import annotations
+
+import math
+import warnings
+
+import numpy as np
+import pytest
+
+from cunibs import CoilIntersectsHeadWarning, CoilPose, Placement
+
+R_MM = 90.0
+
+
+def _icosphere(radius: float, levels: int) -> np.ndarray:
+    t = (1.0 + 5.0**0.5) / 2.0
+    v = np.array(
+        [
+            [-1, t, 0],
+            [1, t, 0],
+            [-1, -t, 0],
+            [1, -t, 0],
+            [0, -1, t],
+            [0, 1, t],
+            [0, -1, -t],
+            [0, 1, -t],
+            [t, 0, -1],
+            [t, 0, 1],
+            [-t, 0, -1],
+            [-t, 0, 1],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ]
+    )
+    tri = v[f]
+    for _ in range(levels):
+        a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
+        tri = np.concatenate(
+            [np.stack(x, 1) for x in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))]
+        )
+    tri = tri / np.linalg.norm(tri, axis=2, keepdims=True) * radius
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    flip = (n * tri.mean(1)).sum(1) < 0
+    tri[flip] = tri[flip][:, [0, 2, 1]]
+    return tri
+
+
+class _Scalp:
+    """The scalp attributes of a solver context, for geometry that reads nothing else."""
+
+    def __init__(self, tri: np.ndarray, cp) -> None:
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        self.skin_verts = cp.asarray(tri)
+        self.skin_tri_normals = cp.asarray(n / np.linalg.norm(n, axis=1, keepdims=True))
+
+
+@pytest.fixture(scope="module")
+def sphere(cp):
+    return _Scalp(_icosphere(R_MM, 6), cp)
+
+
+# Fiducials of a head centred on the origin, facing +y with its left at -x (RAS).
+FIDUCIALS = {
+    "Nz": np.array([0.0, R_MM, 0.0]),
+    "Iz": np.array([0.0, -R_MM, 0.0]),
+    "LPA": np.array([-R_MM, 0.0, 0.0]),
+    "RPA": np.array([R_MM, 0.0, 0.0]),
+}
+
+
+def _site_on_sphere(azimuth_deg: float, polar_deg: float) -> np.ndarray:
+    """A point on the sphere: polar angle from +z, azimuth from +x toward +y."""
+    a, p = math.radians(azimuth_deg), math.radians(polar_deg)
+    return R_MM * np.array([math.sin(p) * math.cos(a), math.sin(p) * math.sin(a), math.cos(p)])
+
+
+def _place(ctx, coil, *sites, fiducials=FIDUCIALS):
+    from cunibs.placement.rest import place_sites
+
+    poses, rests = place_sites(ctx, coil, sites, {}, fiducials)
+    return poses, rests
+
+
+def _brute_rest(cp, rest, theta: float, max_tilt_deg: float = 20.0) -> float:
+    """The lowest seat over a 0.1 degree grid of tilts within the cap."""
+    from cunibs.placement.rest import _seats
+
+    cmap, clusters = rest
+    g = math.radians(0.1)
+    m = math.ceil(math.radians(max_tilt_deg) / g)
+    axis = np.arange(-m, m + 1) * g
+    a, b = np.meshgrid(axis, axis, indexing="ij")
+    keep = np.hypot(a, b) <= math.radians(max_tilt_deg)
+    ab = cp.asarray(np.stack([a[keep], b[keep]], 1))
+    _, seat, flags = _seats(cmap, clusters, theta, ab)
+    assert int(flags.max()) == 0
+    return float(seat.min())
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("coil_name", ["MagStim_D70", "MagStim_DCC"])
+def test_a_rest_is_the_lowest_seat_and_clears_the_scalp(cp, sphere, coil_name):
+    """The rest is no higher than a dense brute force over the tilt cap, and its casing clears
+    the scalp by the clearance after certification."""
+    from cunibs import Coil
+    from cunibs.placement.contact import contact_clusters, contact_frames
+    from cunibs.placement.rest import axis_map
+
+    coil = Coil.load(coil_name)
+    sites = [
+        Placement(_site_on_sphere(az, polar), 45.0)
+        for az, polar in ((180.0, 40.0), (60.0, 10.0), (-30.0, 55.0))
+    ]
+    poses, rests = _place(sphere, coil, *sites)
+    clusters = contact_clusters(coil.contact_m)
+    for pose, rest in zip(poses, rests, strict=True):
+        assert pose.clearance_mm >= 4.0 - 1e-3
+        assert pose.tilt_deg <= 20.0 + 1e-9
+        cmap = axis_map(sphere, rest.press, clusters, 4.0)
+        _, seat, _ = contact_frames(cmap, clusters, cp.asarray(rest.params[None]))
+        brute = _brute_rest(cp, (cmap, clusters), float(rest.params[2]))
+        assert float(seat[0]) <= brute + 1e-3
+        # The certificate moves a seated pose by micrometres.
+        assert np.linalg.norm(pose.center_mm - rest.frame[:3, 3]) < 0.05
+
+
+@pytest.mark.gpu
+def test_a_flat_coil_rests_untilted_at_the_pole_of_a_sphere(sphere):
+    """By symmetry a figure-8 coil over the pole sits along the normal, with its lowest casing
+    point the clearance above the sphere."""
+    from cunibs import Coil
+
+    coil = Coil.load("MagStim_D70")
+    (pose,), _ = _place(sphere, coil, Placement([0.0, 0.0, R_MM], 0.0))
+    assert pose.tilt_deg < 0.5
+    np.testing.assert_allclose(pose.rotation[:, 2], [0.0, 0.0, -1.0], atol=1e-2)
+    assert pose.clearance_mm == pytest.approx(4.0, abs=0.02)
+
+
+@pytest.mark.gpu
+def test_handle_angles_follow_the_clinical_convention(sphere):
+    """0 points the handle posteriorly along the midline, 180 anteriorly, and positive angles turn
+    it away from the midline toward the site's own side, so 45 is posterolateral on both
+    hemispheres."""
+    from cunibs import Coil
+
+    coil = Coil.load("MagStim_D70")
+    vertex = [0.0, 0.0, R_MM]
+    left = _site_on_sphere(180.0, 40.0)
+    right = _site_on_sphere(0.0, 40.0)
+    poses, _ = _place(
+        sphere,
+        coil,
+        Placement(vertex, 0.0, max_tilt_deg=0.0),
+        Placement(vertex, 180.0, max_tilt_deg=0.0),
+        Placement(left, 45.0, max_tilt_deg=0.0),
+        Placement(right, 45.0, max_tilt_deg=0.0),
+        Placement(left, -45.0, max_tilt_deg=0.0),
+    )
+    handle = [p.rotation[:, 1] for p in poses]
+    np.testing.assert_allclose(handle[0], [0.0, -1.0, 0.0], atol=1e-6)
+    np.testing.assert_allclose(handle[1], [0.0, 1.0, 0.0], atol=1e-6)
+    for h, side in ((handle[2], -1.0), (handle[3], 1.0), (handle[4], 1.0)):
+        assert h[1] == pytest.approx(-math.sqrt(0.5), abs=1e-6)
+        assert np.sign(h[0]) == side
+    np.testing.assert_allclose(handle[2] * [-1.0, 1.0, 1.0], handle[3], atol=1e-6)
+
+
+@pytest.mark.gpu
+def test_a_midline_point_takes_only_midline_handles(sphere):
+    """A point within 5 mm of the midsagittal plane has no lateral side."""
+    from cunibs import Coil
+
+    near = _site_on_sphere(0.0, 2.0)
+    with pytest.raises(ValueError, match="CoilPose"):
+        _place(sphere, Coil.load("MagStim_D70"), Placement(near, 30.0))
+
+
+@pytest.mark.gpu
+def test_handle_deg_without_fiducials_raises(sphere):
+    from cunibs import Coil
+
+    with pytest.raises(ValueError, match="fiducials"):
+        _place(sphere, Coil.load("MagStim_D70"), Placement([0, 0, R_MM], 45.0), fiducials={})
+
+
+def _pose_at(height: float, tilt_deg: float = 0.0) -> CoilPose:
+    """The coil above the pole at ``height`` from the centre, its z axis tilted about x."""
+    t = math.radians(tilt_deg)
+    m = np.eye(4)
+    rot = np.array(
+        [[1.0, 0.0, 0.0], [0.0, math.cos(t), -math.sin(t)], [0.0, math.sin(t), math.cos(t)]]
+    )
+    m[:3, :3] = rot @ np.diag([1.0, -1.0, -1.0])
+    m[2, 3] = height
+    return CoilPose(m)
+
+
+@pytest.mark.gpu
+def test_a_point_coil_clearance_is_its_distance_to_the_sphere(sphere):
+    """A coil without a casing is measured at its dipoles: one dipole at the origin is the
+    origin's distance to the polyhedral sphere, inside or out."""
+    from cunibs import Coil
+    from cunibs.placement.clearance import pose_clearances
+
+    coil = Coil(np.zeros((1, 3)), np.array([[0.0, 0.0, 1.0]]))
+    poses = [_pose_at(R_MM + 5.0), _pose_at(R_MM + 0.5), _pose_at(R_MM - 3.0), _pose_at(0.0)]
+    clear = pose_clearances(sphere, coil, np.stack([p.matrix for p in poses]))
+    # The polyhedron lies inside the sphere by at most its chord sag.
+    assert clear[0] == pytest.approx(5.0, abs=0.05)
+    assert clear[1] == pytest.approx(0.5, abs=0.05)
+    assert clear[2] == pytest.approx(-3.0, abs=0.05)
+    assert clear[3] == pytest.approx(-R_MM, abs=0.05)
+
+
+@pytest.mark.gpu
+def test_seating_moves_a_pose_along_its_own_axis(sphere):
+    from cunibs import Coil
+    from cunibs.placement.clearance import pose_clearances, seat_poses
+
+    coil = Coil.load("MagStim_D70")
+    poses = [_pose_at(R_MM - 2.0, 10.0), _pose_at(R_MM + 30.0, -5.0)]
+    seated = seat_poses(sphere, coil, poses, 4.0)
+    for before, after in zip(poses, seated, strict=True):
+        np.testing.assert_array_equal(after.rotation, before.rotation)
+        moved = after.center_mm - before.center_mm
+        assert np.linalg.norm(np.cross(moved, before.rotation[:, 2])) < 0.05
+        assert after.clearance_mm == pytest.approx(4.0, abs=0.02)
+    again = pose_clearances(sphere, coil, np.stack([p.matrix for p in seated]))
+    np.testing.assert_allclose(again, [p.clearance_mm for p in seated], atol=1e-6)
+
+
+@pytest.mark.gpu
+def test_only_poses_on_or_in_the_scalp_warn(sphere):
+    from cunibs import Coil
+    from cunibs.placement.clearance import warn_if_intersecting
+
+    coil = Coil.load("MagStim_D70")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        warn_if_intersecting(sphere, coil, [_pose_at(R_MM + 10.0)])
+    with pytest.warns(CoilIntersectsHeadWarning, match=r"1 of 2 coil poses.*pose 1 enters"):
+        warn_if_intersecting(sphere, coil, [_pose_at(R_MM + 10.0), _pose_at(R_MM - 5.0)])
+
+
+@pytest.mark.gpu
+def test_a_placement_needs_landmarks_the_subject_has(cube_mesh, synthetic_coil):
+    from cunibs import Subject
+
+    with Subject(cube_mesh) as bare:
+        with pytest.raises(ValueError, match="fiducials"):
+            bare.place(synthetic_coil, Placement([60, 50, 100], 45.0))
+        with pytest.raises(ValueError, match="no EEG positions"):
+            bare.place(synthetic_coil, Placement("C3", 45.0))
+
+
+@pytest.mark.gpu
+def test_a_subject_places_at_its_own_labels(cube_mesh, synthetic_coil):
+    from cunibs import Subject
+
+    subject = Subject(
+        cube_mesh,
+        electrodes={"top": [50.0, 50.0, 100.0]},
+        fiducials={"LPA": [0.0, 50.0, 50.0], "RPA": [100.0, 50.0, 50.0]},
+    )
+    try:
+        assert set(subject.electrodes) == {"top"}
+        by_label = subject.place(synthetic_coil, Placement("top", 0.0))
+        by_point = subject.place(synthetic_coil, Placement([50.0, 50.0, 100.0], 0.0))
+        assert by_label == by_point
+        assert by_label.site == Placement("top", 0.0)
+        with pytest.raises(ValueError, match="not one of this subject's electrodes"):
+            subject.place(synthetic_coil, Placement("C3", 0.0))
+    finally:
+        subject.free()
+
+
+@pytest.mark.gpu
+def test_simulate_checks_given_poses_and_trusts_placed_ones(cube_subject, synthetic_coil):
+    site = Placement([50.0, 50.0, 100.0], 180.0)
+    placed = cube_subject.place(synthetic_coil, site)
+    sunk = placed.matrix.copy()
+    sunk[2, 3] -= 10.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        from_site = cube_subject.simulate(synthetic_coil, site)
+        from_pose = cube_subject.simulate(synthetic_coil, placed)
+        lifted = placed.matrix.copy()
+        lifted[2, 3] += 1.0
+        cube_subject.simulate(synthetic_coil, CoilPose(lifted))
+    assert from_site.pose == placed and from_site.placement == site
+    assert from_site.peak_magnE() == from_pose.peak_magnE()
+    with pytest.warns(CoilIntersectsHeadWarning, match="enters the head") as record:
+        cube_subject.simulate(synthetic_coil, CoilPose(sunk))
+    assert record[0].filename == __file__
+    assert cube_subject.clearance(synthetic_coil, CoilPose(sunk)) < 0.0
+
+
+@pytest.mark.gpu
+@pytest.mark.reference
+def test_reference_head_places_at_its_cap(reference_mesh_path):
+    """CHARM's cap is found beside the mesh, a 45 degree C3 handle points back and left, and the
+    rests of a flat and a bent coil clear the scalp."""
+    from cunibs import Coil, Subject
+
+    with Subject.from_mesh(reference_mesh_path) as subject:
+        assert "C3" in subject.electrodes and {"LPA", "RPA"} <= set(subject.fiducials)
+        for name in ("MagVenture_C-B70", "MagStim_DCC"):
+            coil = Coil.load(name)
+            pose = subject.place(coil, Placement("C3", 45.0))
+            handle = pose.rotation[:, 1]
+            assert handle[0] < 0.0 and handle[1] < 0.0
+            assert pose.clearance_mm >= 4.0 - 1e-3
+            assert subject.clearance(coil, pose) == pytest.approx(pose.clearance_mm, abs=1e-5)

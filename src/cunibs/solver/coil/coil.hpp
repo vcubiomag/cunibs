@@ -24,3 +24,73 @@ void launch_dadt_element_average(const float* dadt_nodes, const int* tet_nodes, 
 void launch_place(const double* centers, const double* handles, const double* dists,
                   const double* verts, const double* tnorm, double* out, int* degenerate,
                   int n_pl, int n_tri, cudaStream_t stream);
+
+// A lattice across the press axis in the map frame, in mm: node (i, j) sits at
+// (x0 + i step, y0 + j step), and arrays over it are (nx, ny) row-major.
+struct ContactMapGeom {
+    float x0;
+    float y0;
+    float step;
+    int nx;
+    int ny;
+};
+
+// The map frame in world mm: its origin on the scalp, the two axes across the press axis and the
+// outward press axis itself.
+struct ContactFrame {
+    double origin[3];
+    double t1[3];
+    double t2[3];
+    double n0[3];
+};
+
+// The height along the press axis below which a point comes within clearance of the scalp, at
+// each lattice node (-inf where no scalp lies under it). verts (n_tri, 3, 3) and normals
+// (n_tri, 3) are the scalp in the map frame; bits is (nx * ny) scratch.
+void launch_contact_map(const float* verts, const float* normals, int n_tri,
+                        const ContactMapGeom& g, float clearance, unsigned* bits, float* height,
+                        cudaStream_t stream);
+
+// The map's sparse table: out (levels, nx, ny), level k at (i, j) the largest height over the
+// 2^k x 2^k nodes from (i, j), clipped at the lattice edge; level 0 is the map itself.
+void launch_contact_rmq(const float* height, const ContactMapGeom& g, int levels, float* out,
+                        cudaStream_t stream);
+
+// Frames (n_poses, 4, 4) world mm, seats (n_poses,) and fault flags for poses (n_poses, 5) =
+// (u, v, theta, a, b) seated on the map. nmap is (ng.nx, ng.ny, 3) unnormalised local normals in
+// the map frame; clusters (n_clusters, 4) are each cluster's coil-frame box centre (and radius) in
+// mm and cl_ext (n_clusters, 4) its half-extents, cl_ptr its CSR into points (n_points, 3)
+// coil-frame mm, with each cluster's head-most point first. rmq is the map's sparse table.
+void launch_contact_pose(const double* params, int n_poses, const ContactFrame& frame,
+                         const float* height, const ContactMapGeom& g, const float* rmq,
+                         int rmq_levels, const float* nmap, const ContactMapGeom& ng,
+                         const float* clusters, const float* cl_ext, const int* cl_ptr,
+                         int n_clusters, const float* points, double* frames, float* seat,
+                         int* flags, cudaStream_t stream);
+
+// A uniform grid of scalp triangles: cells of side size from origin (world mm), n per axis.
+struct ScalpBins {
+    double origin[3];
+    float size;
+    int n[3];
+};
+
+// For each frame (n_frames, 4, 4) placing the casing triangles (n_casing, 3, 3) (coil-frame mm),
+// each casing triangle's least distance to the scalp triangles (bin-relative mm, binned by
+// cell_ptr / cell_tri, each entry's triangle's bounding sphere (centre, radius) in sphere) and the
+// unit vector from the scalp's closest point to the casing's, out (n_frames, n_casing, 4);
+// distance inf when nothing lies within reach, or for a triangle active (optional) leaves out.
+void launch_casing_clearance(const double* frame, int n_frames, const float* casing,
+                             int n_casing, const float* scalp, const float* scalp_n,
+                             const int* cell_ptr, const int* cell_tri, const float* sphere,
+                             const ScalpBins& bins, float reach, const unsigned char* active,
+                             float* out, cudaStream_t stream);
+
+// From the contacts con (n_frames, n_casing, 4) of launch_casing_clearance: each pose's least
+// distance (clear), and for one short of clearance - tol the shortest first-order push clearing
+// its contacts within clearance + reach, added to its frame (moved its length). status: 0 clear,
+// 1 moved, 2 too many contacts for the device (solve on the host), 3 no translation clears it.
+// active (n_casing) then marks the triangles the largest move can bring within clearance + reach.
+void launch_casing_push(const float* con, int n_frames, int n_casing, double clearance,
+                        double reach, double tol, double* frames, int* status, double* moved,
+                        float* clear, unsigned char* active, cudaStream_t stream);

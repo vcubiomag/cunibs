@@ -1,0 +1,1132 @@
+#include "coil/coil.hpp"
+#include "core/device_math.cuh"
+#include "core/launch.cuh"
+
+#include <cuda/std/array>
+#include <math_constants.h>
+
+#include <algorithm>
+#include <cfloat>
+#include <climits>
+#include <cstdint>
+#include <stdexcept>
+
+// A coil in contact with the scalp, for a search over many poses pressed along one axis.
+//
+// The map frame is the press axis n0 and two axes across it, with the origin on the scalp. Along
+// any line parallel to n0 the coil must stay above the highest point within the clearance d of the
+// scalp, and that height, as a function of where the line crosses the plane across n0, does not
+// depend on where the coil is centred. So one map serves every pose in a search: a pose's seat is
+// the largest of (map height - axial offset) over its contact points.
+
+namespace {
+
+// Order-preserving image of a float as an unsigned integer, so an integer atomic maximum takes a
+// float maximum. 0 is below every float's image and reads back as -inf.
+__device__ __forceinline__ unsigned ordered_bits(float x) {
+    const unsigned b = __float_as_uint(x);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+__device__ __forceinline__ float from_ordered_bits(unsigned b) {
+    if (b == 0u) return -CUDART_INF_F;
+    return __uint_as_float((b & 0x80000000u) ? (b & 0x7fffffffu) : ~b);
+}
+
+// The highest z at which the point (0, 0, z) lies within d of triangle (a, b, c), whose corners
+// are given relative to the line in x and y and absolutely in z; -inf if the line misses the
+// triangle thickened by d. That solid is a sphere at each corner, a cylinder on each edge and a
+// slab over the face, so the answer is the highest exit from any of the seven.
+__device__ float line_top(const float (&a)[3], const float (&b)[3], const float (&c)[3], float d) {
+    const float d2 = d * d;
+    float best = -CUDART_INF_F;
+    const float* corner[3] = {a, b, c};
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const float* v = corner[k];
+        const float r2 = fmaf(v[0], v[0], v[1] * v[1]);
+        if (r2 <= d2) best = fmaxf(best, v[2] + sqrtf(d2 - r2));
+    }
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const float* p0 = corner[k];
+        const float* p1 = corner[(k + 1) % 3];
+        const float ex = p1[0] - p0[0], ey = p1[1] - p0[1], ez = p1[2] - p0[2];
+        const float ee = fmaf(ex, ex, fmaf(ey, ey, ez * ez));
+        const float lat = fmaf(ex, ex, ey * ey);
+        // A vertical edge's cylinder tops out at its upper corner's sphere.
+        if (!(lat > 0.0f) || !(ee > 0.0f)) continue;
+        // With w = (0, 0, z) - p0 and s = z - p0.z: |w|^2 - (w.e)^2 / ee = d^2 is a quadratic in s.
+        const float alpha = -(p0[0] * ex + p0[1] * ey);
+        const float beta = fmaf(p0[0], p0[0], p0[1] * p0[1]);
+        const float qa = lat / ee;
+        const float qb = alpha * ez / ee;
+        const float qc = beta - alpha * alpha / ee - d2;
+        const float disc = qb * qb - qa * qc;
+        if (disc < 0.0f) continue;
+        const float s = (qb + sqrtf(disc)) / qa;
+        // Only where the closest point on the edge's line lies on the segment.
+        const float t = (alpha + s * ez) / ee;
+        if (t >= 0.0f && t <= 1.0f) best = fmaxf(best, p0[2] + s);
+    }
+    const float ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    const float ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    float n[3] = {ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2],
+                  ab[0] * ac[1] - ab[1] * ac[0]};
+    const float nn = sqrtf(fmaf(n[0], n[0], fmaf(n[1], n[1], n[2] * n[2])));
+    if (nn > 0.0f && n[2] != 0.0f) {
+        n[0] /= nn;
+        n[1] /= nn;
+        n[2] /= nn;
+        // (p - a) . n for p = (0, 0, z) is c0 + n.z z; the slab is |that| <= d.
+        const float c0 = -(a[0] * n[0] + a[1] * n[1] + a[2] * n[2]);
+        const float t1 = (-d - c0) / n[2], t2 = (d - c0) / n[2];
+        float lo = fminf(t1, t2), hi = fmaxf(t1, t2);
+        // Within the triangle's prism: on the inner side of each edge's plane through n, each
+        // side linear in z, so each clips the interval.
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+            const float* p0 = corner[k];
+            const float* p1 = corner[(k + 1) % 3];
+            const float* p2 = corner[(k + 2) % 3];
+            const float e[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
+            float m[3] = {n[1] * e[2] - n[2] * e[1], n[2] * e[0] - n[0] * e[2],
+                          n[0] * e[1] - n[1] * e[0]};
+            const float side = m[0] * (p2[0] - p0[0]) + m[1] * (p2[1] - p0[1]) +
+                               m[2] * (p2[2] - p0[2]);
+            if (side < 0.0f) {
+                m[0] = -m[0];
+                m[1] = -m[1];
+                m[2] = -m[2];
+            }
+            // m . ((0, 0, z) - p0) >= 0, that is m.z z >= m . p0.
+            const float mp = m[0] * p0[0] + m[1] * p0[1] + m[2] * p0[2];
+            if (m[2] > 0.0f) {
+                lo = fmaxf(lo, mp / m[2]);
+            } else if (m[2] < 0.0f) {
+                hi = fminf(hi, mp / m[2]);
+            } else if (mp > 0.0f) {
+                lo = CUDART_INF_F;
+            }
+        }
+        if (lo <= hi) best = fmaxf(best, hi);
+    }
+    return best;
+}
+
+// A triangle whose outward normal points this far away from the press axis lies below the part of
+// the closed scalp that faces it, and its thickened copy never reaches above that part's.
+constexpr float kBackFacing = -0.2f;
+
+// One warp per scalp triangle, its lanes over the lattice nodes under its thickened footprint.
+// Triangles are in the map frame (x, y across the press axis, z along it) in mm.
+__global__ void __launch_bounds__(kBlock)
+    contact_map_kernel(const float* __restrict__ verts, const float* __restrict__ normals,
+                       int n_tri, ContactMapGeom g, float d, unsigned* __restrict__ bits) {
+    const int tri = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / kWarp);
+    const int lane = static_cast<int>(threadIdx.x % kWarp);
+    if (tri >= n_tri || normals[3 * tri + 2] < kBackFacing) return;
+    float v[3][3];
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+#pragma unroll
+        for (int c = 0; c < 3; ++c) v[k][c] = verts[9 * tri + 3 * k + c];
+    }
+    const float x_lo = fminf(v[0][0], fminf(v[1][0], v[2][0])) - d;
+    const float x_hi = fmaxf(v[0][0], fmaxf(v[1][0], v[2][0])) + d;
+    const float y_lo = fminf(v[0][1], fminf(v[1][1], v[2][1])) - d;
+    const float y_hi = fmaxf(v[0][1], fmaxf(v[1][1], v[2][1])) + d;
+    const int i0 = max(static_cast<int>(ceilf((x_lo - g.x0) / g.step)), 0);
+    const int i1 = min(static_cast<int>(floorf((x_hi - g.x0) / g.step)), g.nx - 1);
+    const int j0 = max(static_cast<int>(ceilf((y_lo - g.y0) / g.step)), 0);
+    const int j1 = min(static_cast<int>(floorf((y_hi - g.y0) / g.step)), g.ny - 1);
+    if (i1 < i0 || j1 < j0) return;
+    const int ny = j1 - j0 + 1;
+    const int count = (i1 - i0 + 1) * ny;
+    for (int k = lane; k < count; k += kWarp) {
+        const int i = i0 + k / ny, j = j0 + k % ny;
+        const float x = g.x0 + static_cast<float>(i) * g.step;
+        const float y = g.y0 + static_cast<float>(j) * g.step;
+        const float a[3] = {v[0][0] - x, v[0][1] - y, v[0][2]};
+        const float b[3] = {v[1][0] - x, v[1][1] - y, v[1][2]};
+        const float c[3] = {v[2][0] - x, v[2][1] - y, v[2][2]};
+        const float top = line_top(a, b, c, d);
+        if (top > -CUDART_INF_F) {
+            const unsigned key = ordered_bits(top);
+            unsigned* slot = bits + static_cast<std::int64_t>(i) * g.ny + j;
+            if (key > *slot) atomicMax(slot, key);
+        }
+    }
+}
+
+__global__ void contact_map_finish_kernel(const unsigned* __restrict__ bits, std::int64_t n,
+                                          float* __restrict__ height) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) height[i] = from_ordered_bits(bits[i]);
+}
+
+// One level of the map's sparse table: out at (i, j) is the largest height over the 2^k x 2^k
+// nodes from (i, j), from level k - 1's four squares of half the side, clipped at the lattice edge.
+__global__ void contact_rmq_kernel(const float* __restrict__ in, ContactMapGeom g, int half,
+                                   float* __restrict__ out) {
+    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (t >= static_cast<std::int64_t>(g.nx) * g.ny) return;
+    const int i = static_cast<int>(t / g.ny), j = static_cast<int>(t % g.ny);
+    const int i2 = min(i + half, g.nx - 1), j2 = min(j + half, g.ny - 1);
+    out[t] = fmaxf(fmaxf(in[t], in[static_cast<std::int64_t>(i) * g.ny + j2]),
+                   fmaxf(in[static_cast<std::int64_t>(i2) * g.ny + j],
+                         in[static_cast<std::int64_t>(i2) * g.ny + j2]));
+}
+
+// Lookups past the lattice: the search has no scalp there to rest on, which must never read as
+// "nothing to touch".
+constexpr int kOffMap = 1;
+// The local normal's lattice does not reach the pose's centre.
+constexpr int kOffNormals = 2;
+
+// The map's height at (x, y), bilinear between its nodes. A node no scalp lies under is -inf; a
+// lookup touching one takes the largest of the others, which only ever seats a coil higher.
+__device__ __forceinline__ float map_at(const float* __restrict__ h, const ContactMapGeom& g,
+                                        float x, float y, int& flags) {
+    const float fx = (x - g.x0) / g.step, fy = (y - g.y0) / g.step;
+    const float ix = floorf(fx), iy = floorf(fy);
+    if (!(ix >= 0.0f && iy >= 0.0f && ix < static_cast<float>(g.nx - 1) &&
+          iy < static_cast<float>(g.ny - 1))) {
+        flags |= kOffMap;
+        return -CUDART_INF_F;
+    }
+    const int i = static_cast<int>(ix), j = static_cast<int>(iy);
+    const float tx = fx - ix, ty = fy - iy;
+    const float* row = h + static_cast<std::int64_t>(i) * g.ny + j;
+    const float h00 = __ldg(row), h01 = __ldg(row + 1);
+    const float h10 = __ldg(row + g.ny), h11 = __ldg(row + g.ny + 1);
+    const float lo = fminf(fminf(h00, h01), fminf(h10, h11));
+    if (lo > -CUDART_INF_F) {
+        const float a = fmaf(ty, h01 - h00, h00), b = fmaf(ty, h11 - h10, h10);
+        return fmaf(tx, b - a, a);
+    }
+    return fmaxf(fmaxf(h00, h01), fmaxf(h10, h11));
+}
+
+// The largest map height a bilinear lookup in [x_lo, x_hi] x [y_lo, y_hi] can return: the largest
+// node over the cells the box touches, from the map's sparse table (levels of 2^k-node squares),
+// as squares of the shorter side's largest power of two tiling the box.
+__device__ __forceinline__ float range_max_at(const float* __restrict__ rmq, int levels,
+                                              const ContactMapGeom& g, float x_lo, float x_hi,
+                                              float y_lo, float y_hi, int& flags) {
+    const int i0 = static_cast<int>(floorf((x_lo - g.x0) / g.step));
+    const int i1 = static_cast<int>(floorf((x_hi - g.x0) / g.step)) + 1;
+    const int j0 = static_cast<int>(floorf((y_lo - g.y0) / g.step));
+    const int j1 = static_cast<int>(floorf((y_hi - g.y0) / g.step)) + 1;
+    if (i0 < 0 || j0 < 0 || i1 >= g.nx || j1 >= g.ny) {
+        flags |= kOffMap;
+        return -CUDART_INF_F;
+    }
+    const int side = min(i1 - i0, j1 - j0) + 1;
+    const int k = min(31 - __clz(side), levels - 1);
+    const int len = 1 << k;
+    const float* t = rmq + static_cast<std::int64_t>(k) * g.nx * g.ny;
+    float m = -CUDART_INF_F;
+    for (int i = i0;; i += len) {
+        const int ia = min(i, i1 - len + 1);
+        for (int j = j0;; j += len) {
+            const int ja = min(j, j1 - len + 1);
+            m = fmaxf(m, __ldg(t + static_cast<std::int64_t>(ia) * g.ny + ja));
+            if (ja + len > j1) break;
+        }
+        if (ia + len > i1) break;
+    }
+    return m;
+}
+
+// An upper bound on (map height - axial offset) over a coil-frame box, centre c and half-extents
+// e, placed by the axes (ax, ay, az) at (u, v): the box's map-frame bounding box, whose half-widths
+// are |ax_i| e_x + |ay_i| e_y + |az_i| e_z, read through the sparse table, less its lowest offset.
+__device__ __forceinline__ float box_bound(const float* __restrict__ rmq, int levels,
+                                           const ContactMapGeom& g, float u, float v,
+                                           const float (&ax)[3], const float (&ay)[3],
+                                           const float (&az)[3], float4 c, float4 e, int& flags) {
+    float w[3], r[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        w[i] = fmaf(c.x, ax[i], fmaf(c.y, ay[i], c.z * az[i]));
+        // The margin covers fp32 rounding between this and the points' own placement.
+        r[i] = fmaf(fabsf(ax[i]), e.x, fmaf(fabsf(ay[i]), e.y, fabsf(az[i]) * e.z)) + 1e-3f;
+    }
+    return range_max_at(rmq, levels, g, u + w[0] - r[0], u + w[0] + r[0], v + w[1] - r[1],
+                        v + w[1] + r[1], flags) -
+           (w[2] - r[2]);
+}
+
+// The unit normal of the smoothed scalp at (x, y), from its lattice of unnormalised normals.
+__device__ __forceinline__ void normal_at(const float* __restrict__ nmap,
+                                          const ContactMapGeom& g, float x, float y, float (&n)[3],
+                                          int& flags) {
+    const float fx = fminf(fmaxf((x - g.x0) / g.step, 0.0f), static_cast<float>(g.nx - 1));
+    const float fy = fminf(fmaxf((y - g.y0) / g.step, 0.0f), static_cast<float>(g.ny - 1));
+    if (fx != (x - g.x0) / g.step || fy != (y - g.y0) / g.step) flags |= kOffNormals;
+    const int i = min(static_cast<int>(fx), g.nx - 2), j = min(static_cast<int>(fy), g.ny - 2);
+    const float tx = fx - static_cast<float>(i), ty = fy - static_cast<float>(j);
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float* p = nmap + (static_cast<std::int64_t>(i) * g.ny + j) * 3 + c;
+        const float a = fmaf(ty, p[3] - p[0], p[0]);
+        const float b = fmaf(ty, p[3 * g.ny + 3] - p[3 * g.ny], p[3 * g.ny]);
+        n[c] = fmaf(tx, b - a, a);
+    }
+    const float inv = rsqrtf(fmaf(n[0], n[0], fmaf(n[1], n[1], n[2] * n[2])));
+    n[0] *= inv;
+    n[1] *= inv;
+    n[2] *= inv;
+}
+
+__device__ __forceinline__ void rotate_about(const float (&k)[3], float c, float s, float (&v)[3]) {
+    const float kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+    const float x[3] = {k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2],
+                        k[0] * v[1] - k[1] * v[0]};
+#pragma unroll
+    for (int i = 0; i < 3; ++i) v[i] = v[i] * c + x[i] * s + k[i] * kv * (1.0f - c);
+}
+
+// The coil axes in the map frame for pose (u, v, theta, a, b). With zero tilt the coil's z axis
+// is the inward local normal at (u, v), and its handle is the map frame's direction theta carried
+// onto the local tangent plane by the smallest rotation that takes the press axis to that normal,
+// so theta means the same thing everywhere in the window. The tilt then turns the coil by a about
+// its own x axis and b about its own y axis, through its origin.
+constexpr float kInvPi = 0.318309886183790671538f;
+
+__device__ __forceinline__ void pose_axes(float u, float v, float theta, float ta, float tb,
+                                          const float* __restrict__ nmap,
+                                          const ContactMapGeom& ng, float (&x)[3], float (&y)[3],
+                                          float (&z)[3], int& flags) {
+    float n[3];
+    normal_at(nmap, ng, u, v, n, flags);
+    // sincospif reduces its argument exactly, so it needs no slow path: sincosf's is a real call,
+    // and the values live across it spill to the stack inside the pose's later loops.
+    float s, c;
+    sincospif(theta * kInvPi, &s, &c);
+    // R = I + [k]x + [k]x^2 / (1 + n.z) with k = z_hat x n = (-n.y, n.x, 0) takes z_hat to n.
+    const float kx = -n[1], ky = n[0], inv = 1.0f / (1.0f + n[2]);
+    const float h0[3] = {c, s, 0.0f};
+    // [k]x h = k x h; [k]x^2 h = k (k.h) - h |k|^2.
+    const float kh = kx * h0[0] + ky * h0[1];
+    const float kk = kx * kx + ky * ky;
+    const float kxh[3] = {ky * h0[2] - 0.0f * h0[1], 0.0f * h0[0] - kx * h0[2],
+                          kx * h0[1] - ky * h0[0]};
+    y[0] = h0[0] + kxh[0] + (kx * kh - h0[0] * kk) * inv;
+    y[1] = h0[1] + kxh[1] + (ky * kh - h0[1] * kk) * inv;
+    y[2] = h0[2] + kxh[2] + (0.0f - h0[2] * kk) * inv;
+    z[0] = -n[0];
+    z[1] = -n[1];
+    z[2] = -n[2];
+    x[0] = y[1] * z[2] - y[2] * z[1];
+    x[1] = y[2] * z[0] - y[0] * z[2];
+    x[2] = y[0] * z[1] - y[1] * z[0];
+    const float w[3] = {ta * x[0] + tb * y[0], ta * x[1] + tb * y[1], ta * x[2] + tb * y[2]};
+    const float angle = sqrtf(fmaf(w[0], w[0], fmaf(w[1], w[1], w[2] * w[2])));
+    if (angle > 0.0f) {
+        const float k[3] = {w[0] / angle, w[1] / angle, w[2] / angle};
+        float sa, ca;
+        sincospif(angle * kInvPi, &sa, &ca);
+        rotate_about(k, ca, sa, x);
+        rotate_about(k, ca, sa, y);
+        rotate_about(k, ca, sa, z);
+    }
+}
+
+// One warp per pose: its axes, then its seat, the largest map height less axial offset over the
+// contact points. Each cluster of points is first bounded by the map's maximum under its box less
+// the box's lowest offset, and only clusters whose bound beats the seat so far are read point by
+// point, so the seat is the full maximum over every point.
+__global__ void __launch_bounds__(kBlock)
+    contact_pose_kernel(const double* __restrict__ params, int n_poses, ContactFrame frame,
+                        const float* __restrict__ height, ContactMapGeom g,
+                        const float* __restrict__ rmq, int rmq_levels,
+                        const float* __restrict__ nmap, ContactMapGeom ng,
+                        const float4* __restrict__ clusters, const float4* __restrict__ cl_ext,
+                        const int* __restrict__ cl_ptr,
+                        int n_clusters, const float* __restrict__ points,
+                        double* __restrict__ frames, float* __restrict__ seat,
+                        int* __restrict__ flags_out) {
+    const int pose = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / kWarp);
+    const int lane = static_cast<int>(threadIdx.x % kWarp);
+    if (pose >= n_poses) return;
+    const double* p = params + static_cast<std::int64_t>(pose) * 5;
+    const float u = static_cast<float>(p[0]), v = static_cast<float>(p[1]);
+    int flags = 0;
+    // A non-finite pose would index the lattices with garbage.
+    if (!(isfinite(p[0]) && isfinite(p[1]) && isfinite(p[2]) && isfinite(p[3]) && isfinite(p[4]))) {
+        if (lane == 0) {
+            seat[pose] = CUDART_NAN_F;
+            flags_out[pose] = kOffMap;
+            for (int k = 0; k < 16; ++k) {
+                frames[static_cast<std::int64_t>(pose) * 16 + k] = CUDART_NAN;
+            }
+        }
+        return;
+    }
+    float ax[3], ay[3], az[3];
+    pose_axes(u, v, static_cast<float>(p[2]), static_cast<float>(p[3]),
+              static_cast<float>(p[4]), nmap, ng, ax, ay, az, flags);
+
+    // A point at coil-frame c sits at R c from the origin: across the axis at (u, v) + (R c).xy
+    // and along it at (R c).z above the origin.
+    auto place = [&](float cx, float cy, float cz, float (&w)[3]) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) w[i] = fmaf(cx, ax[i], fmaf(cy, ay[i], cz * az[i]));
+    };
+    auto exact = [&](int k) {
+        float w[3];
+        place(__ldg(points + 3 * k), __ldg(points + 3 * k + 1), __ldg(points + 3 * k + 2), w);
+        return map_at(height, g, u + w[0], v + w[1], flags) - w[2];
+    };
+
+    // Each cluster's first point, the one nearest the head, bounds the seat from below.
+    float h = -CUDART_INF_F;
+    for (int k = lane; k < n_clusters; k += kWarp) h = fmaxf(h, exact(__ldg(cl_ptr + k)));
+    for (int off = kWarp / 2; off > 0; off /= 2) h = fmaxf(h, __shfl_xor_sync(kFullWarp, h, off));
+
+    for (int base = 0; base < n_clusters; base += kWarp) {
+        const int k = base + lane;
+        float bound = -CUDART_INF_F;
+        if (k < n_clusters) {
+            bound = box_bound(rmq, rmq_levels, g, u, v, ax, ay, az, __ldg(clusters + k),
+                              __ldg(cl_ext + k), flags);
+        }
+        unsigned queue = __ballot_sync(kFullWarp, bound > h);
+        while (queue != 0u) {
+            const int src = __ffs(queue) - 1;
+            queue &= queue - 1u;
+            if (__shfl_sync(kFullWarp, bound, src) <= h) continue;
+            const int c = base + src;
+            const int lo = __ldg(cl_ptr + c), hi = __ldg(cl_ptr + c + 1);
+            float best = -CUDART_INF_F;
+            for (int j = lo + 1 + lane; j < hi; j += kWarp) best = fmaxf(best, exact(j));
+            for (int off = kWarp / 2; off > 0; off /= 2) {
+                best = fmaxf(best, __shfl_xor_sync(kFullWarp, best, off));
+            }
+            h = fmaxf(h, best);
+        }
+    }
+    for (int off = kWarp / 2; off > 0; off /= 2) flags |= __shfl_xor_sync(kFullWarp, flags, off);
+    if (lane != 0) return;
+
+    seat[pose] = h;
+    flags_out[pose] = flags;
+    // Map-frame axes and origin to world: columns t1, t2, n0 and the scalp origin.
+    double* m = frames + static_cast<std::int64_t>(pose) * 16;
+    const double org[3] = {static_cast<double>(u), static_cast<double>(v),
+                           static_cast<double>(h)};
+    const float* cols[3] = {ax, ay, az};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            const float* a = cols[c];
+            m[r * 4 + c] = frame.t1[r] * a[0] + frame.t2[r] * a[1] + frame.n0[r] * a[2];
+        }
+        m[r * 4 + 3] =
+            frame.origin[r] + frame.t1[r] * org[0] + frame.t2[r] * org[1] + frame.n0[r] * org[2];
+        m[12 + r] = 0.0;
+    }
+    m[15] = 1.0;
+}
+
+}  // namespace
+
+void launch_contact_map(const float* verts, const float* normals, int n_tri,
+                        const ContactMapGeom& g, float clearance, unsigned* bits, float* height,
+                        cudaStream_t stream) {
+    const std::int64_t n = static_cast<std::int64_t>(g.nx) * g.ny;
+    check_cuda(cudaMemsetAsync(bits, 0, static_cast<std::size_t>(n) * sizeof(unsigned), stream),
+               "contact_map", "memset");
+    launch_threads(static_cast<std::int64_t>(n_tri) * kWarp, contact_map_kernel, stream, verts,
+                   normals, n_tri, g, clearance, bits);
+    launch_threads(n, contact_map_finish_kernel, stream, bits, n, height);
+}
+
+void launch_contact_rmq(const float* height, const ContactMapGeom& g, int levels, float* out,
+                        cudaStream_t stream) {
+    const std::int64_t n = static_cast<std::int64_t>(g.nx) * g.ny;
+    check_cuda(cudaMemcpyAsync(out, height, n * sizeof(float), cudaMemcpyDeviceToDevice, stream),
+               "contact_rmq", "copy");
+    for (int k = 1; k < levels; ++k) {
+        launch_threads(n, contact_rmq_kernel, stream, out + (k - 1) * n, g, 1 << (k - 1),
+                       out + k * n);
+    }
+}
+
+void launch_contact_pose(const double* params, int n_poses, const ContactFrame& frame,
+                         const float* height, const ContactMapGeom& g, const float* rmq,
+                         int rmq_levels, const float* nmap, const ContactMapGeom& ng,
+                         const float* clusters, const float* cl_ext, const int* cl_ptr,
+                         int n_clusters, const float* points, double* frames, float* seat,
+                         int* flags, cudaStream_t stream) {
+    if (n_clusters <= 0) {
+        throw std::invalid_argument("contact_pose: the coil has no contact points");
+    }
+    launch_threads(static_cast<std::int64_t>(n_poses) * kWarp, contact_pose_kernel, stream,
+                   params, n_poses, frame, height, g, rmq, rmq_levels, nmap, ng,
+                   reinterpret_cast<const float4*>(clusters),
+                   reinterpret_cast<const float4*>(cl_ext), cl_ptr, n_clusters, points, frames,
+                   seat, flags);
+}
+
+namespace {
+
+// Closest points c1, c2 between segments p1-q1 and p2-q2 (Ericson 5.1.9); returns the squared
+// distance.
+__device__ float seg_seg_d2(const float3 p1, const float3 q1, const float3 p2, const float3 q2,
+                            float3& c1, float3& c2) {
+    auto sub = [](float3 a, float3 b) { return make_float3(a.x - b.x, a.y - b.y, a.z - b.z); };
+    auto dot = [](float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    const float3 d1 = sub(q1, p1), d2 = sub(q2, p2), r = sub(p1, p2);
+    const float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r);
+    float s, t;
+    if (a <= 1e-12f && e <= 1e-12f) {
+        s = t = 0.0f;
+    } else if (a <= 1e-12f) {
+        s = 0.0f;
+        t = fminf(fmaxf(f / e, 0.0f), 1.0f);
+    } else {
+        const float c = dot(d1, r);
+        if (e <= 1e-12f) {
+            t = 0.0f;
+            s = fminf(fmaxf(-c / a, 0.0f), 1.0f);
+        } else {
+            const float b = dot(d1, d2), denom = a * e - b * b;
+            s = denom != 0.0f ? fminf(fmaxf((b * f - c * e) / denom, 0.0f), 1.0f) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f) {
+                t = 0.0f;
+                s = fminf(fmaxf(-c / a, 0.0f), 1.0f);
+            } else if (t > 1.0f) {
+                t = 1.0f;
+                s = fminf(fmaxf((b - c) / a, 0.0f), 1.0f);
+            }
+        }
+    }
+    c1 = make_float3(p1.x + d1.x * s, p1.y + d1.y * s, p1.z + d1.z * s);
+    c2 = make_float3(p2.x + d2.x * t, p2.y + d2.y * t, p2.z + d2.z * t);
+    const float3 d = sub(c1, c2);
+    return dot(d, d);
+}
+
+// Squared distance from p to triangle (a, b, c) and the closest point q on it (Ericson 5.1.5).
+__device__ float pt_tri_d2(const float3 p, const float3 a, const float3 b, const float3 c,
+                           float3& q) {
+    auto sub = [](float3 x, float3 y) { return make_float3(x.x - y.x, x.y - y.y, x.z - y.z); };
+    auto dot = [](float3 x, float3 y) { return x.x * y.x + x.y * y.y + x.z * y.z; };
+    const float3 ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
+    const float d1 = dot(ab, ap), d2 = dot(ac, ap);
+    const float3 bp = sub(p, b);
+    const float d3 = dot(ab, bp), d4 = dot(ac, bp);
+    const float3 cp = sub(p, c);
+    const float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    const float vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
+    if (d1 <= 0.0f && d2 <= 0.0f) {
+        q = a;
+    } else if (d3 >= 0.0f && d4 <= d3) {
+        q = b;
+    } else if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+        const float v = d1 / (d1 - d3);
+        q = make_float3(a.x + v * ab.x, a.y + v * ab.y, a.z + v * ab.z);
+    } else if (d6 >= 0.0f && d5 <= d6) {
+        q = c;
+    } else if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+        const float w = d2 / (d2 - d6);
+        q = make_float3(a.x + w * ac.x, a.y + w * ac.y, a.z + w * ac.z);
+    } else if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        q = make_float3(b.x + w * (c.x - b.x), b.y + w * (c.y - b.y), b.z + w * (c.z - b.z));
+    } else {
+        const float denom = 1.0f / (va + vb + vc);
+        const float v = vb * denom, w = vc * denom;
+        q = make_float3(a.x + ab.x * v + ac.x * w, a.y + ab.y * v + ac.y * w,
+                        a.z + ab.z * v + ac.z * w);
+    }
+    const float3 d = sub(p, q);
+    return dot(d, d);
+}
+
+// Squared distance between triangles s and t, and the closest points cs on s and ct on t: zero
+// when they cross, else the least of the six vertex-face and nine edge-edge distances.
+__device__ float tri_tri_d2(const float3 (&s)[3], const float3 (&t)[3], float3& cs, float3& ct) {
+    float m = CUDART_INF_F;
+    float3 a, b;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const float d = seg_seg_d2(s[i], s[(i + 1) % 3], t[j], t[(j + 1) % 3], a, b);
+            if (d < m) {
+                m = d;
+                cs = a;
+                ct = b;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        float d = pt_tri_d2(s[i], t[0], t[1], t[2], b);
+        if (d < m) {
+            m = d;
+            cs = s[i];
+            ct = b;
+        }
+        d = pt_tri_d2(t[i], s[0], s[1], s[2], a);
+        if (d < m) {
+            m = d;
+            cs = a;
+            ct = t[i];
+        }
+    }
+    // Two triangles that cross have an edge of one through the other, which the distances above
+    // miss only when it pierces the interior: test each edge against the other's plane.
+    auto pierces = [](float3 p, float3 q, const float3 (&tr)[3]) {
+        const float3 e1 = make_float3(tr[1].x - tr[0].x, tr[1].y - tr[0].y, tr[1].z - tr[0].z);
+        const float3 e2 = make_float3(tr[2].x - tr[0].x, tr[2].y - tr[0].y, tr[2].z - tr[0].z);
+        const float3 n = make_float3(e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z,
+                                     e1.x * e2.y - e1.y * e2.x);
+        const float dp = n.x * (p.x - tr[0].x) + n.y * (p.y - tr[0].y) + n.z * (p.z - tr[0].z);
+        const float dq = n.x * (q.x - tr[0].x) + n.y * (q.y - tr[0].y) + n.z * (q.z - tr[0].z);
+        if ((dp > 0.0f) == (dq > 0.0f) || dp == dq) return false;
+        const float t = dp / (dp - dq);
+        const float3 x = make_float3(p.x + t * (q.x - p.x), p.y + t * (q.y - p.y),
+                                     p.z + t * (q.z - p.z));
+        float3 unused;
+        return pt_tri_d2(x, tr[0], tr[1], tr[2], unused) <= 1e-12f;
+    };
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        if (pierces(s[i], s[(i + 1) % 3], t) || pierces(t[i], t[(i + 1) % 3], s)) return 0.0f;
+    }
+    return m;
+}
+
+// For one pose's casing triangle per warp: its least distance to the scalp and the unit vector
+// from the scalp's closest point to its own, over the scalp triangles binned in the cells its
+// bounding box, grown by reach, overlaps. Coordinates are mm about the bins' origin, so fp32 keeps
+// a few nanometres. A triangle with nothing in reach gets distance inf. Ties within a warp go to
+// the lowest lane, so the result does not depend on timing.
+//
+// Each bin entry carries its triangle's bounding sphere, so the scan reads one float4 per entry in
+// bin order. Most entries fall to the spheres' distance; the rest to the distance from the scalp
+// sphere's centre to the casing triangle, less its radius, before the triangle-triangle distance,
+// which costs some fifteen times as much. Both are lower bounds, checked against the warp's best
+// so far, so the pair that holds the least distance is always measured.
+// The least distance of one casing triangle s (bin-relative, bounding box lo..hi) to the scalp
+// within reach, and the unit vector from the scalp's closest point to its own, for the whole warp.
+__device__ __forceinline__ float4 triangle_clearance(const float3 (&s)[3], const float (&lo)[3],
+                                                    const float (&hi)[3], int lane,
+                                                    const float* __restrict__ scalp,
+                                                    const float* __restrict__ scalp_n,
+                                                    const int* __restrict__ cell_ptr,
+                                                    const int* __restrict__ cell_tri,
+                                                    const float4* __restrict__ sphere,
+                                                    const ScalpBins& bins, float reach) {
+    int c0[3], c1[3];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        c0[r] = max(static_cast<int>(floorf((lo[r] - reach) / bins.size)), 0);
+        c1[r] = min(static_cast<int>(floorf((hi[r] + reach) / bins.size)), bins.n[r] - 1);
+    }
+    // A pair whose bounding spheres lie farther apart than the reach, or than the warp's best,
+    // cannot matter, and costs a few instructions instead of a triangle-triangle distance.
+    const float3 sc = make_float3((s[0].x + s[1].x + s[2].x) * (1.0f / 3.0f),
+                                  (s[0].y + s[1].y + s[2].y) * (1.0f / 3.0f),
+                                  (s[0].z + s[1].z + s[2].z) * (1.0f / 3.0f));
+    float sr2 = 0.0f;
+#pragma unroll
+    for (int v = 0; v < 3; ++v) {
+        const float dx = s[v].x - sc.x, dy = s[v].y - sc.y, dz = s[v].z - sc.z;
+        sr2 = fmaxf(sr2, fmaf(dx, dx, fmaf(dy, dy, dz * dz)));
+    }
+    const float sr = sqrtf(sr2);
+    float bd = CUDART_INF_F;
+    float bw = CUDART_INF_F;
+    float3 va = make_float3(0.0f, 0.0f, 0.0f);
+    // A triangle wholly past the bins in any axis has no scalp in reach.
+    const bool inside = c0[0] <= c1[0] && c0[1] <= c1[1] && c0[2] <= c1[2];
+    for (int x = c0[0]; inside && x <= c1[0]; ++x) {
+        for (int y = c0[1]; y <= c1[1]; ++y) {
+            // A column's cells are consecutive, so its triangles are one range.
+            const int cell = (x * bins.n[1] + y) * bins.n[2];
+            const int k_hi = __ldg(cell_ptr + cell + c1[2] + 1);
+            for (int base = __ldg(cell_ptr + cell + c0[2]); base < k_hi; base += kWarp) {
+                const int k = base + lane;
+                // The margin keeps rounding in the bounds from dropping a pair at the limit.
+                const float lim = fminf(reach, bw) + 1e-4f;
+                if (k < k_hi) {
+                    const float4 sp = __ldg(sphere + k);
+                    const float dx = sp.x - sc.x, dy = sp.y - sc.y, dz = sp.z - sc.z;
+                    float3 unused;
+                    if (sqrtf(fmaf(dx, dx, fmaf(dy, dy, dz * dz))) - sr - sp.w <= lim &&
+                        sqrtf(pt_tri_d2(make_float3(sp.x, sp.y, sp.z), s[0], s[1], s[2],
+                                        unused)) -
+                                sp.w <=
+                            lim) {
+                        const int tri = __ldg(cell_tri + k);
+                        const float* tp = scalp + 9 * static_cast<std::int64_t>(tri);
+                        float3 t[3];
+#pragma unroll
+                        for (int v = 0; v < 3; ++v) {
+                            t[v] = make_float3(__ldg(tp + 3 * v), __ldg(tp + 3 * v + 1),
+                                               __ldg(tp + 3 * v + 2));
+                        }
+                        float3 a, b;
+                        const float d = sqrtf(tri_tri_d2(s, t, a, b));
+                        if (d < bd) {
+                            bd = d;
+                            va = make_float3(a.x - b.x, a.y - b.y, a.z - b.z);
+                            // Triangles that touch or cross have no separating vector: push the
+                            // casing out along the scalp's outward normal.
+                            if (fmaf(va.x, va.x, fmaf(va.y, va.y, va.z * va.z)) <= 1e-12f) {
+                                va = make_float3(__ldg(scalp_n + 3 * tri),
+                                                 __ldg(scalp_n + 3 * tri + 1),
+                                                 __ldg(scalp_n + 3 * tri + 2));
+                            }
+                        }
+                    }
+                }
+                bw = bd;
+                for (int off = kWarp / 2; off > 0; off /= 2)
+                    bw = fminf(bw, __shfl_xor_sync(kFullWarp, bw, off));
+            }
+        }
+    }
+    int win = lane;
+    for (int off = kWarp / 2; off > 0; off /= 2) {
+        const float od = __shfl_xor_sync(kFullWarp, bd, off);
+        const int ow = __shfl_xor_sync(kFullWarp, win, off);
+        if (od < bd || (od == bd && ow < win)) {
+            bd = od;
+            win = ow;
+        }
+    }
+    const float vx = __shfl_sync(kFullWarp, va.x, win), vy = __shfl_sync(kFullWarp, va.y, win),
+                vz = __shfl_sync(kFullWarp, va.z, win);
+    const float len = sqrtf(vx * vx + vy * vy + vz * vz);
+    return bd <= reach && len > 0.0f ? make_float4(bd, vx / len, vy / len, vz / len)
+                                     : make_float4(CUDART_INF_F, 0.0f, 0.0f, 0.0f);
+}
+
+// The casing triangle ct of the pose `frame` in bin-relative mm, and its bounding box.
+__device__ __forceinline__ void place_casing(const double* frame, const float* casing, int ct,
+                                             const ScalpBins& bins, float3 (&s)[3],
+                                             float (&lo)[3], float (&hi)[3]) {
+    const float org[3] = {static_cast<float>(frame[3] - bins.origin[0]),
+                          static_cast<float>(frame[7] - bins.origin[1]),
+                          static_cast<float>(frame[11] - bins.origin[2])};
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        lo[r] = CUDART_INF_F;
+        hi[r] = -CUDART_INF_F;
+    }
+#pragma unroll
+    for (int v = 0; v < 3; ++v) {
+        const float* p = casing + 9 * ct + 3 * v;
+        float w[3];
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            w[r] = static_cast<float>(frame[4 * r]) * p[0] +
+                   static_cast<float>(frame[4 * r + 1]) * p[1] +
+                   static_cast<float>(frame[4 * r + 2]) * p[2] + org[r];
+            lo[r] = fminf(lo[r], w[r]);
+            hi[r] = fmaxf(hi[r], w[r]);
+        }
+        s[v] = make_float3(w[0], w[1], w[2]);
+    }
+}
+
+// Most of a coil lies far from the scalp. A warp takes kWarp consecutive casing triangles of one
+// pose, a lane each, and tests their bounding sphere against the scalp spheres in reach: near[]
+// marks the runs that have one, and the others' triangles get distance inf here.
+__global__ void __launch_bounds__(kBlock)
+    casing_cull_kernel(const double* __restrict__ frame, const float* __restrict__ casing,
+                       int n_casing, const int* __restrict__ cell_ptr,
+                       const float4* __restrict__ sphere, ScalpBins bins, float reach,
+                       const unsigned char* __restrict__ active,
+                       unsigned char* __restrict__ near_run, float4* __restrict__ out) {
+    const int run = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / kWarp);
+    const int first = run * kWarp;
+    const int lane = static_cast<int>(threadIdx.x % kWarp);
+    if (first >= n_casing) return;
+    const int count = min(kWarp, n_casing - first);
+    frame += 16 * blockIdx.y;
+    out += static_cast<std::int64_t>(blockIdx.y) * n_casing;
+    float3 s[3];
+    float lo[3], hi[3];
+    place_casing(frame, casing, first + min(lane, count - 1), bins, s, lo, hi);
+    // A triangle left out of this pass is known clear and adds nothing to the run's sphere.
+    const bool on = lane < count && (active == nullptr || active[first + lane]);
+    if (!on) {
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            lo[r] = CUDART_INF_F;
+            hi[r] = -CUDART_INF_F;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        for (int off = kWarp / 2; off > 0; off /= 2) {
+            lo[r] = fminf(lo[r], __shfl_xor_sync(kFullWarp, lo[r], off));
+            hi[r] = fmaxf(hi[r], __shfl_xor_sync(kFullWarp, hi[r], off));
+        }
+    }
+    const float3 gc = make_float3(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]),
+                                  0.5f * (lo[2] + hi[2]));
+    const float gr = 0.5f * sqrtf((hi[0] - lo[0]) * (hi[0] - lo[0]) +
+                                  (hi[1] - lo[1]) * (hi[1] - lo[1]) +
+                                  (hi[2] - lo[2]) * (hi[2] - lo[2]));
+    int c0[3], c1[3];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        c0[r] = max(static_cast<int>(floorf((lo[r] - reach) / bins.size)), 0);
+        c1[r] = min(static_cast<int>(floorf((hi[r] + reach) / bins.size)), bins.n[r] - 1);
+    }
+    bool near = false;
+    const bool inside = c0[0] <= c1[0] && c0[1] <= c1[1] && c0[2] <= c1[2];
+    for (int x = c0[0]; inside && !near && x <= c1[0]; ++x) {
+        for (int y = c0[1]; !near && y <= c1[1]; ++y) {
+            const int cell = (x * bins.n[1] + y) * bins.n[2];
+            const int k_hi = __ldg(cell_ptr + cell + c1[2] + 1);
+            for (int base = __ldg(cell_ptr + cell + c0[2]); !near && base < k_hi;
+                 base += kWarp) {
+                bool hit = false;
+                if (base + lane < k_hi) {
+                    const float4 sp = __ldg(sphere + base + lane);
+                    const float dx = sp.x - gc.x, dy = sp.y - gc.y, dz = sp.z - gc.z;
+                    hit = sqrtf(fmaf(dx, dx, fmaf(dy, dy, dz * dz))) - gr - sp.w <= reach + 1e-4f;
+                }
+                near = __any_sync(kFullWarp, hit);
+            }
+        }
+    }
+    if (lane == 0) {
+        near_run[static_cast<std::int64_t>(blockIdx.y) * gridDim.x * (kBlock / kWarp) + run] = near;
+    }
+    if ((!near || !on) && lane < count)
+        out[first + lane] = make_float4(CUDART_INF_F, 0.0f, 0.0f, 0.0f);
+}
+
+// One casing triangle of one pose per warp, in the runs the cull found near the scalp.
+__global__ void __launch_bounds__(kBlock, 3)
+    casing_clearance_kernel(const double* __restrict__ frame, const float* __restrict__ casing,
+                            int n_casing, const float* __restrict__ scalp,
+                            const float* __restrict__ scalp_n, const int* __restrict__ cell_ptr,
+                            const int* __restrict__ cell_tri, const float4* __restrict__ sphere,
+                            ScalpBins bins, float reach, const unsigned char* __restrict__ active,
+                            const unsigned char* __restrict__ near_run, int runs_per_pose,
+                            float4* __restrict__ out) {
+    const int ct = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / kWarp);
+    const int lane = static_cast<int>(threadIdx.x % kWarp);
+    if (ct >= n_casing || (active != nullptr && !active[ct]) ||
+        !near_run[static_cast<std::int64_t>(blockIdx.y) * runs_per_pose + ct / kWarp])
+        return;
+    frame += 16 * blockIdx.y;
+    out += static_cast<std::int64_t>(blockIdx.y) * n_casing;
+    float3 s[3];
+    float lo[3], hi[3];
+    place_casing(frame, casing, ct, bins, s, lo, hi);
+    const float4 res = triangle_clearance(s, lo, hi, lane, scalp, scalp_n, cell_ptr, cell_tri,
+                                          sphere, bins, reach);
+    if (lane == 0) out[ct] = res;
+}
+
+// The shortest translation that clears one pose's casing, to first order, by the contacts within
+// reach (see _min_push in placement/contact.py, which this follows step for step): each contact
+// row is its unit direction n and the move need = clearance + tol / 2 - distance along it. Rows
+// whose directions round to the same hundredths are one, at the largest need (the first on a tie),
+// ordered by that rounding. The minimum is the shortest t over every active set of one, then two,
+// then three rows with independent directions, solved as equalities, whose multipliers are
+// non-negative and that meets every row; ties go to the first set in lexicographic order.
+constexpr int kPushRows = 512;
+
+struct PushRow {
+    double n[3];
+    double need;
+    long long key[3];
+};
+
+__device__ __forceinline__ bool key_less(const long long* a, const long long* b) {
+    for (int c = 0; c < 3; ++c) {
+        if (a[c] != b[c]) return a[c] < b[c];
+    }
+    return false;
+}
+
+// Solve the s x s system of the rows' Gram matrix; false when singular to 1e-10.
+__device__ __forceinline__ bool push_solve(const double (&ns)[3][3], const double* b, int s,
+                                           double (&t)[3], double& lam_min) {
+    double g[3][3];
+    for (int i = 0; i < s; ++i)
+        for (int j = 0; j < s; ++j)
+            g[i][j] = ns[i][0] * ns[j][0] + ns[i][1] * ns[j][1] + ns[i][2] * ns[j][2];
+    double lam[3] = {0.0, 0.0, 0.0};
+    if (s == 1) {
+        if (!(fabs(g[0][0]) >= 1e-10)) return false;
+        lam[0] = b[0] / g[0][0];
+    } else if (s == 2) {
+        const double det = g[0][0] * g[1][1] - g[0][1] * g[1][0];
+        if (!(fabs(det) >= 1e-10)) return false;
+        lam[0] = (b[0] * g[1][1] - g[0][1] * b[1]) / det;
+        lam[1] = (g[0][0] * b[1] - b[0] * g[1][0]) / det;
+    } else {
+        const double c00 = g[1][1] * g[2][2] - g[1][2] * g[2][1];
+        const double c01 = g[1][2] * g[2][0] - g[1][0] * g[2][2];
+        const double c02 = g[1][0] * g[2][1] - g[1][1] * g[2][0];
+        const double det = g[0][0] * c00 + g[0][1] * c01 + g[0][2] * c02;
+        if (!(fabs(det) >= 1e-10)) return false;
+        for (int k = 0; k < 3; ++k) {
+            double m[3][3];
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) m[i][j] = j == k ? b[i] : g[i][j];
+            lam[k] = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+                      m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                      m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])) /
+                     det;
+        }
+    }
+    lam_min = lam[0];
+    for (int i = 1; i < s; ++i) lam_min = fmin(lam_min, lam[i]);
+    for (int c = 0; c < 3; ++c) {
+        t[c] = 0.0;
+        for (int i = 0; i < s; ++i) t[c] += ns[i][c] * lam[i];
+    }
+    return true;
+}
+
+// One block per pose: its least casing distance; when short of clearance - tol, the push, added
+// to its frame. status: 0 clear, 1 moved, 2 too many contacts for the block (the host solves it),
+// 3 no translation clears it.
+__global__ void __launch_bounds__(kBlock)
+    casing_push_kernel(const float4* __restrict__ con, int n_casing, double clearance,
+                       double reach, double tol, double* __restrict__ frames,
+                       int* __restrict__ status, double* __restrict__ moved,
+                       float* __restrict__ clear) {
+    __shared__ PushRow rows[kPushRows];
+    __shared__ int order[kPushRows];
+    __shared__ int n_rows, n_groups, n_idx;
+    __shared__ int idx[kPushRows];
+    __shared__ float red_f[kBlock / kWarp];
+    __shared__ double red_d[kBlock / kWarp];
+    __shared__ long long red_r[kBlock / kWarp];
+    const int p = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid % kWarp, warp = tid / kWarp;
+    con += static_cast<std::int64_t>(p) * n_casing;
+    float m = CUDART_INF_F;
+    for (int t = tid; t < n_casing; t += kBlock) m = fminf(m, con[t].x);
+    for (int off = kWarp / 2; off > 0; off /= 2) m = fminf(m, __shfl_xor_sync(kFullWarp, m, off));
+    if (lane == 0) red_f[warp] = m;
+    if (tid == 0) n_rows = 0;
+    __syncthreads();
+    m = red_f[0];
+    for (int w = 1; w < kBlock / kWarp; ++w) m = fminf(m, red_f[w]);
+    if (tid == 0) {
+        clear[p] = m;
+        moved[p] = 0.0;
+        status[p] = 0;
+    }
+    // The host compares in fp32, as numpy does an fp32 array with a Python float.
+    if (!(m < static_cast<float>(clearance - tol))) return;
+    // The contacts in reach, in casing order.
+    const float lim = static_cast<float>(clearance + reach);
+    for (int base = 0; base < n_casing; base += kBlock) {
+        const int t = base + tid;
+        const bool take = t < n_casing && con[t].x < lim;
+        const unsigned bal = __ballot_sync(kFullWarp, take);
+        if (lane == 0) red_f[warp] = __int_as_float(__popc(bal));
+        __syncthreads();
+        int before = n_rows;
+        for (int w = 0; w < warp; ++w) before += __float_as_int(red_f[w]);
+        const int r = before + __popc(bal & ((1u << lane) - 1u));
+        if (take && r < kPushRows) {
+            const float4 c = con[t];
+            PushRow& row = rows[r];
+            row.n[0] = c.y;
+            row.n[1] = c.z;
+            row.n[2] = c.w;
+            row.need = clearance + 0.5 * tol - static_cast<double>(c.x);
+            for (int k = 0; k < 3; ++k) row.key[k] = llrint(row.n[k] / 0.01);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int add = 0;
+            for (int w = 0; w < kBlock / kWarp; ++w) add += __float_as_int(red_f[w]);
+            n_rows += add;
+        }
+        __syncthreads();
+    }
+    const int nr = n_rows;
+    if (nr > kPushRows) {
+        if (tid == 0) status[p] = 2;
+        return;
+    }
+    // A row stands for its group when no row of the same key has a larger need, or the same
+    // need earlier; its rank among the groups is their key order.
+    for (int r = tid; r < nr; r += kBlock) {
+        bool wins = true;
+        for (int q = 0; q < nr && wins; ++q) {
+            if (q == r || rows[q].key[0] != rows[r].key[0] || rows[q].key[1] != rows[r].key[1] ||
+                rows[q].key[2] != rows[r].key[2])
+                continue;
+            wins = !(rows[q].need > rows[r].need || (rows[q].need == rows[r].need && q < r));
+        }
+        order[r] = wins ? 0 : -1;
+    }
+    __syncthreads();
+    for (int r = tid; r < nr; r += kBlock) {
+        if (order[r] < 0) continue;
+        int rank = 0;
+        for (int q = 0; q < nr; ++q) rank += order[q] >= 0 && key_less(rows[q].key, rows[r].key);
+        idx[rank] = r;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int g = 0;
+        for (int r = 0; r < nr; ++r) g += order[r] >= 0;
+        n_groups = g;
+        bool any = false;
+        int k = 0;
+        for (int i = 0; i < g; ++i) {
+            const double need = rows[idx[i]].need;
+            any |= need > 0.0;
+            if (need > -1.0) order[k++] = idx[i];
+        }
+        n_idx = any ? k : -1;
+    }
+    __syncthreads();
+    const int ng = n_groups, ni = n_idx;
+    if (ni < 0) {
+        if (tid == 0) status[p] = 3;
+        return;
+    }
+    // idx holds the groups in key order; order[0, ni) the candidates among them.
+    for (int size = 1; size <= 3; ++size) {
+        const long long total = size == 1 ? ni : size == 2 ? static_cast<long long>(ni) * ni
+                                                            : static_cast<long long>(ni) * ni * ni;
+        double best = CUDART_INF;
+        long long best_rank = LLONG_MAX;
+        double best_t[3] = {0.0, 0.0, 0.0};
+        for (long long r = tid; r < total; r += kBlock) {
+            int a[3] = {static_cast<int>(r % ni), 0, 0};
+            if (size >= 2) {
+                a[0] = static_cast<int>(r / ni % ni);
+                a[1] = static_cast<int>(r % ni);
+            }
+            if (size == 3) {
+                a[0] = static_cast<int>(r / (static_cast<long long>(ni) * ni));
+                a[1] = static_cast<int>(r / ni % ni);
+                a[2] = static_cast<int>(r % ni);
+            }
+            if ((size >= 2 && a[0] >= a[1]) || (size == 3 && a[1] >= a[2])) continue;
+            double ns[3][3], b[3];
+            for (int i = 0; i < size; ++i) {
+                const PushRow& row = rows[order[a[i]]];
+                for (int c = 0; c < 3; ++c) ns[i][c] = row.n[c];
+                b[i] = row.need;
+            }
+            double t[3], lam_min;
+            if (!push_solve(ns, b, size, t, lam_min) || lam_min < -1e-12) continue;
+            bool good = true;
+            for (int q = 0; q < ng && good; ++q) {
+                const PushRow& row = rows[idx[q]];
+                good = row.n[0] * t[0] + row.n[1] * t[1] + row.n[2] * t[2] >= row.need - 1e-9;
+            }
+            if (!good) continue;
+            const double len = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+            if (len < best || (len == best && r < best_rank)) {
+                best = len;
+                best_rank = r;
+                for (int c = 0; c < 3; ++c) best_t[c] = t[c];
+            }
+        }
+        const long long mine = best_rank;
+        for (int off = kWarp / 2; off > 0; off /= 2) {
+            const double ob = __shfl_xor_sync(kFullWarp, best, off);
+            const long long orank = __shfl_xor_sync(kFullWarp, best_rank, off);
+            if (ob < best || (ob == best && orank < best_rank)) {
+                best = ob;
+                best_rank = orank;
+            }
+        }
+        if (lane == 0) {
+            red_d[warp] = best;
+            red_r[warp] = best_rank;
+        }
+        __syncthreads();
+        double gb = red_d[0];
+        long long gr = red_r[0];
+        for (int w = 1; w < kBlock / kWarp; ++w) {
+            if (red_d[w] < gb || (red_d[w] == gb && red_r[w] < gr)) {
+                gb = red_d[w];
+                gr = red_r[w];
+            }
+        }
+        if (gr != LLONG_MAX) {
+            if (mine == gr) {
+                double* f = frames + 16 * static_cast<std::int64_t>(p);
+                f[3] += best_t[0];
+                f[7] += best_t[1];
+                f[11] += best_t[2];
+                moved[p] = sqrt(best);
+                status[p] = 1;
+            }
+            return;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) status[p] = 3;
+}
+
+// active[t] for a casing triangle a push of at most the largest move can bring within reach.
+__global__ void casing_active_kernel(const float4* __restrict__ con, int n_frames, int n_casing,
+                                     const double* __restrict__ moved, double limit,
+                                     unsigned char* __restrict__ active) {
+    const int t = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (t >= n_casing) return;
+    double mv = 0.0;
+    for (int f = 0; f < n_frames; ++f) mv = fmax(mv, moved[f]);
+    const float lim = static_cast<float>(limit + mv);
+    bool on = false;
+    for (int f = 0; f < n_frames; ++f) {
+        on |= con[static_cast<std::int64_t>(f) * n_casing + t].x < lim;
+    }
+    active[t] = on;
+}
+
+}  // namespace
+
+void launch_casing_clearance(const double* frame, int n_frames, const float* casing,
+                             int n_casing, const float* scalp, const float* scalp_n,
+                             const int* cell_ptr, const int* cell_tri, const float* sphere,
+                             const ScalpBins& bins, float reach, const unsigned char* active,
+                             float* out, cudaStream_t stream) {
+    if (n_frames <= 0 || n_casing <= 0) return;
+    const dim3 cull(grid_for(static_cast<std::int64_t>(n_casing)), n_frames);
+    const int runs_per_pose = static_cast<int>(cull.x) * (kBlock / kWarp);
+    const ScratchBuffer<unsigned char> near_run = scratch_alloc<unsigned char>(
+        static_cast<std::size_t>(runs_per_pose) * n_frames, stream, "casing_clearance", "near");
+    casing_cull_kernel<<<cull, kBlock, 0, stream>>>(frame, casing, n_casing, cell_ptr,
+                                                    reinterpret_cast<const float4*>(sphere), bins,
+                                                    reach, active, near_run.get(),
+                                                    reinterpret_cast<float4*>(out));
+    const dim3 grid(grid_for(static_cast<std::int64_t>(n_casing) * kWarp), n_frames);
+    casing_clearance_kernel<<<grid, kBlock, 0, stream>>>(
+        frame, casing, n_casing, scalp, scalp_n, cell_ptr, cell_tri,
+        reinterpret_cast<const float4*>(sphere), bins, reach, active, near_run.get(),
+        runs_per_pose, reinterpret_cast<float4*>(out));
+}
+
+void launch_casing_push(const float* con, int n_frames, int n_casing, double clearance,
+                        double reach, double tol, double* frames, int* status, double* moved,
+                        float* clear, unsigned char* active, cudaStream_t stream) {
+    if (n_frames <= 0) return;
+    casing_push_kernel<<<n_frames, kBlock, 0, stream>>>(reinterpret_cast<const float4*>(con),
+                                                        n_casing, clearance, reach, tol, frames,
+                                                        status, moved, clear);
+    if (n_casing > 0)
+        casing_active_kernel<<<grid_for(n_casing), kBlock, 0, stream>>>(
+            reinterpret_cast<const float4*>(con), n_frames, n_casing, moved, clearance + reach,
+            active);
+}

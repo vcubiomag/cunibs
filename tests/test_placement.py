@@ -465,9 +465,7 @@ def test_dadt_matches_analytic_on_real_nodes(cp, patch_subject, patch_placement,
     from cunibs.fem.placement import coil_dadt_at_nodes
 
     ctx = patch_subject.context
-    tf = compute_coil_transform(
-        ctx, patch_placement.center_mm, patch_placement.handle_mm, patch_placement.distance_mm
-    )
+    tf = patch_placement.matrix
     got = cp.asnumpy(
         coil_dadt_at_nodes(d70_coil.positions_m, d70_coil.moments, tf, 1e6, ctx.nodes_mm)
     )

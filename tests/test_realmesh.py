@@ -143,7 +143,7 @@ def test_patch_default_recovery_peak_regression(patch_subject, patch_placement, 
 
 
 @pytest.mark.realmesh
-def test_patch_solve_converged(patch_subject, patch_placement, d70_coil):
+def test_patch_solve_converged(patch_subject, patch_top_mm, d70_coil):
     from cunibs.fem import solve_placement
 
     ctx = patch_subject.context
@@ -151,9 +151,9 @@ def test_patch_solve_converged(patch_subject, patch_placement, d70_coil):
         ctx,
         d70_coil.positions_m,
         d70_coil.moments,
-        patch_placement.center_mm,
-        patch_placement.handle_mm,
-        patch_placement.distance_mm,
+        patch_top_mm,
+        patch_top_mm + np.array([0.0, 50.0, 0.0]),
+        4.0,
         1e6,
     )
     assert out["relative_residual"] <= ctx.solver.tolerance
@@ -170,13 +170,11 @@ def test_patch_multilevel_solve_true_residual(cp, patch_subject, patch_placement
     enough that the hierarchy has no coarse levels at all; this is the same guarantee at a
     size where the V-cycle actually runs.
     """
-    from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
+    from cunibs.fem.placement import coil_dadt_at_nodes
     from cunibs.fem.solve import _assemble_rhs, solve_grounded
 
     ctx = patch_subject.context
-    tf = compute_coil_transform(
-        ctx, patch_placement.center_mm, patch_placement.handle_mm, patch_placement.distance_mm
-    )
+    tf = patch_placement.matrix
     dadt_nodes = coil_dadt_at_nodes(
         d70_coil.positions_m, d70_coil.moments, tf, 1e6, ctx.nodes_mm
     )
@@ -311,7 +309,7 @@ def test_full_mesh_forward(cp, fresh_subject, reference_mesh_path, d70_coil):
     Pinned on ``recovery="raw"`` so it stays a pin on the *solve*; recovery has its own coverage
     in test_recovery.py.
     """
-    from cunibs.simulation import Placement
+    from cunibs.placement import scalp_normal_poses
 
     mesh = load_mesh(reference_mesh_path)
     subj = fresh_subject(mesh)
@@ -321,7 +319,7 @@ def test_full_mesh_forward(cp, fresh_subject, reference_mesh_path, d70_coil):
     skin_nodes = np.unique(mesh.skin_tris)
     coords = mesh.nodes_mm[skin_nodes]
     top = coords[np.argmax(coords[:, 2])]
-    placements = [Placement(top, top + [0.0, 50.0, 0.0], 4.0)] * 8
+    placements = scalp_normal_poses(subj, [top], [top + [0.0, 50.0, 0.0]], 4.0) * 8
 
     blocked = list(subj.iter_simulate(d70_coil, placements, 1e6, recovery="raw"))
     assert blocked[0].peak_magnE() == pytest.approx(FULL_PEAK_MAGNE, rel=PEAK_RTOL)

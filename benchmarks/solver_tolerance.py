@@ -24,7 +24,7 @@ def run(ctx: _run.Context) -> dict:
     import cupy as cp
 
     from cunibs import Coil
-    from cunibs.fem import coil_dadt_at_nodes, solve_placement
+    from cunibs.fem import coil_dadt_at_nodes
     from cunibs.fem.solve import _assemble_rhs
 
     sid, path, subject = _data.reference(ctx)
@@ -38,15 +38,7 @@ def run(ctx: _run.Context) -> dict:
     def solve(tolerance: float) -> dict:
         # The tolerance is not a public setting.
         solver.tolerance = tolerance
-        return solve_placement(
-            subject.context,
-            coil.positions_m,
-            coil.moments,
-            placement.center_mm,
-            placement.handle_mm,
-            placement.distance_mm,
-            _data.DIDT,
-        )
+        return _data.solve(subject.context, coil, [placement])[0]
 
     default = solver.tolerance
     result = solve(default)

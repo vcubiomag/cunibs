@@ -17,10 +17,16 @@ def _coil():
     )
 
 
-def _placement():
-    from cunibs import Placement
+def _placement(handle=(0.0, 1.0, 0.0)):
+    """The coil 4 mm above the centre of the cube's top face, its handle along ``handle``."""
+    from cunibs import CoilPose
 
-    return Placement([50, 50, 100], [50, 100, 100], 4.0)
+    y = np.asarray(handle, dtype=np.float64)
+    z = np.array([0.0, 0.0, -1.0])
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2] = np.cross(y, z), y, z
+    m[:3, 3] = [50.0, 50.0, 104.0]
+    return CoilPose(m)
 
 
 def _direct_reduced_stiffness(ctx, sigma_by_tag):
@@ -122,12 +128,10 @@ def test_uq_precompute_cached_per_tagset(two_tissue_subject):
 def _dense_gray_matter_peak(cp, ctx, coil, placement, sigma_by_tag):
     """The gray-matter peak ``|E|`` of a dense fp64 solve at explicit per-tag conductivities."""
     from cunibs.fem.assembly import gradient_operator
-    from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
+    from cunibs.fem.placement import coil_dadt_at_nodes
     from cunibs.fem.solve import ground_node_of, grounded_index
 
-    transform = compute_coil_transform(
-        ctx, placement.center_mm, placement.handle_mm, placement.distance_mm
-    )
+    transform = placement.matrix
     dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, transform, 1e6, ctx.nodes_mm)
     g, vols = (cp.asnumpy(a) for a in gradient_operator(ctx.nodes_mm, ctx.tet_nodes))
     tets, tags = cp.asnumpy(ctx.tet_nodes), cp.asnumpy(ctx.tet_tags)
@@ -282,13 +286,10 @@ def test_uq_deterministic_seed(two_tissue_subject):
 
 
 def test_uq_default_sequence_returns_summaries(two_tissue_subject):
-    from cunibs import ConductivityUQConfig, Placement
+    from cunibs import ConductivityUQConfig
 
     subj = two_tissue_subject
-    placements = [
-        _placement(),
-        Placement([50, 50, 100], [100, 50, 100], 4.0),
-    ]
+    placements = [_placement(), _placement((1.0, 0.0, 0.0))]
     r = list(
         subj.iter_simulate_conductivity_uq(
             _coil(),
@@ -379,13 +380,10 @@ def test_uq_per_draw_scalars_do_not_depend_on_retaining_the_moments(
 
 
 def test_uq_streamed_sequence_results_are_host_backed(two_tissue_subject):
-    from cunibs import ConductivityUQConfig, Placement
+    from cunibs import ConductivityUQConfig
 
     subj = two_tissue_subject
-    placements = [
-        _placement(),
-        Placement([50, 50, 100], [100, 50, 100], 4.0),
-    ]
+    placements = [_placement(), _placement((1.0, 0.0, 0.0))]
     r = list(
         subj.iter_simulate_conductivity_uq(
             _coil(),
@@ -500,7 +498,7 @@ def test_uq_reduced_basis_guess_tracks_the_solution(cp, two_tissue_subject):
     a step in one tissue the span holds the first and second derivatives, so what the guess misses
     is third order in the step and far below the step's own effect.
     """
-    from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
+    from cunibs.fem.placement import coil_dadt_at_nodes
     from cunibs.uq.assembly import build_conductivity_uq_precompute
     from cunibs.uq.run import _dadt_node_to_elm, _placement_rhs, _ReducedBasis
 
@@ -509,10 +507,7 @@ def test_uq_reduced_basis_guess_tracks_the_solution(cp, two_tissue_subject):
     n_red = int(pre.idx.shape[0])
     stream = cp.cuda.get_current_stream().ptr
 
-    placement = _placement()
-    transform = compute_coil_transform(
-        ctx, placement.center_mm, placement.handle_mm, placement.distance_mm
-    )
+    transform = _placement().matrix
     coil = _coil()
     dadt_elm = _dadt_node_to_elm(
         coil_dadt_at_nodes(coil.positions_m, coil.moments, transform, 1e6, ctx.nodes_mm),

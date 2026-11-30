@@ -30,7 +30,6 @@ def _naive_draw(subject, coil, placement, operator, tags):
     import cupy as cp
 
     # Internal: the assembly and solver setup a draw-specific operator needs.
-    from cunibs.fem import solve_placements_block
     from cunibs.fem.assembly import TISSUE_CONDUCTIVITY, assemble_stiffness, gradient_operator
     from cunibs.fem.solve import build_rhs_operator, ground_node_of, prepare_grounded_solver
 
@@ -40,7 +39,6 @@ def _naive_draw(subject, coil, placement, operator, tags):
     nominal = np.zeros(max(TISSUE_CONDUCTIVITY) + 1)
     for tag, s in TISSUE_CONDUCTIVITY.items():
         nominal[tag] = s
-    site = (placement.center_mm, placement.handle_mm, placement.distance_mm)
 
     def draw(sigma):
         lut = nominal.copy()
@@ -62,9 +60,7 @@ def _naive_draw(subject, coil, placement, operator, tags):
             ),
             rhs_indptr=a.indptr,
         )
-        solve_placements_block(
-            rebuilt, coil.positions_m, coil.moments, [site], _data.DIDT, recovery=operator
-        )
+        _data.solve(rebuilt, coil, [placement], recovery=operator)
 
     return draw
 

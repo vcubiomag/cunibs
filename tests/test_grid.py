@@ -128,23 +128,20 @@ def test_place_batch_agrees_with_the_dadt_placement(cp, cube_subject, figure8_co
     assert np.linalg.norm(placed - direct) / np.linalg.norm(direct) < 1e-6
 
 
-def test_grid_for_placements_contains_every_dipole(cp, cube_subject, figure8_coil):
+def test_grid_for_poses_contains_every_dipole(cp, cube_subject, figure8_coil):
     """The invariant that keeps ``evaluate`` off the silent nearest-neighbour clamp."""
-    from cunibs.adm.evaluate import _placed_dipoles, grid_for_placements
-    from cunibs.simulation import Placement
+    from cunibs.adm.evaluate import _placed_dipoles, grid_for_poses
+    from cunibs.placement import scalp_normal_poses
 
-    ctx = cube_subject.context
     angles = np.linspace(0, 2 * np.pi, 12, endpoint=False)
-    placements = [
-        Placement(
-            [50 + 10 * np.cos(a), 50 + 10 * np.sin(a), 120],
-            [50 + 60 * np.cos(a), 50 + 60 * np.sin(a), 120],
-            4.0,
-        )
-        for a in angles
-    ]
-    grid = grid_for_placements(ctx, figure8_coil, placements, spacing_mm=3.0, margin_mm=8.0)
-    s, _ = _placed_dipoles(ctx, figure8_coil, placements)
+    poses = scalp_normal_poses(
+        cube_subject,
+        [[50 + 10 * np.cos(a), 50 + 10 * np.sin(a), 120] for a in angles],
+        [[50 + 60 * np.cos(a), 50 + 60 * np.sin(a), 120] for a in angles],
+        4.0,
+    )
+    grid = grid_for_poses(figure8_coil, poses, spacing_mm=3.0, margin_mm=8.0)
+    s, _ = _placed_dipoles(figure8_coil, poses)
 
     pts = cp.asnumpy(s).reshape(-1, 3)
     assert np.all(pts >= grid.origin_m) and np.all(pts <= grid.upper_m)
@@ -155,7 +152,7 @@ def test_coverage_grid_contains_all_rotations(cp, cube_subject, figure8_coil):
     from cunibs.adm.evaluate import _placed_dipoles
     from cunibs.adm.reciprocity import _coverage_grid
     from cunibs.fem.placement import compute_coil_transform
-    from cunibs.simulation import Placement
+    from cunibs.placement import scalp_normal_poses
 
     ctx = cube_subject.context
     center = np.array([50.0, 50.0, 120.0])
@@ -164,11 +161,14 @@ def test_coverage_grid_contains_all_rotations(cp, cube_subject, figure8_coil):
     tf = compute_coil_transform(ctx, center, center + [0, 50, 0], 4.0)
     x0, y0 = tf[:3, 0], tf[:3, 1]
     proj = tf[:3, 3]
-    sweep = [
-        Placement(center, proj + 50 * (np.cos(a) * y0 + np.sin(a) * x0), 4.0)
-        for a in np.linspace(0, 2 * np.pi, 360, endpoint=False)
-    ]
-    s, _ = _placed_dipoles(ctx, figure8_coil, sweep)
+    angles = np.linspace(0, 2 * np.pi, 360, endpoint=False)
+    sweep = scalp_normal_poses(
+        ctx,
+        np.repeat(center[None], len(angles), axis=0),
+        [proj + 50 * (np.cos(a) * y0 + np.sin(a) * x0) for a in angles],
+        4.0,
+    )
+    s, _ = _placed_dipoles(figure8_coil, sweep)
 
     pts = cp.asnumpy(s).reshape(-1, 3)
     assert np.all(pts >= grid.origin_m) and np.all(pts <= grid.upper_m)

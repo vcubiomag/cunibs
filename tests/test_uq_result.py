@@ -12,7 +12,7 @@ import h5py
 import numpy as np
 import pytest
 
-from cunibs.simulation import Placement
+from cunibs import Placement
 from cunibs.uq import ConductivityUQResult
 
 
@@ -36,7 +36,7 @@ def _result(sigma, y_peak=None, roi=None, focality=None) -> ConductivityUQResult
         vols=np.full(m, 0.5),
         tet_tags=np.array([2, 2, 2, 3, 3, 3], dtype=np.int32),
         barycenters_mm=rng.standard_normal((m, 3)),
-        placement=Placement([1, 2, 3], [4, 5, 6]),
+        placement=Placement([1, 2, 3], 45.0),
         coil_name="synthetic",
         didt=1e6,
         peak_samples=y_peak,

@@ -19,7 +19,7 @@ from cunibs.adm.evaluate import _evaluate_native
 from cunibs.adm.reciprocity import ReciprocityField, build_reciprocity
 from cunibs.fem.placement import compute_coil_transforms
 from cunibs.fem.solve import context_of
-from cunibs.simulation import Placement
+from cunibs.placement.pose import CoilPose
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -57,14 +57,14 @@ _interpolate = cp.ElementwiseKernel(
 class OptimizeResult:
     """Best placement plus the full per-candidate objective map, all as host arrays.
 
-    ``best_placement`` is the optimum ready for a forward solve: ``Subject.simulate(coil,
-    result.best_placement)``. ``best_angle_rad`` is the handle's angle in the tangent plane,
+    ``best_pose`` is the optimum's frame, ready for a forward solve: ``Subject.simulate(coil,
+    result.best_pose)``. ``best_angle_rad`` is the handle's angle in the tangent plane,
     measured from ``u = n x e / |n x e|`` towards ``v = n x u``, where ``n`` is the outward scalp
     normal and ``e`` the world axis least aligned with it. That reference changes from centre to
     centre, so compare handles, not angles, across candidates.
     """
 
-    best_placement: Placement
+    best_pose: CoilPose
     best_center_mm: npt.NDArray[np.float64]  # scalp contact point of the optimum
     best_handle_mm: npt.NDArray[np.float64]  # a point 50 mm out along the optimum handle
     best_angle_rad: float
@@ -270,14 +270,15 @@ def optimize_placement(
 
     # The field itself at each position's own optimum angle.
     y = cp.cos(theta)[:, None] * u + cp.sin(theta)[:, None] * v
-    e = _evaluate_native(recip, coil, _assemble_frames(proj, normal, y, distance_mm), didt)
+    best_frames = _assemble_frames(proj, normal, y, distance_mm)
+    e = _evaluate_native(recip, coil, best_frames, didt)
     obj = cp.asnumpy(_objective(e, recip.magnitude))  # (C,)
     handle = cp.asnumpy(proj + _HANDLE_MM * y)
     proj_h = cp.asnumpy(proj)
 
     gi = int(np.argmax(obj))
     return OptimizeResult(
-        best_placement=Placement(proj_h[gi], handle[gi], distance_mm),
+        best_pose=CoilPose(cp.asnumpy(best_frames[gi])),
         best_center_mm=proj_h[gi],
         best_handle_mm=handle[gi],
         best_angle_rad=float(theta[gi]),

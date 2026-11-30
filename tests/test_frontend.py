@@ -3,25 +3,19 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from cunibs import metrics
-from cunibs.simulation import FieldResult, Placement
+from cunibs import Placement, metrics
+from cunibs.simulation import FieldResult
 
 pytestmark = pytest.mark.gpu
 
 
 def _placements():
-    return [
-        Placement(center_mm=[50, 50, 100], handle_mm=[50, 100, 100]),
-        Placement(center_mm=[50, 50, 100], handle_mm=[100, 50, 100]),
-    ]
+    return [Placement([50, 50, 100], 180.0), Placement([65, 50, 100], 90.0)]
 
 
 def _fan(n):
     """``n`` placements at one centre whose handles point different ways, so their fields differ."""
-    return [
-        Placement([50, 50, 100], [50 + 50 * np.cos(a), 50 + 50 * np.sin(a), 100])
-        for a in np.linspace(0.2, 2.8, n)
-    ]
+    return [Placement([65, 50, 100], a) for a in np.linspace(10.0, 160.0, n)]
 
 
 def test_simulate_many_reuses_context(cube_subject, synthetic_coil):

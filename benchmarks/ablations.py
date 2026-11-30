@@ -61,22 +61,14 @@ def _ds_cg(subject, coil, placement, gm, w) -> dict:
     import cupyx.scipy.sparse as csp
     import cupyx.scipy.sparse.linalg as csl
 
-    from cunibs.fem import coil_dadt_at_nodes, solve_placement
+    from cunibs.fem import coil_dadt_at_nodes
 
     # The RHS has no public form, and the baseline has to solve the system the shipped solver did.
     from cunibs.fem.solve import _assemble_rhs, _dadt_node_to_elm
 
     context = subject.context
     solver = context.solver
-    shipped = solve_placement(
-        context,
-        coil.positions_m,
-        coil.moments,
-        placement.center_mm,
-        placement.handle_mm,
-        placement.distance_mm,
-        _data.DIDT,
-    )
+    (shipped,) = _data.solve(context, coil, [placement])
     dadt = coil_dadt_at_nodes(
         coil.positions_m, coil.moments, shipped["transform"], _data.DIDT, context.nodes_mm
     )
@@ -116,7 +108,7 @@ def run(ctx: _run.Context) -> dict:
     import cupy as cp
 
     from cunibs import Coil
-    from cunibs.fem import ensure_recovery, solve_placements_block
+    from cunibs.fem import ensure_recovery
     from cunibs.fem.solve import AggregationParams, aggregation_levels
 
     sid, path, subject = _data.reference(ctx)
@@ -153,19 +145,11 @@ def run(ctx: _run.Context) -> dict:
         }
 
     operator = ensure_recovery(context, "harmonic")
-    sites = _data.sites(placements)
     widths = {}
     for k in WIDTHS:
 
         def block(k=k):
-            return solve_placements_block(
-                context,
-                coil.positions_m,
-                coil.moments,
-                sites[:k],
-                _data.DIDT,
-                recovery=operator,
-            )
+            return _data.solve(context, coil, placements[:k], recovery=operator)
 
         # Blocks cached by the previous width would otherwise count against this width's baseline.
         _measure.free_pools()

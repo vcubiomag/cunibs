@@ -15,7 +15,6 @@ import pytest
 from cunibs.fem import solve_grounded, solve_placements_block
 from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
 from cunibs.fem.solve import MAX_BLOCK, _assemble_rhs, _dadt_node_to_elm
-from cunibs.simulation import Placement
 from cunibs.solver import reconstruct_e
 
 pytestmark = pytest.mark.gpu
@@ -32,6 +31,20 @@ def rel_l2(got, ref) -> float:
     return float(np.linalg.norm(got - ref) / denom) if denom else float(np.linalg.norm(got))
 
 
+def _site(center, handle, distance):
+    """The pose a ``(center, handle, distance)`` triple names on the cube's top face."""
+    from cunibs import CoilPose
+
+    y = np.asarray(handle, dtype=np.float64) - np.asarray(center, dtype=np.float64)
+    y[2] = 0.0
+    y /= np.linalg.norm(y)
+    z = np.array([0.0, 0.0, -1.0])
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2] = np.cross(y, z), y, z
+    m[:3, 3] = np.asarray(center, dtype=np.float64) + [0.0, 0.0, distance]
+    return CoilPose(m)
+
+
 def cube_sites(k: int):
     """``k`` distinct placements over the cube's top face, each with its own handle angle."""
     sites = []
@@ -43,6 +56,15 @@ def cube_sites(k: int):
         handle = center + np.array([50.0 * np.cos(angle), 50.0 * np.sin(angle), 0.0])
         sites.append((center, handle, 4.0))
     return sites
+
+
+@pytest.fixture(scope="session")
+def patch_poses(patch_subject, patch_sites):
+    """The rigid poses the patch's triples name."""
+    from cunibs.placement import scalp_normal_poses
+
+    centers, handles, distances = zip(*patch_sites, strict=True)
+    return scalp_normal_poses(patch_subject, centers, handles, np.array(distances))
 
 
 @pytest.fixture(scope="session")
@@ -216,7 +238,7 @@ def _magn(subject, coil, placements, width):
 
 @pytest.mark.realmesh
 @pytest.mark.parametrize("cut", [1, 2, 3, 5])
-def test_batch_composition_does_not_change_results(patch_subject, d70_coil, patch_sites, cut):
+def test_batch_composition_does_not_change_results(patch_subject, d70_coil, patch_poses, cut):
     """Regrouping a sweep into different blocks must be bitwise invisible.
 
     The cuts are deliberately misaligned with the width. Splitting eight placements at four
@@ -225,7 +247,7 @@ def test_batch_composition_does_not_change_results(patch_subject, d70_coil, patc
     placement 7 alone in a block of one. This is what lets a caller batch however they like,
     or resume an interrupted sweep, without their numbers moving.
     """
-    placements = [Placement(c, h, d) for c, h, d in patch_sites]
+    placements = patch_poses
     whole = _magn(patch_subject, d70_coil, placements, 4)
     split = _magn(patch_subject, d70_coil, placements[:cut], 4)
     split += _magn(patch_subject, d70_coil, placements[cut:], 4)
@@ -234,11 +256,11 @@ def test_batch_composition_does_not_change_results(patch_subject, d70_coil, patc
 
 
 @pytest.mark.realmesh
-def test_sweep_position_invariance(patch_subject, d70_coil, patch_sites):
+def test_sweep_position_invariance(patch_subject, d70_coil, patch_poses):
     """The same placement gives the same field at the head and at the tail of a sweep."""
-    first, rest = patch_sites[0], patch_sites[1:]
-    head = [Placement(*first)] + [Placement(*s) for s in rest]
-    tail = [Placement(*s) for s in rest] + [Placement(*first)]
+    first, rest = patch_poses[0], patch_poses[1:]
+    head = [first, *rest]
+    tail = [*rest, first]
     got_head = _magn(patch_subject, d70_coil, head, 4)[0]
     got_tail = _magn(patch_subject, d70_coil, tail, 4)[-1]
     np.testing.assert_array_equal(got_tail, got_head)
@@ -246,14 +268,14 @@ def test_sweep_position_invariance(patch_subject, d70_coil, patch_sites):
 
 @pytest.mark.realmesh
 @pytest.mark.parametrize("k", [1, 2, 3, 4, 5, 6, 7, 8])
-def test_block_width_invariance(patch_subject, d70_coil, patch_sites, k):
+def test_block_width_invariance(patch_subject, d70_coil, patch_poses, k):
     """The chunk width is a throughput and memory choice, never an accuracy one.
 
     Every compiled width shares one fp64 summation order and every column stops on its own
     residual, so the width cannot reach even the last bits. That is what lets a sweep narrow its
     chunks on a GPU short of memory without its numbers moving.
     """
-    placements = [Placement(c, h, d) for c, h, d in patch_sites]
+    placements = patch_poses
     ref = _magn(patch_subject, d70_coil, placements, 1)
     got = _magn(patch_subject, d70_coil, placements, k)
     for i, (g, r) in enumerate(zip(got, ref, strict=True)):
@@ -286,25 +308,25 @@ def test_per_placement_telemetry_is_block_width_invariant(
 
 
 @pytest.mark.realmesh
-def test_repeated_subjects_agree_bitwise(fresh_subject, patch_mesh, d70_coil, patch_sites):
+def test_repeated_subjects_agree_bitwise(fresh_subject, patch_mesh, d70_coil, patch_poses):
     """The same mesh built into three subjects must give the same field.
 
     This is the end-to-end cover for stiffness assembly: an ULP of drift in a few percent of
     the nonzeros reaches |E| at ~1e-9 relative. Nothing about a placement changes between these
     runs, so nothing about its field may.
     """
-    placements = [Placement(*patch_sites[0])]
+    placements = patch_poses[:1]
     fields = [_magn(fresh_subject(patch_mesh), d70_coil, placements, 8)[0] for _ in range(3)]
     for i, got in enumerate(fields[1:], 1):
         np.testing.assert_array_equal(got, fields[0], err_msg=f"subject {i}")
 
 
 @pytest.mark.realmesh
-def test_simulate_default_width_matches_serial(patch_subject, d70_coil, patch_sites):
+def test_simulate_default_width_matches_serial(patch_subject, d70_coil, patch_poses):
     """Through the public API: the default chunking agrees with one placement at a time."""
     from cunibs.simulation import _block_width
 
-    placements = [Placement(c, h, d) for c, h, d in patch_sites] * 2
+    placements = patch_poses * 2
     blocked = list(patch_subject.iter_simulate(d70_coil, placements, DIDT))
     with _block_width(1):
         serialized = list(patch_subject.iter_simulate(d70_coil, placements, DIDT))
@@ -371,7 +393,7 @@ def test_a_chunk_that_runs_out_of_memory_is_retried_narrower(
     """Running out of device memory halves the chunk and changes no result."""
     from cunibs import simulation
 
-    placements = [Placement(c, h, d) for c, h, d in cube_sites(8)]
+    placements = [_site(c, h, d) for c, h, d in cube_sites(8)]
     flags = {"magnitude": True, "vectors": True}
     reference = list(cube_subject.iter_simulate(synthetic_coil, placements, **flags))
 
@@ -403,7 +425,7 @@ def test_running_out_of_memory_at_one_placement_still_raises(
 
     monkeypatch.setattr(simulation, "solve_placements_block", never)
     with pytest.raises(MemoryError):
-        cube_subject.simulate(synthetic_coil, Placement(*cube_sites(1)[0]))
+        cube_subject.simulate(synthetic_coil, _site(*cube_sites(1)[0]))
 
 
 def test_a_native_allocation_failure_is_a_memory_error(
@@ -434,7 +456,7 @@ def test_a_native_allocation_failure_is_a_memory_error(
     finally:
         for ptr in held:
             cp.cuda.runtime.free(ptr)
-    assert subject.simulate(synthetic_coil, Placement(*cube_sites(1)[0])).peak_magnE() > 0
+    assert subject.simulate(synthetic_coil, _site(*cube_sites(1)[0])).peak_magnE() > 0
 
 
 def _force_fallback(ctx) -> None:
@@ -605,14 +627,10 @@ def test_a_block_solve_honours_its_own_tolerance(cp, fresh_subject, patch_mesh):
 
 @pytest.mark.realmesh
 def test_retained_arrays_copied_behind_the_next_chunk_match_a_direct_copy(
-    patch_subject, d70_coil, patch_sites
+    patch_subject, d70_coil, patch_poses
 ):
     """A multi-chunk sweep copies its arrays while the next chunk computes; nothing may differ."""
-    from cunibs import Placement
-
-    placements = [Placement(c, h, d) for c, h, d in patch_sites] * 2 + [
-        Placement(*patch_sites[0])
-    ]
+    placements = [*patch_poses, *patch_poses, patch_poses[0]]
     flags = {"magnitude": True, "vectors": True, "potential": True, "nodal": True}
     swept = list(patch_subject.iter_simulate(d70_coil, placements, 1e6, **flags))
     assert len(swept) == len(placements)

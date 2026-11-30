@@ -24,7 +24,7 @@ from cunibs._common import (
     write_metrics,
     write_provenance,
 )
-from cunibs.simulation import Placement
+from cunibs.placement.pose import CoilPose, Placement, read_request, write_request
 
 if TYPE_CHECKING:
     from cunibs.fem import Recovery
@@ -73,7 +73,7 @@ class ConductivityUQResult:
     vols: ArrayT | None
     tet_tags: ArrayT | None
     barycenters_mm: ArrayT | None
-    placement: Placement
+    placement: Placement | CoilPose
     coil_name: str
     didt: float
     peak_samples: npt.NDArray[np.float64] | None  # (n_samples,) gray-matter peak |E|
@@ -229,9 +229,7 @@ class ConductivityUQResult:
             h5f.attrs["perturbed_tags"] = np.asarray(self.perturbed_tags, dtype=np.int32)
             h5f.attrs["coil_name"] = self.coil_name
             h5f.attrs["didt"] = self.didt
-            h5f.attrs["placement_center_mm"] = self.placement.center_mm
-            h5f.attrs["placement_handle_mm"] = self.placement.handle_mm
-            h5f.attrs["placement_distance_mm"] = self.placement.distance_mm
+            write_request(h5f, self.placement)
             if self.provenance is not None:
                 write_provenance(h5f, self.provenance)
 
@@ -259,11 +257,7 @@ class ConductivityUQResult:
                 vols=opt_array(h5f, "vols"),
                 tet_tags=opt_array(h5f, "tet_tags"),
                 barycenters_mm=opt_array(h5f, "barycenters_mm"),
-                placement=Placement(
-                    center_mm=h5f.attrs["placement_center_mm"],
-                    handle_mm=h5f.attrs["placement_handle_mm"],
-                    distance_mm=float(h5f.attrs["placement_distance_mm"]),
-                ),
+                placement=read_request(h5f),
                 coil_name=str(h5f.attrs["coil_name"]),
                 didt=float(h5f.attrs["didt"]),
                 recovery=cast("Recovery", str(h5f.attrs.get("recovery", "raw"))),

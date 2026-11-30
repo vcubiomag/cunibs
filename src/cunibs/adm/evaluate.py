@@ -9,8 +9,8 @@ import numpy as np
 
 from cunibs._common import check_didt
 from cunibs.adm.grid import Grid, build_grid
-from cunibs.fem.placement import MU0_OVER_4PI, compute_coil_transforms
-from cunibs.simulation import Placement
+from cunibs.fem.placement import MU0_OVER_4PI
+from cunibs.placement.pose import CoilPose
 from cunibs.solver import adm_evaluate, adm_mark, adm_q_points
 
 if TYPE_CHECKING:
@@ -20,15 +20,14 @@ if TYPE_CHECKING:
 
     from cunibs.adm.reciprocity import AdjointField, ReciprocityField
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
 
 
-def _placement_frames(ctx: SolverContext, placements: Sequence[Placement]) -> cp.ndarray:
-    """Coil-to-head affines ``(P,4,4)`` for ``placements``, translation in mm."""
-    centers = np.stack([pl.center_mm for pl in placements])
-    handles = np.stack([pl.handle_mm for pl in placements])
-    dists = np.array([pl.distance_mm for pl in placements], dtype=np.float64)
-    return compute_coil_transforms(ctx, centers, handles, dists)
+def _pose_frames(poses: Sequence[CoilPose]) -> cp.ndarray:
+    """Coil-to-head affines ``(P,4,4)`` of ``poses``, translation in mm."""
+    for pose in poses:
+        if not isinstance(pose, CoilPose):
+            raise TypeError(f"expected CoilPose items, got {type(pose).__name__}.")
+    return cp.asarray(np.stack([p.matrix for p in poses]))
 
 
 def place_coil_dipoles_batch(
@@ -44,23 +43,19 @@ def place_coil_dipoles_batch(
     return s, m
 
 
-def _placed_dipoles(
-    ctx: SolverContext, coil: Coil, placements: Sequence[Placement]
-) -> tuple[cp.ndarray, cp.ndarray]:
-    """Stack placed dipole positions ``(P,N,3)`` (m) and moments ``(P,N,3)`` for all placements."""
-    transforms = _placement_frames(ctx, placements)
-    return place_coil_dipoles_batch(transforms, coil.positions_m, coil.moments)
+def _placed_dipoles(coil: Coil, poses: Sequence[CoilPose]) -> tuple[cp.ndarray, cp.ndarray]:
+    """Stack placed dipole positions ``(P,N,3)`` (m) and moments ``(P,N,3)`` for all poses."""
+    return place_coil_dipoles_batch(_pose_frames(poses), coil.positions_m, coil.moments)
 
 
-def grid_for_placements(
-    ctx: SolverContext,
+def grid_for_poses(
     coil: Coil,
-    placements: Sequence[Placement],
+    poses: Sequence[CoilPose],
     spacing_mm: float = 3.0,
     margin_mm: float = 8.0,
 ) -> Grid:
-    """Build a Q-sampling grid covering every coil dipole across ``placements``."""
-    s, _ = _placed_dipoles(ctx, coil, list(placements))
+    """Build a Q-sampling grid covering every coil dipole across ``poses``."""
+    s, _ = _placed_dipoles(coil, list(poses))
     return build_grid(s.reshape(-1, 3), spacing_mm=spacing_mm, margin_mm=margin_mm)
 
 
@@ -91,7 +86,7 @@ def _require_in_grid(
         f"axis {axis} ({'xyz'[axis]}), dipole at {pos_mm:.3f} mm against a grid spanning "
         f"[{origin_mm:.3f}, {upper_mm:.3f}] mm ({outside_mm:.3f} mm outside). Rebuild the "
         "reciprocity field so the grid covers it: widen centers_mm or margin_mm, or "
-        "evaluate at the distance_mm the grid was built with."
+        "evaluate poses at the distance_mm the grid was built with."
     )
 
 
@@ -160,20 +155,20 @@ def _evaluate_native(
 def evaluate(
     recip: ReciprocityField,
     coil: Coil,
-    placements: Placement | Sequence[Placement],
+    poses: CoilPose | Sequence[CoilPose],
     didt: float = 1e6,
 ) -> npt.NDArray[np.float64]:
-    """Target E-vector (component per adjoint direction) for each placement via grid interpolation.
+    """Target E-vector (component per adjoint direction) for each pose via grid interpolation.
 
-    Returns ``(P, D)``, or ``(D,)`` for a single placement: for magnitude targets ``D=3``
+    Returns ``(P, D)``, or ``(D,)`` for a single pose: for magnitude targets ``D=3``
     (orthonormal basis, ``|E| = ‖row‖``); for a directional target ``D=1``. No FEM solve, only
     trilinear sampling of the cached Q-field.
 
     ``didt`` is the coil current's rate of change in A/s; the field is linear in it.
     """
-    single = isinstance(placements, Placement)
-    pls = [placements] if single else list(placements)
-    e = cp.asnumpy(_evaluate_native(recip, coil, _placement_frames(recip.ctx, pls), didt))
+    single = isinstance(poses, CoilPose)
+    pls = [poses] if single else list(poses)
+    e = cp.asnumpy(_evaluate_native(recip, coil, _pose_frames(pls), didt))
     return e[0] if single else e
 
 
@@ -186,9 +181,7 @@ def evaluate_frames(
     """Target E-vector ``(P,D)`` for coil-to-head affines given directly, one per placement.
 
     ``transforms`` is ``(P,4,4)`` with the rotation in ``[:3,:3]`` and a translation in **mm** in
-    ``[:3,3]``. Unlike :func:`evaluate`, the frame is used verbatim rather than re-derived from a
-    scalp projection, so a caller comparing against another code can adopt that code's frames
-    exactly instead of reproducing its projection rule.
+    ``[:3,3]``: :func:`evaluate` on the raw matrices.
     """
     return cp.asnumpy(
         _evaluate_native(recip, coil, cp.asarray(transforms, dtype=cp.float64), didt)
@@ -198,7 +191,7 @@ def evaluate_frames(
 def evaluate_exact(
     adjoint: AdjointField,
     coil: Coil,
-    placements: Placement | Sequence[Placement],
+    poses: CoilPose | Sequence[CoilPose],
     didt: float = 1e6,
 ) -> cp.ndarray:
     """Same functional as :func:`evaluate` but with ``Q`` evaluated exactly at each dipole (no grid).
@@ -210,10 +203,10 @@ def evaluate_exact(
 
     ``didt`` is the coil current's rate of change in A/s; the field is linear in it.
     """
-    single = isinstance(placements, Placement)
-    pls = [placements] if single else list(placements)
+    single = isinstance(poses, CoilPose)
+    pls = [poses] if single else list(poses)
     ctx = adjoint.ctx
-    s, m = _placed_dipoles(ctx, coil, pls)  # (P,N,3)
+    s, m = _placed_dipoles(coil, pls)  # (P,N,3)
     p, n, _ = s.shape
 
     center = s.reshape(-1, 3).mean(axis=0)

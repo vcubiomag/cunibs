@@ -36,7 +36,7 @@ def _pair(subject, path, coil, label, quick: bool) -> tuple[dict, dict]:
 
     best = optimize_placement(recip, coil, n_samples=N_ANGLE_SAMPLES, didt=_data.DIDT)
     at_best = _objective.forward_objective(
-        subject, coil, _data.frames(subject, [best.best_placement]), roi
+        subject, coil, _data.frames(subject, [best.best_pose]), roi
     )[0]
     pair = {
         "target": label,

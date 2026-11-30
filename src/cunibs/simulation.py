@@ -9,7 +9,8 @@ from datetime import UTC, datetime
 from functools import cache
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import cupy as cp
 import h5py
@@ -32,7 +33,12 @@ from cunibs._common import (
     write_metrics,
     write_provenance,
 )
-from cunibs._memory import library_memory_errors, release_scratch, scratch_pool, unpooled
+from cunibs._memory import (
+    library_memory_errors,
+    release_scratch,
+    scratch_pool,
+    unpooled,
+)
 from cunibs.adm.target import check_elements
 from cunibs.fem import (
     MAX_BLOCK,
@@ -41,14 +47,20 @@ from cunibs.fem import (
     RecoveryOperator,
     SolverContext,
     build_context,
-    compute_coil_transforms,
     ensure_recovery,
     ensure_sweep_basis,
     solve_placements_block,
     validate_recovery,
 )
 from cunibs.fem.solve import spatial_order
-from cunibs.mesh import HeadMesh, load_mesh
+from cunibs.mesh import EEG_POSITIONS_GROUP, HeadMesh, load_mesh
+from cunibs.placement.pose import (
+    DEFAULT_CLEARANCE_MM,
+    CoilPose,
+    Placement,
+    read_request,
+    write_request,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -164,13 +176,21 @@ def _roi_means(
     return [dict(zip(record_rois, row.tolist(), strict=True)) for row in means]
 
 
-def _sites(placements: Sequence[Placement], method: str) -> list[Placement]:
-    if isinstance(placements, Placement):
+def _sites(
+    placements: Sequence[Placement | CoilPose], method: str
+) -> list[Placement | CoilPose]:
+    if isinstance(placements, Placement | CoilPose):
         raise TypeError(
             f"{method}() takes a sequence of placements; wrap a single one in a list, or "
             "use the matching simulate() method."
         )
-    return list(placements)
+    sites = list(placements)
+    for site in sites:
+        if not isinstance(site, Placement | CoilPose):
+            raise TypeError(
+                f"{method}() takes Placement and CoilPose items, got {type(site).__name__}."
+            )
+    return sites
 
 
 @dataclass(frozen=True)
@@ -183,62 +203,60 @@ class _Retain:
     nodal: bool = False
 
 
-@dataclass(frozen=True, init=False, eq=False)
-class Placement:
-    """Define a coil placement on the scalp in millimetres.
+def _landmarks(
+    points: Mapping[str, npt.ArrayLike] | None, what: str
+) -> Mapping[str, npt.NDArray[np.float64]]:
+    out = {}
+    for label, xyz in (points or {}).items():
+        p = as_point(xyz)
+        if not np.isfinite(p).all():
+            raise ValueError(f"{what} position {label!r} must be finite.")
+        p.setflags(write=False)
+        out[str(label)] = p
+    return MappingProxyType(out)
 
-    ``center_mm`` is the scalp target. ``handle_mm`` defines the positive handle direction.
-    ``distance_mm`` sets the offset along the outward normal.
 
-    All three must be finite, and ``handle_mm`` must differ from ``center_mm``. A handle on
-    the outward normal through the scalp projection of ``center_mm`` is rejected too, but only
-    once a mesh is available to project against.
+def _find_landmarks(
+    path: Path, cap: str | None
+) -> tuple[dict[str, npt.NDArray[np.float64]], dict[str, npt.NDArray[np.float64]]]:
+    """The electrodes and fiducials of ``cap`` beside or inside a mesh file, empty when the
+    default cap is not there."""
+    from cunibs.head.eeg import DEFAULT_CAP, EEG_POSITIONS_DIR, read_cap, read_fiducials
 
-    Placements compare and hash by value, and their arrays are read-only.
-    """
-
-    center_mm: npt.NDArray[np.float64]
-    handle_mm: npt.NDArray[np.float64]
-    distance_mm: float = 4.0
-
-    def __init__(
-        self,
-        center_mm: npt.ArrayLike,
-        handle_mm: npt.ArrayLike,
-        distance_mm: float = 4.0,
-    ) -> None:
-        center = as_point(center_mm)
-        handle = as_point(handle_mm)
-        distance = float(distance_mm)
-        if not (np.isfinite(center).all() and np.isfinite(handle).all()):
-            raise ValueError("center_mm and handle_mm must be finite 3-vectors.")
-        if not np.isfinite(distance):
-            raise ValueError("distance_mm must be finite.")
-        if np.array_equal(center, handle):
-            raise ValueError(
-                "handle_mm must differ from center_mm; it defines the coil's handle direction."
-            )
-        center.setflags(write=False)
-        handle.setflags(write=False)
-        object.__setattr__(self, "center_mm", center)
-        object.__setattr__(self, "handle_mm", handle)
-        object.__setattr__(self, "distance_mm", distance)
-
-    def _key(self) -> tuple[float, ...]:
-        return (*self.center_mm.tolist(), *self.handle_mm.tolist(), self.distance_mm)
-
-    def __eq__(self, other: object) -> bool:
-        return self._key() == other._key() if isinstance(other, Placement) else NotImplemented
-
-    def __hash__(self) -> int:
-        return hash(self._key())
+    name = DEFAULT_CAP if cap is None else cap
+    if h5py.is_hdf5(path):
+        with h5py.File(path, "r") as f:
+            present = name in f.get(EEG_POSITIONS_GROUP, {})
+        source = path
+    else:
+        source = path.parent / EEG_POSITIONS_DIR / f"{name.removesuffix('.csv')}.csv"
+        present = source.is_file()
+    if not present:
+        if cap is not None:
+            raise FileNotFoundError(f"{path} has no EEG cap {cap!r} beside or inside it.")
+        return {}, {}
+    return read_cap(source, name), read_fiducials(source, name)
 
 
 class Subject:
-    """Hold a head mesh and its reusable GPU solver state."""
+    """Hold a head mesh, its EEG landmarks, and its reusable GPU solver state.
 
-    def __init__(self, mesh: HeadMesh) -> None:
+    ``electrodes`` maps EEG labels such as ``"C3"`` to scalp positions in mm, and ``fiducials``
+    maps ``"Nz"``, ``"Iz"``, ``"LPA"`` and ``"RPA"`` to theirs, both in the mesh's coordinates. A
+    :class:`Placement` centred on a label needs the electrodes, and one with ``handle_deg``
+    needs the fiducials. :meth:`from_mesh` finds both beside a CHARM mesh.
+    """
+
+    def __init__(
+        self,
+        mesh: HeadMesh,
+        *,
+        electrodes: Mapping[str, npt.ArrayLike] | None = None,
+        fiducials: Mapping[str, npt.ArrayLike] | None = None,
+    ) -> None:
         self._mesh = mesh
+        self._electrodes = _landmarks(electrodes, "electrodes")
+        self._fiducials = _landmarks(fiducials, "fiducials")
         self._ctx: SolverContext | None = None
         self._host_metrics: _HostMetricInputs | None = None
         self._file_order: tuple[npt.NDArray[np.integer], npt.NDArray[np.integer]] | None = None
@@ -255,8 +273,122 @@ class Subject:
         self._lock = threading.RLock()
 
     @classmethod
-    def from_mesh(cls, mesh_file: str | Path) -> Subject:
-        return cls(load_mesh(mesh_file))
+    def from_mesh(cls, mesh_file: str | Path, *, cap: str | None = None) -> Subject:
+        """Load a mesh, with the EEG electrodes and fiducials of one of its caps.
+
+        For a ``.msh`` the cap is ``eeg_positions/<cap>.csv`` beside it, where CHARM writes it in
+        ``m2m_<id>``; an ``.h5`` saved with ``eeg_positions`` carries its caps. ``cap`` defaults
+        to :data:`cunibs.head.DEFAULT_CAP`, and the subject has no landmarks when that cap is
+        absent. A ``cap`` named here must exist.
+        """
+        electrodes, fiducials = _find_landmarks(Path(mesh_file), cap)
+        return cls(load_mesh(mesh_file), electrodes=electrodes, fiducials=fiducials)
+
+    @property
+    def electrodes(self) -> Mapping[str, npt.NDArray[np.float64]]:
+        """EEG label to scalp position in mm; empty when the subject has none."""
+        return self._electrodes
+
+    @property
+    def fiducials(self) -> Mapping[str, npt.NDArray[np.float64]]:
+        """Fiducial label (``Nz``, ``Iz``, ``LPA``, ``RPA``) to position in mm; empty when the
+        subject has none."""
+        return self._fiducials
+
+    @overload
+    def place(self, coil: Coil, site: Placement) -> CoilPose: ...
+    @overload
+    def place(self, coil: Coil, site: Sequence[Placement]) -> list[CoilPose]: ...
+    def place(
+        self, coil: Coil, site: Placement | Sequence[Placement]
+    ) -> CoilPose | list[CoilPose]:
+        """The pose ``coil`` comes to rest in at a site, or at each of several.
+
+        See :class:`Placement` for how the coil is seated. The pose carries its exact
+        casing-to-scalp ``clearance_mm``, at least the placement's less a micrometre, and its
+        ``tilt_deg`` from the site's scalp normal. :meth:`simulate` places a :class:`Placement`
+        the same way.
+        """
+        single = isinstance(site, Placement)
+        sites = [site] if single else list(site)
+        for s in sites:
+            if not isinstance(s, Placement):
+                raise TypeError(f"place() takes Placement sites, got {type(s).__name__}.")
+        poses = self._place(coil, sites) if sites else []
+        return poses[0] if single else poses
+
+    def _place(self, coil: Coil, sites: Sequence[Placement]) -> list[CoilPose]:
+        from cunibs.placement.rest import place_sites
+
+        poses, _ = place_sites(self.context, coil, sites, self._electrodes, self._fiducials)
+        return poses
+
+    @overload
+    def seat(self, coil: Coil, pose: CoilPose, clearance_mm: float = ...) -> CoilPose: ...
+    @overload
+    def seat(
+        self, coil: Coil, pose: Sequence[CoilPose], clearance_mm: float = ...
+    ) -> list[CoilPose]: ...
+    def seat(
+        self,
+        coil: Coil,
+        pose: CoilPose | Sequence[CoilPose],
+        clearance_mm: float = DEFAULT_CLEARANCE_MM,
+    ) -> CoilPose | list[CoilPose]:
+        """A pose moved along its own z axis, in or out, until the casing rests
+        ``clearance_mm`` from the scalp, keeping its orientation; or each of several.
+
+        Use it to bring a pose from elsewhere, such as a neuronavigation recording, into
+        contact. The result carries its exact clearance.
+        """
+        from cunibs.placement.clearance import seat_poses
+
+        single = isinstance(pose, CoilPose)
+        poses = [pose] if single else list(pose)
+        out = seat_poses(self.context, coil, poses, clearance_mm) if poses else []
+        return out[0] if single else out
+
+    @overload
+    def clearance(self, coil: Coil, pose: CoilPose) -> float: ...
+    @overload
+    def clearance(self, coil: Coil, pose: Sequence[CoilPose]) -> npt.NDArray[np.float64]: ...
+    def clearance(
+        self, coil: Coil, pose: CoilPose | Sequence[CoilPose]
+    ) -> float | npt.NDArray[np.float64]:
+        """The least distance in mm from the coil's casing to the scalp at a pose, or at each.
+
+        It is exact over the casing's triangles, and ``inf`` past 50 mm. A negative value means
+        the casing enters the head, by that far along the coil's own axis. A coil without a
+        casing is measured at its dipoles.
+        """
+        from cunibs.placement.clearance import pose_clearances
+
+        single = isinstance(pose, CoilPose)
+        poses = [pose] if single else list(pose)
+        if not poses:
+            return np.zeros(0)
+        out = pose_clearances(self.context, coil, np.stack([p.matrix for p in poses]))
+        return float(out[0]) if single else out
+
+    def _poses(self, coil: Coil, sites: Sequence[Placement | CoilPose]) -> list[CoilPose]:
+        """Each request's pose: sites placed at rest, and poses as given, after one check of
+        every pose not placed for this coil, which warns when any puts the casing on or in the
+        scalp.
+
+        Callers run it on their own allocator, not the scratch pool: placement caches a coil's
+        contact points and the scalp's bins on the device, which the scratch pool must not hold
+        past a call."""
+        from cunibs.placement.clearance import warn_if_intersecting
+
+        out: list[CoilPose | None] = [s if isinstance(s, CoilPose) else None for s in sites]
+        at = [i for i, s in enumerate(sites) if isinstance(s, Placement)]
+        if at:
+            placed = self._place(coil, [cast("Placement", sites[i]) for i in at])
+            for i, pose in zip(at, placed, strict=True):
+                out[i] = pose
+        poses = cast("list[CoilPose]", out)
+        warn_if_intersecting(self.context, coil, poses)
+        return poses
 
     def free(self) -> None:
         """Release cached GPU state: solver context, AMG hierarchies, UQ precompute and scratch.
@@ -515,7 +647,8 @@ class Subject:
 
     def _reduce_chunk(
         self,
-        chunk: Sequence[Placement],
+        chunk: Sequence[Placement | CoilPose],
+        poses: Sequence[CoilPose],
         outs: Sequence[PlacementResult],
         coil: Coil,
         didt: float,
@@ -571,6 +704,7 @@ class Subject:
                 v=to_host(out["v"]) if retain.potential else None,
                 transform=np.asarray(out["transform"]),
                 placement=site,
+                pose=pose,
                 coil_name=coil.name,
                 didt=didt,
                 vols=host[0] if host else None,
@@ -586,7 +720,9 @@ class Subject:
                 slot_tag=slot_tag,
                 tet_nodes=tet_nodes,
             )
-            for site, out, summary, rois in zip(chunk, outs, summaries, roi_means, strict=True)
+            for site, pose, out, summary, rois in zip(
+                chunk, poses, outs, summaries, roi_means, strict=True
+            )
         ]
 
     def _host_slot_maps(
@@ -612,7 +748,7 @@ class Subject:
     def _iter_reduced(
         self,
         coil: Coil,
-        sites: Sequence[Placement],
+        sites: Sequence[Placement | CoilPose],
         didt: float,
         retain: _Retain,
         recovery: Recovery,
@@ -628,22 +764,16 @@ class Subject:
             return
         ctx = self.context
         region = self._region_slice
+        # Every site placed and every pose checked before any result is yielded, so a bad site
+        # raises and an intersecting pose warns at the call.
+        poses = self._poses(coil, sites)
+        transforms = np.stack([p.matrix for p in poses])
         temp_pool = scratch_pool()
         with cp.cuda.using_allocator(temp_pool.malloc):
             dip_pos_m = cp.asarray(coil.positions_m)
             dip_moment = cp.asarray(coil.moments)
             tissues = self._needed_tissues(
                 retain.magnitude or retain.vectors or retain.nodal, record_rois
-            )
-            # Every site's frame in one launch, which also rejects a degenerate handle before any
-            # result is yielded.
-            transforms = cp.asnumpy(
-                compute_coil_transforms(
-                    ctx,
-                    np.stack([s.center_mm for s in sites]),
-                    np.stack([s.handle_mm for s in sites]),
-                    np.array([s.distance_mm for s in sites]),
-                )
             )
         op = self._recovery_operator(recovery, tissues)
         provenance = self._provenance(coil)
@@ -662,7 +792,11 @@ class Subject:
         try:
             while start < len(sites):
                 chunk = sites[start : start + width]
-                site_args = [(s.center_mm, s.handle_mm, s.distance_mm) for s in chunk]
+                chunk_poses = poses[start : start + width]
+                # The transforms are given, so the solver reads the sites for their count only.
+                site_args = [
+                    (p.center_mm, p.center_mm + p.rotation[:, 1], 0.0) for p in chunk_poses
+                ]
                 held: list[object] = []
                 batch = None
                 try:
@@ -682,6 +816,7 @@ class Subject:
                         )
                         batch = self._reduce_chunk(
                             chunk,
+                            chunk_poses,
                             outs,
                             coil,
                             didt,
@@ -751,7 +886,7 @@ class Subject:
     def iter_simulate(
         self,
         coil: Coil,
-        placements: Sequence[Placement],
+        placements: Sequence[Placement | CoilPose],
         didt: float = 1e6,
         *,
         magnitude: bool = False,
@@ -762,6 +897,12 @@ class Subject:
         record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
     ) -> Iterator[FieldResult]:
         """Stream one :class:`FieldResult` per placement, in the order given.
+
+        Each placement is a :class:`Placement`, which :meth:`place` seats at rest on the scalp,
+        or a :class:`CoilPose`, solved as given. Poses are checked first, all at once, and a
+        :class:`~cunibs.CoilIntersectsHeadWarning` names any whose casing touches or enters the
+        scalp, unless it came from :meth:`place`, :meth:`seat` or :meth:`target` for the same
+        coil, which certify their poses.
 
         ``didt`` is the coil current's rate of change in A/s; the field is linear in it.
 
@@ -813,7 +954,7 @@ class Subject:
     def simulate(
         self,
         coil: Coil,
-        placement: Placement,
+        placement: Placement | CoilPose,
         didt: float = 1e6,
         *,
         magnitude: bool = False,
@@ -828,10 +969,11 @@ class Subject:
         Sequences go through :meth:`iter_simulate`, which bounds peak memory by the block
         rather than by the number of placements.
         """
-        if not isinstance(placement, Placement):
+        if not isinstance(placement, Placement | CoilPose):
             raise TypeError(
-                "simulate() takes a single Placement. Use Subject.iter_simulate(...) to "
-                "stream a sequence, wrapping it in list() if you want them all at once."
+                "simulate() takes a single Placement or CoilPose. Use "
+                "Subject.iter_simulate(...) to stream a sequence, wrapping it in list() if you "
+                "want them all at once."
             )
         (result,) = self.iter_simulate(
             coil,
@@ -849,7 +991,7 @@ class Subject:
     def _iter_uq_reduced(
         self,
         coil: Coil,
-        sites: Sequence[Placement],
+        sites: Sequence[Placement | CoilPose],
         config: ConductivityUQConfig,
         didt: float,
         moments: bool,
@@ -875,7 +1017,9 @@ class Subject:
         provenance = self._provenance(coil, seeded=False)
         host = self._host_metric_inputs if moments else None
 
-        def reduce(site: Placement, width: int) -> ConductivityUQResult:
+        def reduce(
+            site: Placement | CoilPose, pose: CoilPose, width: int
+        ) -> ConductivityUQResult:
             with library_memory_errors(), cp.cuda.using_allocator(temp_pool.malloc):
                 result = run_conductivity_uq(
                     ctx,
@@ -883,6 +1027,7 @@ class Subject:
                     coil,
                     site,
                     config,
+                    pose=pose,
                     didt=didt,
                     record_rois=record_rois,
                     recovery=op,
@@ -911,11 +1056,12 @@ class Subject:
         # out of memory for it. A draw's arithmetic is the same at any width and does not depend on
         # anything a failed attempt left behind, so the rerun gives the same result.
         width = _widest_block
-        for site in sites:
+        poses = self._poses(coil, sites)
+        for site, pose in zip(sites, poses, strict=True):
             reduced = None
             while reduced is None:
                 try:
-                    reduced = reduce(site, width)
+                    reduced = reduce(site, pose, width)
                 except MemoryError:
                     if width == 1:
                         raise
@@ -928,7 +1074,7 @@ class Subject:
     def iter_simulate_conductivity_uq(
         self,
         coil: Coil,
-        placements: Sequence[Placement],
+        placements: Sequence[Placement | CoilPose],
         config: ConductivityUQConfig,
         didt: float = 1e6,
         *,
@@ -968,7 +1114,7 @@ class Subject:
     def simulate_conductivity_uq(
         self,
         coil: Coil,
-        placement: Placement,
+        placement: Placement | CoilPose,
         config: ConductivityUQConfig,
         didt: float = 1e6,
         *,
@@ -981,9 +1127,9 @@ class Subject:
         Takes the same options as :meth:`iter_simulate_conductivity_uq`; sequences go
         through that method, which holds only one placement's moments at a time.
         """
-        if not isinstance(placement, Placement):
+        if not isinstance(placement, Placement | CoilPose):
             raise TypeError(
-                "simulate_conductivity_uq() takes a single Placement. Use "
+                "simulate_conductivity_uq() takes a single Placement or CoilPose. Use "
                 "Subject.iter_simulate_conductivity_uq(...) to stream a sequence, "
                 "wrapping it in list() if you want them all at once."
             )
@@ -1017,6 +1163,9 @@ class FieldResult:
     ``iterations`` and ``relative_residual`` are this placement's own linear solve, not its
     block's: in a k-RHS solve every column freezes at its own residual.
 
+    ``placement`` is what the run was asked to solve, and ``pose`` the coil pose it solved, with
+    its clearance and tilt when it was placed at a site; ``transform`` is that pose's matrix.
+
     ``provenance`` records what produced the result, so a saved file can be tied back to its
     inputs: cuNIBS and dependency versions, the GPU, and the identity of the mesh and coil. It is
     ``None`` on a result loaded from a file that carries none.
@@ -1040,7 +1189,7 @@ class FieldResult:
     E: npt.NDArray[np.float32] | None
     v: npt.NDArray[np.float64] | None
     transform: npt.NDArray[np.float64]
-    placement: Placement
+    placement: Placement | CoilPose
     coil_name: str
     didt: float
     vols: npt.NDArray[np.float32] | None
@@ -1056,6 +1205,7 @@ class FieldResult:
     slot_node: npt.NDArray[np.int32] | None = None
     slot_tag: npt.NDArray[np.int32] | None = None
     tet_nodes: npt.NDArray[np.int32] | None = None
+    pose: CoilPose | None = None
     _summaries: dict[str, metrics.FieldMetrics] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -1187,9 +1337,11 @@ class FieldResult:
                 h5f.attrs["n_nodes"] = self.n_nodes
             h5f.attrs["coil_name"] = self.coil_name
             h5f.attrs["didt"] = self.didt
-            h5f.attrs["placement_center_mm"] = self.placement.center_mm
-            h5f.attrs["placement_handle_mm"] = self.placement.handle_mm
-            h5f.attrs["placement_distance_mm"] = self.placement.distance_mm
+            write_request(h5f, self.placement)
+            if self.pose is not None and self.pose.clearance_mm is not None:
+                h5f.attrs["pose_clearance_mm"] = self.pose.clearance_mm
+                if self.pose.tilt_deg is not None:
+                    h5f.attrs["pose_tilt_deg"] = self.pose.tilt_deg
             if self.iterations is not None:
                 h5f.attrs["iterations"] = self.iterations
             if self.relative_residual is not None:
@@ -1207,17 +1359,26 @@ class FieldResult:
         with corrupt_as_value_error(path), h5py.File(Path(path), "r") as h5f:
             check_format_version(h5f, path, _FORMAT_VERSION)
             check_same_length(h5f, path, ("magnE", "E", "vols", "tet_tags", "barycenters_mm"))
+            request = read_request(h5f)
+            transform = np.asarray(h5f["transform"])
+            pose = (
+                CoilPose._placed(
+                    transform,
+                    float(h5f.attrs["pose_clearance_mm"]),
+                    float(h5f.attrs["pose_tilt_deg"]) if "pose_tilt_deg" in h5f.attrs else None,
+                    request if isinstance(request, Placement) else None,
+                )
+                if "pose_clearance_mm" in h5f.attrs
+                else CoilPose(transform)
+            )
             return cls(
                 summary=read_metrics(h5f["summary"]) if "summary" in h5f else None,
                 magnE=opt_array(h5f, "magnE"),
                 E=opt_array(h5f, "E"),
                 v=opt_array(h5f, "v"),
-                transform=np.asarray(h5f["transform"]),
-                placement=Placement(
-                    center_mm=h5f.attrs["placement_center_mm"],
-                    handle_mm=h5f.attrs["placement_handle_mm"],
-                    distance_mm=float(h5f.attrs["placement_distance_mm"]),
-                ),
+                transform=transform,
+                placement=request,
+                pose=pose,
                 coil_name=str(h5f.attrs["coil_name"]),
                 didt=float(h5f.attrs["didt"]),
                 vols=opt_array(h5f, "vols"),

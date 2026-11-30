@@ -13,10 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 
-from cunibs import ConductivityUQConfig, Placement, Subject
+from cunibs import ConductivityUQConfig, Subject
 from cunibs._memory import release_scratch, scratch_pool
 from cunibs.adm import Target, build_reciprocity, evaluate, evaluate_frames
 from cunibs.adm.optimize import _frames, _project
+from cunibs.placement import scalp_normal_poses
 
 pytestmark = [pytest.mark.gpu, pytest.mark.realmesh]
 
@@ -42,14 +43,18 @@ def _fields(result):
 
 
 @pytest.fixture(scope="module")
-def placements(patch_mesh):
+def handles(patch_mesh):
+    """Twenty scalp points across the patch top, and a handle point 40 mm from each."""
     centroids = patch_mesh.nodes_mm[patch_mesh.skin_tris].mean(axis=1)
     top = centroids[np.argsort(centroids[:, 2])[-400:]]
     picked = top[:: len(top) // 20][:20]
-    return [
-        Placement(c, c + 40.0 * np.array([np.cos(a), np.sin(a), 0.0]))
-        for c, a in zip(picked, np.linspace(0, 6.0, len(picked)), strict=True)
-    ]
+    angles = np.linspace(0, 6.0, len(picked))
+    return picked, picked + 40.0 * np.stack([np.cos(angles), np.sin(angles), 0 * angles], 1)
+
+
+@pytest.fixture(scope="module")
+def placements(patch_subject, handles):
+    return scalp_normal_poses(patch_subject, *handles)
 
 
 def _sweep(subject, coil, placements, recovery="harmonic"):
@@ -165,20 +170,22 @@ def test_free_during_sweeps_leaves_them_correct(patch_mesh, d70_coil, placements
 
 
 @pytest.fixture(scope="module")
-def adm_case(patch_mesh, placements):
-    """A gray-matter target, and the scalp point a reciprocity field is built to reach."""
+def adm_case(patch_mesh, handles):
+    """A gray-matter target, and the scalp point a reciprocity field is built to reach with the
+    handle point of the pose there."""
     gm = patch_mesh.tet_barycenters_mm[patch_mesh.tet_tags == 2]
     target = Target(gm[np.argmax(gm[:, 2])] - np.array([0.0, 0.0, 4.0]), region="gray_matter")
-    return target, placements[0]
+    return target, (handles[0][0], handles[1][0])
 
 
 def test_adjoint_builds_racing_a_cold_subject_match_serial(patch_mesh, d70_coil, adm_case):
-    target, placement = adm_case
-    centers = placement.center_mm[None]
+    target, (center, handle) = adm_case
+    centers = center[None]
 
     def field_at(subject):
         recip = build_reciprocity(subject, d70_coil, target, centers, spacing_mm=4.0)
-        return evaluate(recip, d70_coil, placement).tobytes()
+        (pose,) = scalp_normal_poses(subject, centers, [handle])
+        return evaluate(recip, d70_coil, pose).tobytes()
 
     with Subject(patch_mesh) as subject:
         want = field_at(subject)
@@ -189,8 +196,8 @@ def test_adjoint_builds_racing_a_cold_subject_match_serial(patch_mesh, d70_coil,
 
 def test_threads_sampling_one_field_on_demand_match_serial(cp, patch_mesh, d70_coil, adm_case):
     """A frame off the coverage grows the field's arrays, while other threads read them."""
-    target, placement = adm_case
-    centers = placement.center_mm[None]
+    target, (center, _) = adm_case
+    centers = center[None]
 
     def tilted(subject, degrees):
         proj, normal, u, v = _project(subject.context, cp.asarray(centers), 4.0)

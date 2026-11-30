@@ -341,25 +341,67 @@ def patch_top_mm(patch_mesh) -> np.ndarray:
     return np.ascontiguousarray(coords[np.argmax(coords[:, 2])])
 
 
-@pytest.fixture(scope="session")
-def patch_placement(patch_top_mm):
-    from cunibs import Placement
+# The cube heads face +y with their left at -x, so the top face's centre line x = 50 is the midline.
+CUBE_FIDUCIALS = {
+    "Nz": [50.0, 100.0, 50.0],
+    "Iz": [50.0, 0.0, 50.0],
+    "LPA": [0.0, 50.0, 50.0],
+    "RPA": [100.0, 50.0, 50.0],
+}
 
-    return Placement(patch_top_mm, patch_top_mm + np.array([0.0, 50.0, 0.0]), 4.0)
+
+def top_pose(center, handle, distance=4.0):
+    """The coil over a point on a cube's top face, its origin ``distance`` above and its handle
+    toward ``handle``."""
+    from cunibs import CoilPose
+
+    y = np.asarray(handle, dtype=np.float64) - np.asarray(center, dtype=np.float64)
+    y[2] = 0.0
+    y /= np.linalg.norm(y)
+    z = np.array([0.0, 0.0, -1.0])
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2] = np.cross(y, z), y, z
+    m[:3, 3] = np.asarray(center, dtype=np.float64) + [0.0, 0.0, distance]
+    return CoilPose(m)
+
+
+@pytest.fixture(scope="session")
+def cube_pose():
+    """:func:`top_pose`, for tests that pose a coil on a cube."""
+    return top_pose
+
+
+def normal_pose(subject, center, handle, distance=4.0):
+    """The coil held along the scalp normal at ``center``, its origin ``distance`` out and its
+    handle toward ``handle``: the rigid frame the solver tests use."""
+    from cunibs.placement import scalp_normal_poses
+
+    return scalp_normal_poses(subject, [center], [handle], distance)[0]
+
+
+@pytest.fixture(scope="session")
+def rigid_pose():
+    """:func:`normal_pose`, for tests that build their own rigid poses."""
+    return normal_pose
+
+
+@pytest.fixture(scope="session")
+def patch_placement(patch_subject, patch_top_mm):
+    return normal_pose(patch_subject, patch_top_mm, patch_top_mm + np.array([0.0, 50.0, 0.0]))
 
 
 @pytest.fixture(scope="session")
 def cube_subject(cube_mesh):
     from cunibs import Subject
 
-    return Subject(cube_mesh)
+    return Subject(cube_mesh, fiducials=CUBE_FIDUCIALS)
 
 
 @pytest.fixture(scope="session")
 def two_tissue_subject(two_tissue_cube_mesh):
     from cunibs import Subject
 
-    return Subject(two_tissue_cube_mesh)
+    return Subject(two_tissue_cube_mesh, fiducials=CUBE_FIDUCIALS)
 
 
 @pytest.fixture(scope="session")

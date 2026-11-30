@@ -48,6 +48,7 @@ using i32_1d = Dev<int32_t, -1>;
 using i64_1d = Dev<int64_t, -1>;
 using u8_1d = Dev<uint8_t, -1>;
 using u8_2d = Dev<uint8_t, -1, -1>;
+using u32_1d = Dev<uint32_t, -1>;
 using Rows3d = Dev<double, -1, 3>;
 using Rows3f = Dev<float, -1, 3>;
 using Rows4f = Dev<float, -1, 4>;
@@ -1088,4 +1089,135 @@ NB_MODULE(_solver_ext, m) {
         "and a (P,) flag marking placements whose handle left the in-plane axis undefined, or "
         "whose centre was not finite. Pass handles=None for the projection and normal alone, "
         "with degenerate=None.");
+
+    m.def(
+        "contact_map",
+        [](const In<Dev<float, -1, 3, 3>>& verts, const In<Rows3f>& normals, float x0, float y0,
+           float step, int nx, int ny, float clearance, const u32_1d& bits, const f32_1d& height,
+           Stream stream) {
+            const std::int64_t n = static_cast<std::int64_t>(nx) * ny;
+            require(nx >= 2 && ny >= 2 && step > 0.0f, "contact_map: lattice needs 2x2 nodes");
+            require(normals.shape(0) == verts.shape(0), "contact_map: one normal per triangle");
+            require(static_cast<std::int64_t>(bits.shape(0)) == n &&
+                        static_cast<std::int64_t>(height.shape(0)) == n,
+                    "contact_map: bits and height must be (nx * ny,)");
+            launch_contact_map(verts.data(), normals.data(), extent(verts),
+                               ContactMapGeom{x0, y0, step, nx, ny}, clearance, bits.data(),
+                               height.data(), stream);
+        },
+        native_call, dev("verts"), dev("normals"), nb::arg("x0"), nb::arg("y0"), nb::arg("step"),
+        nb::arg("nx"), nb::arg("ny"), nb::arg("clearance"), dev("bits"), dev("height"),
+        nb::arg("stream"),
+        "Height along the press axis of the scalp thickened by clearance, at each node of an "
+        "(nx, ny) lattice across it; the scalp triangles and normals in the map frame (mm).");
+
+    m.def(
+        "contact_rmq",
+        [](const In<f32_1d>& height, float x0, float y0, float step, int nx, int ny,
+           const f32_1d& out, Stream stream) {
+            const std::int64_t n = static_cast<std::int64_t>(nx) * ny;
+            require(static_cast<std::int64_t>(height.shape(0)) == n &&
+                        static_cast<std::int64_t>(out.shape(0)) % n == 0 &&
+                        static_cast<std::int64_t>(out.shape(0)) >= n,
+                    "contact_rmq: out must be (levels * nx * ny,)");
+            launch_contact_rmq(height.data(), ContactMapGeom{x0, y0, step, nx, ny},
+                               static_cast<int>(static_cast<std::int64_t>(out.shape(0)) / n),
+                               out.data(), stream);
+        },
+        native_call, dev("height"), nb::arg("x0"), nb::arg("y0"), nb::arg("step"), nb::arg("nx"),
+        nb::arg("ny"), dev("out"), nb::arg("stream"),
+        "The map's sparse table: level k is the largest height over each node's 2^k x 2^k square.");
+
+    m.def(
+        "contact_pose",
+        [](const In<Dev<double, -1, 5>>& params, const std::array<double, 12>& frame,
+           const In<f32_1d>& height, const std::array<float, 3>& geom, int nx, int ny,
+           const In<f32_1d>& rmq, const In<f32_1d>& nmap, const std::array<float, 3>& ngeom,
+           int nnx, int nny, const In<Rows4f>& clusters, const In<Rows4f>& cl_ext,
+           const In<i32_1d>& cl_ptr, const In<Rows3f>& points, const Frames& frames,
+           const f32_1d& seat, const i32_1d& flags, Stream stream) {
+            const std::size_t n = params.shape(0);
+            require(frames.shape(0) == n && seat.shape(0) == n && flags.shape(0) == n,
+                    "contact_pose: frames, seat and flags must be per pose");
+            require(static_cast<std::int64_t>(height.shape(0)) ==
+                            static_cast<std::int64_t>(nx) * ny &&
+                        static_cast<std::int64_t>(rmq.shape(0)) %
+                                (static_cast<std::int64_t>(nx) * ny) ==
+                            0 &&
+                        static_cast<std::int64_t>(nmap.shape(0)) ==
+                            static_cast<std::int64_t>(nnx) * nny * 3 &&
+                        nnx >= 2 && nny >= 2,
+                    "contact_pose: lattice shape mismatch");
+            require(cl_ptr.shape(0) == clusters.shape(0) + 1 &&
+                        cl_ext.shape(0) == clusters.shape(0),
+                    "contact_pose: cl_ptr is (C + 1,) and cl_ext (C, 4)");
+            ContactFrame f{};
+            for (int i = 0; i < 3; ++i) {
+                f.origin[i] = frame[i];
+                f.t1[i] = frame[3 + i];
+                f.t2[i] = frame[6 + i];
+                f.n0[i] = frame[9 + i];
+            }
+            launch_contact_pose(params.data(), narrow(n), f, height.data(),
+                                ContactMapGeom{geom[0], geom[1], geom[2], nx, ny}, rmq.data(),
+                                static_cast<int>(static_cast<std::int64_t>(rmq.shape(0)) /
+                                                 (static_cast<std::int64_t>(nx) * ny)),
+                                nmap.data(),
+                                ContactMapGeom{ngeom[0], ngeom[1], ngeom[2], nnx, nny},
+                                clusters.data(), cl_ext.data(), cl_ptr.data(), extent(clusters),
+                                points.data(), frames.data(), seat.data(), flags.data(), stream);
+        },
+        native_call, dev("params"), nb::arg("frame"), dev("height"), nb::arg("geom"),
+        nb::arg("nx"), nb::arg("ny"), dev("rmq"), dev("nmap"), nb::arg("ngeom"), nb::arg("nnx"),
+        nb::arg("nny"), dev("clusters"), dev("cl_ext"), dev("cl_ptr"), dev("points"),
+        dev("frames"), dev("seat"), dev("flags"), nb::arg("stream"),
+        "World frames (P, 4, 4), seats (P,) and fault flags (P,) of poses (P, 5) = (u, v, theta, "
+        "a, b) resting on a contact map. frame is the map frame: origin, t1, t2, n0.");
+
+    m.def(
+        "casing_push",
+        [](const In<Dev<float, -1, -1, 4>>& con, const Frames& frames, double clearance,
+           double reach, double tol, const i32_1d& status, const f64_1d& moved,
+           const f32_1d& clear, const u8_1d& active, Stream stream) {
+            const std::size_t p = con.shape(0);
+            require(frames.shape(0) == p && status.shape(0) == p && moved.shape(0) == p &&
+                        clear.shape(0) == p && active.shape(0) == con.shape(1),
+                    "casing_push: shape mismatch");
+            launch_casing_push(con.data(), narrow(p), narrow(con.shape(1)), clearance, reach, tol,
+                               frames.data(), status.data(), moved.data(), clear.data(),
+                               active.data(), stream);
+        },
+        native_call, dev("con"), dev("frames"), nb::arg("clearance"), nb::arg("reach"),
+        nb::arg("tol"), dev("status"), dev("moved"), dev("clear"), dev("active"),
+        nb::arg("stream"),
+        "Each pose's least casing distance, and for one short of clearance - tol the shortest "
+        "push clearing its contacts, added to its frame; status 0 clear, 1 moved, 2 host must "
+        "solve, 3 none clears. active marks the triangles worth the next pass.");
+
+    m.def(
+        "casing_clearance",
+        [](const In<Frames>& frame, const In<Dev<float, -1, 3, 3>>& casing,
+           const In<Dev<float, -1, 3, 3>>& scalp, const In<Rows3f>& scalp_n,
+           const In<i32_1d>& cell_ptr, const In<i32_1d>& cell_tri, const In<Rows4f>& sphere,
+           const std::array<double, 3>& origin, float size, const std::array<int, 3>& n,
+           float reach, const std::optional<In<u8_1d>>& active, const Dev<float, -1, -1, 4>& out,
+           Stream stream) {
+            require(static_cast<std::int64_t>(cell_ptr.shape(0)) ==
+                        static_cast<std::int64_t>(n[0]) * n[1] * n[2] + 1 &&
+                        out.shape(0) == frame.shape(0) && out.shape(1) == casing.shape(0) &&
+                        scalp_n.shape(0) == scalp.shape(0) &&
+                        sphere.shape(0) == cell_tri.shape(0) &&
+                        (!active || active->shape(0) == casing.shape(0)),
+                    "casing_clearance: shape mismatch");
+            ScalpBins bins{{origin[0], origin[1], origin[2]}, size, {n[0], n[1], n[2]}};
+            launch_casing_clearance(frame.data(), extent(frame), casing.data(), extent(casing),
+                                    scalp.data(), scalp_n.data(), cell_ptr.data(), cell_tri.data(),
+                                    sphere.data(), bins, reach, data_or_null(active), out.data(),
+                                    stream);
+        },
+        native_call, dev("frame"), dev("casing"), dev("scalp"), dev("scalp_n"), dev("cell_ptr"),
+        dev("cell_tri"), dev("sphere"), nb::arg("origin"), nb::arg("size"), nb::arg("n"),
+        nb::arg("reach"), dev("active"), dev("out"), nb::arg("stream"),
+        "Each casing triangle's least distance (mm) to the scalp in each pose, and the unit "
+        "vector from the scalp's closest point to its own, (P, T, 4).");
 }

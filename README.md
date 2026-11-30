@@ -44,12 +44,10 @@ Run it from the directory that contains `m2m_ernie`.
 from pathlib import Path
 
 from cunibs import Coil, Placement, Subject
-from cunibs.head import read_subject_cap
 
 model_dir = Path("m2m_ernie")
-cap = read_subject_cap(model_dir)
 coil = Coil.load("MagStim_D70")
-placement = Placement(center_mm=cap["C3"], handle_mm=cap["Cz"], distance_mm=4.0)
+placement = Placement("C3", handle_deg=45)
 
 with Subject.from_mesh(model_dir / "ernie.msh") as subject:
     result = subject.simulate(coil, placement, didt=1.0e6)
@@ -61,9 +59,9 @@ result.save("ernie_c3.h5")
 ```
 
 ```
-Peak gray matter field: 1.444 V/m
-Peak location (mm): [-36.09124639  27.55507293  69.36428107]
-Focality at 50%: 19.167 cm³
+Peak gray matter field: 1.699 V/m
+Peak location (mm): [-49.31173924  16.29468398  57.16744124]
+Focality at 50%: 15.416 cm³
 ```
 
 [First simulation](https://vcubiomag.github.io/cunibs/start/first-simulation/)

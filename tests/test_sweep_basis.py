@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from cunibs.simulation import Placement
+from cunibs.placement import scalp_normal_poses
 
 pytestmark = pytest.mark.gpu
 
@@ -58,12 +58,12 @@ def _magn(subject, coil, placements, width):
 
 
 def test_a_basis_does_not_seed_or_stamp_a_conductivity_run(
-    fresh_subject, two_tissue_cube_mesh, synthetic_coil
+    fresh_subject, two_tissue_cube_mesh, synthetic_coil, cube_pose
 ):
     """Draws have their own warm start, so a forward basis must neither move them nor be recorded."""
     from cunibs import ConductivityUQConfig
 
-    placement = Placement([50, 50, 100], [50, 100, 100])
+    placement = cube_pose([50, 50, 100], [50, 100, 100])
     config = ConductivityUQConfig(n_samples=4, seed=0)
     subject = fresh_subject(two_tissue_cube_mesh)
     before = subject.simulate_conductivity_uq(synthetic_coil, placement, config, DIDT)
@@ -127,12 +127,11 @@ def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
     centroids = patch_mesh.nodes_mm[patch_mesh.skin_tris].mean(axis=1)
     top = centroids[np.argsort(centroids[:, 2])[-400:]]
     picked = top[:: len(top) // 8][:8]
-    placements = [
-        Placement(c, c + np.array([40.0 * np.cos(a), 40.0 * np.sin(a), 0.0]), 4.0)
-        for c, a in zip(picked, np.linspace(0.3, 2 * np.pi, 8, endpoint=False), strict=True)
-    ]
-
     plain = fresh_subject(patch_mesh)
+    angles = np.linspace(0.3, 2 * np.pi, 8, endpoint=False)
+    placements = scalp_normal_poses(
+        plain, picked, picked + 40.0 * np.stack([np.cos(angles), np.sin(angles), 0 * angles], 1)
+    )
     unseeded = _magn(plain, d70_coil, placements, 8)
 
     seeded_subject = fresh_subject(patch_mesh)

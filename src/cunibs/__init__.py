@@ -9,12 +9,13 @@ if find_spec("cupy") is None or find_spec("cuda.bindings") is None:
         "the extras cu12, cu13, cu12-local or cu13-local, e.g. pip install 'cunibs[cu13]'."
     )
 
-from cunibs import adm, coil, head, metrics, uq
+from cunibs import adm, coil, head, metrics, placement, uq
 from cunibs.adm import ResolvedTarget, Target, resolve_target
 from cunibs.coil import Coil, bundled_coils
 from cunibs.fem import RECOVERY_MODES, Recovery
 from cunibs.mesh import HeadMesh, MeshReport, load_mesh, validate_mesh
-from cunibs.simulation import FieldResult, Placement, Subject
+from cunibs.placement import CoilIntersectsHeadWarning, CoilPose, Placement
+from cunibs.simulation import FieldResult, Subject
 from cunibs.uq import ConductivityUQConfig, ConductivityUQResult, ConductivityUQSummary
 
 __version__ = version("cunibs")
@@ -22,6 +23,8 @@ __version__ = version("cunibs")
 __all__ = [
     "RECOVERY_MODES",
     "Coil",
+    "CoilIntersectsHeadWarning",
+    "CoilPose",
     "ConductivityUQConfig",
     "ConductivityUQResult",
     "ConductivityUQSummary",
@@ -40,6 +43,7 @@ __all__ = [
     "head",
     "load_mesh",
     "metrics",
+    "placement",
     "resolve_target",
     "uq",
     "validate_mesh",

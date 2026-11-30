@@ -6,8 +6,8 @@ import h5py
 import numpy as np
 import pytest
 
-from cunibs import metrics
-from cunibs.simulation import FieldResult, Placement
+from cunibs import CoilPose, Placement, metrics
+from cunibs.simulation import FieldResult
 from cunibs.uq import ConductivityUQResult
 
 
@@ -26,7 +26,7 @@ def _make_uq_result(*, with_rois: bool) -> ConductivityUQResult:
         vols=rng.random(m) + 0.1,
         tet_tags=np.array([2, 2, 2, 3, 3, 3], dtype=np.int32),
         barycenters_mm=rng.standard_normal((m, 3)),
-        placement=Placement([1, 2, 3], [4, 5, 6], 7.5),
+        placement=Placement([1, 2, 3], 45.0, clearance_mm=7.5),
         coil_name="synthetic",
         didt=1e6,
         peak_samples=rng.random(n) + 1.0,
@@ -53,7 +53,7 @@ def _make_result() -> FieldResult:
         E=rng.standard_normal((m, 3)),
         v=rng.standard_normal(n),
         transform=np.eye(4),
-        placement=Placement([1, 2, 3], [4, 5, 6]),
+        placement=Placement([1, 2, 3], 45.0),
         coil_name="synthetic",
         didt=1.5e6,
         vols=vols,
@@ -72,9 +72,8 @@ def test_fieldresult_hdf5_roundtrip(tmp_path):
         np.testing.assert_array_equal(getattr(loaded, name), getattr(r, name), err_msg=name)
     assert loaded.coil_name == "synthetic"
     assert loaded.didt == 1.5e6
-    np.testing.assert_allclose(loaded.placement.center_mm, [1, 2, 3])
-    np.testing.assert_allclose(loaded.placement.handle_mm, [4, 5, 6])
-    assert loaded.placement.distance_mm == 4.0
+    assert loaded.placement == r.placement
+    assert loaded.pose == CoilPose(r.transform) and loaded.pose.clearance_mm is None
 
 
 def _make_nodal_result() -> FieldResult:
@@ -162,18 +161,31 @@ def test_metrics_survive_roundtrip(tmp_path):
     _assert_same_metrics(FieldResult.load(path).summary, r.summary)
 
 
-def test_placement_normalizes_inputs():
-    p = Placement(center_mm=(1, 2, 3), handle_mm=[4.0, 5.0, 6.0])
-    assert p.center_mm.shape == (3,)
-    assert p.center_mm.dtype == np.float64
-    assert p.distance_mm == 4.0
-
-
-def test_placement_roundtrip_non_default_distance(tmp_path):
-    r = dataclasses.replace(_make_result(), placement=Placement([1, 2, 3], [4, 5, 6], 7.5))
+@pytest.mark.parametrize(
+    "request_",
+    [
+        Placement("C3", 45.0, clearance_mm=7.5, max_tilt_deg=10.0),
+        Placement([1, 2, 3], -30.0),
+        CoilPose(np.eye(4)),
+    ],
+    ids=["label", "point", "pose"],
+)
+def test_placement_request_roundtrips(tmp_path, request_):
+    r = dataclasses.replace(_make_result(), placement=request_)
     path = tmp_path / "result.h5"
     r.save(path)
-    assert FieldResult.load(path).placement.distance_mm == 7.5
+    assert FieldResult.load(path).placement == request_
+
+
+def test_a_placed_pose_keeps_its_clearance_and_tilt(tmp_path):
+    site = Placement("C3", 45.0)
+    pose = CoilPose._placed(np.eye(4), 4.0005, 3.25, site)
+    r = dataclasses.replace(_make_result(), placement=site, pose=pose)
+    path = tmp_path / "result.h5"
+    r.save(path)
+    loaded = FieldResult.load(path).pose
+    assert loaded == pose
+    assert (loaded.clearance_mm, loaded.tilt_deg, loaded.site) == (4.0005, 3.25, site)
 
 
 def test_field_result_datasets_are_gzipped(tmp_path):
@@ -217,7 +229,7 @@ def test_uq_result_roundtrip_without_record_rois(tmp_path):
     # Per-draw arrays are not tied to record_rois; they survive a round trip regardless.
     for name in ("peak_samples", "focality_samples", "peak_location_samples"):
         np.testing.assert_array_equal(getattr(loaded, name), getattr(r, name), err_msg=name)
-    assert loaded.placement.distance_mm == 7.5
+    assert loaded.placement == r.placement
 
 
 def test_uq_result_roundtrip_with_record_rois(tmp_path):
@@ -345,9 +357,6 @@ def test_a_file_without_provenance_still_loads(
                 "recovery",
                 "coil_name",
                 "didt",
-                "placement_center_mm",
-                "placement_handle_mm",
-                "placement_distance_mm",
             ):
                 del h5f.attrs[key]
 

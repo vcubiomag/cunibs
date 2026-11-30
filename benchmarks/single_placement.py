@@ -9,7 +9,7 @@ by the other's measures which side happened to do the work earlier.
 loads, and it happens once. The same path is then repeated on further subjects, and its median is
 what every subject after the first costs. A warm placement is timed at two tiers:
 ``Subject.simulate`` with |E| for every element returned to the host, the output the SimNIBS solves
-it is compared with also produce, and ``fem.solve_placement``, which leaves everything on the
+it is compared with also produce, and ``fem.solve_placements_block``, which leaves everything on the
 device.
 """
 
@@ -45,7 +45,7 @@ def _cold(path) -> tuple[dict[str, float], object, object, object]:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs.fem import ensure_recovery, solve_placement
+    from cunibs.fem import ensure_recovery
 
     path = ctx.data.mesh(ctx.data.reference_subject)
     # Read once untimed, so the import measures parsing rather than whether the operating system
@@ -65,16 +65,7 @@ def run(ctx: _run.Context) -> dict:
     )
     operator = ensure_recovery(subject.context, "harmonic")
     device = _measure.timed(
-        lambda: solve_placement(
-            subject.context,
-            coil.positions_m,
-            coil.moments,
-            placement.center_mm,
-            placement.handle_mm,
-            placement.distance_mm,
-            _data.DIDT,
-            recovery=operator,
-        ),
+        lambda: _data.solve(subject.context, coil, [placement], recovery=operator),
         n,
     )
     values = {
