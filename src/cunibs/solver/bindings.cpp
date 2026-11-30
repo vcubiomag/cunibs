@@ -1049,7 +1049,7 @@ NB_MODULE(_solver_ext, m) {
                fields,
            const In<i32_1d>& index, const In<f64_1d>& w, const In<Rows3d>& bary,
            const std::vector<double>& qs, int anchor, const std::vector<double>& fracs,
-           const u8_1d& work, const f64_2d& out, Stream stream) {
+           double cog_frac, const u8_1d& work, const f64_2d& out, Stream stream) {
             const int k = block_width(fields.size(), "region_summary: between 1 and 8 fields");
             const std::size_t n = index.shape(0);
             const bool f64 = fields[0].dtype() == nb::dtype<double>();
@@ -1067,14 +1067,16 @@ NB_MODULE(_solver_ext, m) {
                     "region_summary: shape mismatch");
             launch_region_summary(ptrs.data(), f64, k, narrow(n), index.data(), w.data(),
                                   bary.data(), qs.data(), n_q, anchor, fracs.data(), n_f,
-                                  work.data(), work.shape(0), out.data(), stream);
+                                  cog_frac, work.data(), work.shape(0), out.data(), stream);
         },
         native_call, dev("fields"), dev("index"), dev("w"), dev("bary"), nb::arg("qs"),
-        nb::arg("anchor"), nb::arg("fracs"), dev("work"), dev("out"), nb::arg("stream"),
+        nb::arg("anchor"), nb::arg("fracs"), nb::arg("cog_frac"), dev("work"), dev("out"),
+        nb::arg("stream"),
         "Volume-weighted metrics of up to 8 float32 or float64 fields over one region. out is "
         "(k, SUMMARY_LAYOUT[-1] + len(qs) + len(fracs)): the entries SUMMARY_LAYOUT gives offsets "
         "for, then the quantiles qs, then the volume at or above fracs[f] times quantile "
-        "qs[anchor].");
+        "qs[anchor]. The centre of gravity is taken over the elements at or above cog_frac times "
+        "quantile qs[anchor].");
 
     m.def(
         "accumulate_moments_block",

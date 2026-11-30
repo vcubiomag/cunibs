@@ -25,8 +25,10 @@ constexpr int kRowsPerThread = 8;
 constexpr int kPerThread = 4;
 constexpr int kTile = kBlock * kPerThread;
 constexpr int kWarps = kBlock / kWarp;
-// Sums carried by the first pass: weight, weight x field, and weight x field x barycentre.
-constexpr int kSums = 5;
+// Sums carried by the first pass: weight and weight x field.
+constexpr int kSums = 2;
+// Sums carried by the centre-of-gravity pass: weight x field, and weight x field x barycentre.
+constexpr int kCogSums = 4;
 
 template <typename T>
 using Fields = cuda::std::array<const T*, kMaxStageBlock>;
@@ -60,8 +62,7 @@ template <typename T>
 __global__ void __launch_bounds__(kBlock)
     summary_moments_kernel(const __grid_constant__ Fields<T> fields, int n,
                            const int* __restrict__ index, const double* __restrict__ w,
-                           const double* __restrict__ bary, int n_blocks,
-                           double* __restrict__ sums, Peak* __restrict__ peaks) {
+                           int n_blocks, double* __restrict__ sums, Peak* __restrict__ peaks) {
     const int c = blockIdx.y;
     const T* __restrict__ m = fields[c];
     cuda::std::array<double, kSums> s{};
@@ -73,12 +74,8 @@ __global__ void __launch_bounds__(kBlock)
         if (i >= n) break;
         const double mi = static_cast<double>(m[index[i]]);
         const double wi = w[i];
-        const double wm = wi * mi;
         s[0] += wi;
-        s[1] += wm;
-        s[2] += wm * bary[3 * static_cast<std::int64_t>(i)];
-        s[3] += wm * bary[3 * static_cast<std::int64_t>(i) + 1];
-        s[4] += wm * bary[3 * static_cast<std::int64_t>(i) + 2];
+        s[1] += wi * mi;
         best = better(best, Peak{mi, i});
     }
     warp_reduce_sum<kWarp>(s);
@@ -117,7 +114,7 @@ __device__ double block_total(const double* __restrict__ part, int n_blocks) {
     return total;
 }
 
-// One block per field: peak and its location, volume, mean and centre of gravity.
+// One block per field: peak and its location, volume and mean.
 __global__ void __launch_bounds__(kBlock)
     summary_moments_finish_kernel(const double* __restrict__ sums, const Peak* __restrict__ peaks,
                                   int n_blocks, const double* __restrict__ bary, int n_out,
@@ -136,7 +133,6 @@ __global__ void __launch_bounds__(kBlock)
     o[kSummaryPeak] = best.value;
     for (int a = 0; a < 3; ++a) {
         o[kSummaryPeakLocation + a] = bary[3 * static_cast<std::int64_t>(best.index) + a];
-        o[kSummaryCenterOfGravity + a] = t[2 + a] / t[1];
     }
     const double mean = t[1] / t[0];
     o[kSummaryMean] = mean;
@@ -328,6 +324,65 @@ __global__ void summary_quantiles_kernel(const T* __restrict__ keys, const doubl
     }
 }
 
+// Partials per (field, block) of the centre of gravity over the elements at or above cog_frac times
+// the anchor quantile, which the quantile kernel has already written to out.
+template <typename T>
+__global__ void __launch_bounds__(kBlock)
+    summary_cog_kernel(const __grid_constant__ Fields<T> fields, int n,
+                       const int* __restrict__ index, const double* __restrict__ w,
+                       const double* __restrict__ bary, const double* __restrict__ out, int n_out,
+                       int anchor_col, double cog_frac, int n_blocks, double* __restrict__ sums) {
+    const int c = blockIdx.y;
+    const T* __restrict__ m = fields[c];
+    // Narrowed to the field's precision before comparing, as the focality volumes are.
+    const T threshold =
+        static_cast<T>(cog_frac * out[static_cast<std::int64_t>(c) * n_out + anchor_col]);
+    cuda::std::array<double, kCogSums> s{};
+    const int stride = gridDim.x * blockDim.x;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+#pragma unroll
+    for (int t = 0; t < kRowsPerThread; ++t, i += stride) {
+        if (i >= n) break;
+        const T mt = m[index[i]];
+        if (mt >= threshold) {
+            const double wm = w[i] * static_cast<double>(mt);
+            s[0] += wm;
+            s[1] += wm * bary[3 * static_cast<std::int64_t>(i)];
+            s[2] += wm * bary[3 * static_cast<std::int64_t>(i) + 1];
+            s[3] += wm * bary[3 * static_cast<std::int64_t>(i) + 2];
+        }
+    }
+    warp_reduce_sum<kWarp>(s);
+    __shared__ double ws[kWarps][kCogSums];
+    const int lane = threadIdx.x % kWarp;
+    const int warp = threadIdx.x / kWarp;
+    if (lane == 0) {
+#pragma unroll
+        for (int k = 0; k < kCogSums; ++k) ws[warp][k] = s[k];
+    }
+    __syncthreads();
+    if (threadIdx.x < kCogSums) {
+        double v = 0.0;
+        for (int q = 0; q < kWarps; ++q) v += ws[q][threadIdx.x];
+        sums[(static_cast<std::int64_t>(c) * kCogSums + threadIdx.x) * n_blocks + blockIdx.x] = v;
+    }
+}
+
+__global__ void __launch_bounds__(kBlock)
+    summary_cog_finish_kernel(const double* __restrict__ sums, int n_blocks, int n_out,
+                              double* __restrict__ out) {
+    const int c = blockIdx.x;
+    double t[kCogSums];
+    for (int k = 0; k < kCogSums; ++k) {
+        t[k] =
+            block_total(sums + (static_cast<std::int64_t>(c) * kCogSums + k) * n_blocks, n_blocks);
+    }
+    if (threadIdx.x != 0) return;
+    for (int a = 0; a < 3; ++a) {
+        out[static_cast<std::int64_t>(c) * n_out + kSummaryCenterOfGravity + a] = t[1 + a] / t[0];
+    }
+}
+
 template <typename T>
 std::size_t sort_bytes(int n) {
     std::size_t bytes = 0;
@@ -367,7 +422,7 @@ Workspace<T> lay_out(Bump& bump, int n, int k) {
         .within = bump.take<double>(n),
         .tile_total = bump.take<double>(nt),
         .tile_offset = bump.take<double>(nt),
-        .sums = bump.take<double>(kb * kSums),
+        .sums = bump.take<double>(kb * kCogSums),
         .peaks = bump.take<Peak>(kb),
         .spread = bump.take<double>(kb),
         .scratch = bump.take<double>(2 * static_cast<std::size_t>(k)),
@@ -385,8 +440,8 @@ std::size_t work_size(int n, int k) {
 
 template <typename T>
 void summarize(const void* const* fields, int k, int n, const int* index, const double* w,
-               const double* bary, const Probes& probes, void* work, std::size_t work_bytes,
-               double* out, int n_out, cudaStream_t stream) {
+               const double* bary, const Probes& probes, double cog_frac, void* work,
+               std::size_t work_bytes, double* out, int n_out, cudaStream_t stream) {
     Bump bump(static_cast<std::byte*>(work));
     Workspace<T> ws = lay_out<T>(bump, n, k);
     if (work_bytes < bump.bytes())
@@ -397,8 +452,7 @@ void summarize(const void* const* fields, int k, int n, const int* index, const 
     const int nt = tiles(n);
 
     const dim3 grid(nb, k);
-    summary_moments_kernel<T>
-        <<<grid, kBlock, 0, stream>>>(f, n, index, w, bary, nb, ws.sums, ws.peaks);
+    summary_moments_kernel<T><<<grid, kBlock, 0, stream>>>(f, n, index, w, nb, ws.sums, ws.peaks);
     summary_moments_finish_kernel<<<k, kBlock, 0, stream>>>(ws.sums, ws.peaks, nb, bary, n_out, out,
                                                             ws.scratch);
     summary_spread_kernel<T>
@@ -418,6 +472,11 @@ void summarize(const void* const* fields, int k, int n, const int* index, const 
             ws.keys_sorted, ws.w_sorted, ws.within, ws.tile_offset, n, probes,
             out + static_cast<std::int64_t>(c) * n_out);
     }
+    // The moment partials are consumed, so the centre of gravity reuses their buffer.
+    summary_cog_kernel<T><<<grid, kBlock, 0, stream>>>(f, n, index, w, bary, out, n_out,
+                                                       kSummaryQuantiles + probes.anchor, cog_frac,
+                                                       nb, ws.sums);
+    summary_cog_finish_kernel<<<k, kBlock, 0, stream>>>(ws.sums, nb, n_out, out);
 }
 
 }  // namespace
@@ -428,7 +487,7 @@ std::size_t region_summary_work_size(int n, int k, bool f64) {
 
 void launch_region_summary(const void* const* fields, bool f64, int k, int n, const int* index,
                            const double* w, const double* bary, const double* qs, int n_q,
-                           int anchor, const double* fracs, int n_f, void* work,
+                           int anchor, const double* fracs, int n_f, double cog_frac, void* work,
                            std::size_t work_bytes, double* out, cudaStream_t stream) {
     if (k < 1 || k > kMaxStageBlock) throw std::invalid_argument("region_summary: bad k");
     if (n < 1) throw std::invalid_argument("region_summary: the region holds no elements");
@@ -446,10 +505,10 @@ void launch_region_summary(const void* const* fields, bool f64, int k, int n, co
     std::copy_n(fracs, n_f, probes.frac);
     const int n_out = kSummaryQuantiles + n_q + n_f;
     if (f64) {
-        summarize<double>(fields, k, n, index, w, bary, probes, work, work_bytes, out, n_out,
-                          stream);
+        summarize<double>(fields, k, n, index, w, bary, probes, cog_frac, work, work_bytes, out,
+                          n_out, stream);
     } else {
-        summarize<float>(fields, k, n, index, w, bary, probes, work, work_bytes, out, n_out,
-                         stream);
+        summarize<float>(fields, k, n, index, w, bary, probes, cog_frac, work, work_bytes, out,
+                         n_out, stream);
     }
 }

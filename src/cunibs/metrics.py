@@ -36,9 +36,18 @@ _SUMMARY_FOCALITY_FRACS = (0.5, 0.75)
 # anchor a threshold to.
 FOCALITY_ANCHOR_PERCENTILE = 99.9
 
+# The centre of gravity is taken over the elements at or above this fraction of the focality
+# anchor. Over the whole region it is dominated by the low-field bulk of the tissue and barely
+# moves with the stimulated spot.
+CENTER_OF_GRAVITY_FRACTION = 0.5
+
 
 class FieldMetrics(TypedDict):
-    """TMS metrics for one tissue region."""
+    """TMS metrics for one tissue region.
+
+    ``center_of_gravity_mm`` is the |E|- and volume-weighted centroid of the elements at or above
+    :data:`CENTER_OF_GRAVITY_FRACTION` of :data:`FOCALITY_ANCHOR_PERCENTILE`.
+    """
 
     region: Region
     peak_magnE: float
@@ -130,10 +139,11 @@ def _stimulated(m: npt.NDArray, w: npt.NDArray, threshold: float) -> float:
 
 
 def _center_of_gravity_mm(
-    m: npt.NDArray, w: npt.NDArray, bary: npt.NDArray
+    m: npt.NDArray, w: npt.NDArray, bary: npt.NDArray, threshold: float
 ) -> npt.NDArray[np.float64]:
-    ww = w * m
-    return (ww[:, None] * bary).sum(0) / ww.sum()
+    keep = m >= threshold
+    ww = w[keep] * m[keep]
+    return (ww[:, None] * bary[keep]).sum(0) / ww.sum()
 
 
 def _distribution(
@@ -251,7 +261,9 @@ class RegionSlice:
             "region": self.region,
             "peak_magnE": float(m.max()),
             "peak_location_mm": np.asarray(self.barycenters_mm[np.argmax(m)]),
-            "center_of_gravity_mm": _center_of_gravity_mm(m, w, self.barycenters_mm),
+            "center_of_gravity_mm": _center_of_gravity_mm(
+                m, w, self.barycenters_mm, CENTER_OF_GRAVITY_FRACTION * anchor
+            ),
             "region_volume_m3": self.volume_m3,
             "focality_m3": {
                 f"{frac:g}": _stimulated(m, w, frac * anchor) for frac in focality_fracs
@@ -304,7 +316,9 @@ class RegionSlice:
         """The native summary of ``fields`` as a device ``(len(fields), n_out)`` table.
 
         Columns follow ``cunibs.solver.SUMMARY_LAYOUT``: quantiles ``qs`` (in [0, 1]) start at its
-        last offset, then the volumes at or above each fraction of quantile ``qs[anchor]``.
+        last offset, then the volumes at or above each fraction of quantile ``qs[anchor]``. The
+        centre of gravity is over the elements at or above :data:`CENTER_OF_GRAVITY_FRACTION` of
+        that quantile.
         Nothing is copied to the host, so a caller can keep the table on the device.
         """
         _check_fractions(focality_fracs)
@@ -322,7 +336,17 @@ class RegionSlice:
                 region_summary_work_size(int(index.shape[0]), len(chunk), f64), dtype=cp.uint8
             )
             region_summary(
-                chunk, index, w, bary, list(qs), anchor, list(focality_fracs), work, out, stream
+                chunk,
+                index,
+                w,
+                bary,
+                list(qs),
+                anchor,
+                list(focality_fracs),
+                CENTER_OF_GRAVITY_FRACTION,
+                work,
+                out,
+                stream,
             )
             rows.append(out)
         return rows[0] if len(rows) == 1 else cp.concatenate(rows)

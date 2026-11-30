@@ -211,8 +211,9 @@ void launch_adm_reach(const GridGeom& g, const double* origins, const double* ax
                       unsigned char* mask, cudaStream_t stream);
 
 // out is (k, n_out) float64 with n_out = kSummaryQuantiles + n_q + n_f: the peak, its element's
-// barycentre, the centre of gravity, mean and std, then the n_q quantiles qs and the volume at or
-// above fracs[f] times quantile qs[anchor]. fields are k (n_tet,) arrays, float64 when f64 and
+// barycentre, the centre of gravity of the elements at or above cog_frac times quantile qs[anchor],
+// mean and std, then the n_q quantiles qs and the volume at or above fracs[f] times quantile
+// qs[anchor]. fields are k (n_tet,) arrays, float64 when f64 and
 // float32 otherwise, read at index (n,); w and bary are the region's volumes (n,) and barycentres
 // (n, 3). work holds region_summary_work_size(n, k, f64) bytes.
 inline constexpr int kSummaryPeak = 0;
@@ -225,7 +226,7 @@ inline constexpr int kMaxSummaryQuantiles = 16;
 std::size_t region_summary_work_size(int n, int k, bool f64);
 void launch_region_summary(const void* const* fields, bool f64, int k, int n, const int* index,
                            const double* w, const double* bary, const double* qs, int n_q,
-                           int anchor, const double* fracs, int n_f, void* work,
+                           int anchor, const double* fracs, int n_f, double cog_frac, void* work,
                            std::size_t work_bytes, double* out, cudaStream_t stream);
 
 // sum_e += magn[c] and sumsq_e += magn[c]^2 for k <= kMaxStageBlock draws, folded in draw order.

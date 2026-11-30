@@ -150,6 +150,16 @@ def test_center_of_gravity_analytic():
     np.testing.assert_allclose(m["center_of_gravity_mm"], [2.0, 0.0, 0.0])
 
 
+def test_center_of_gravity_leaves_out_elements_below_half_the_anchor():
+    """The 99.9th percentile is 10 V/m here, so the 4 V/m element pulls nothing."""
+    magn = np.array([10.0, 10.0, 4.0])
+    vols = np.ones(3)
+    bary = np.array([[0.0, 0, 0], [2.0, 0, 0], [100.0, 0, 0]])
+    tags = np.full(3, 2, np.int32)
+    m = metrics.compute_metrics(magn, vols, bary, tags)
+    np.testing.assert_allclose(m["center_of_gravity_mm"], [1.0, 0.0, 0.0])
+
+
 def test_center_of_gravity_ignores_masked_elements():
     magn = np.array([1.0, 1.0, 1e6])
     vols = np.ones(3)

@@ -13,7 +13,7 @@ import StudyFigure from '../../../components/StudyFigure.astro';
 | --- | --- |
 | `peak_magnE()` | Largest field magnitude among the gray matter tetrahedra, in V/m. |
 | `peak_location_mm()` | Centre of the tetrahedron with the peak, in mesh coordinates. |
-| `center_of_gravity_mm()` | Average position weighted by both field magnitude and tetrahedron volume, in mm. |
+| `center_of_gravity_mm()` | Average position of the gray matter at or above half the 99.9th-percentile field, weighted by field magnitude and tetrahedron volume, in mm. |
 | `summary["distribution"]` | Volume-weighted mean, standard deviation, and percentiles 50, 95, 99, and 99.9, in V/m. |
 | `focality(0.5)` | Tissue volume with a field magnitude at or above half the volume-weighted 99.9th percentile, in m³. Multiply by one million for cm³. |
 

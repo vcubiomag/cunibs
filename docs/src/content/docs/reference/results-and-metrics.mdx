@@ -45,4 +45,4 @@ Use `nodal_field(region="gray_matter")` with a result saved using `nodal=True`. 
 | `compute_metrics(magnE, vols, barycenters_mm, tet_tags, *, region="gray_matter", focality_fracs=(0.5, 0.75), percentiles=(50, 95, 99, 99.9))` | A `FieldMetrics` dictionary. |
 | `region_slice(vols, barycenters_mm, tet_tags, region="gray_matter")` | A reusable `RegionSlice`. Call its `summarize(magnE)` method for multiple fields on the same mesh. |
 
-`FieldMetrics` includes `region`, `peak_magnE`, `peak_location_mm`, `center_of_gravity_mm`, `region_volume_m3`, `focality_m3`, and `distribution`. The distribution uses keys such as `mean`, `std`, and `p99.9`. The focality dictionary uses string keys such as `"0.5"`.
+`FieldMetrics` includes `region`, `peak_magnE`, `peak_location_mm`, `center_of_gravity_mm`, `region_volume_m3`, `focality_m3`, and `distribution`. The distribution uses keys such as `mean`, `std`, and `p99.9`. The focality dictionary uses string keys such as `"0.5"`. `center_of_gravity_mm` averages the positions of the region's elements at or above half its 99.9th percentile, weighted by field magnitude and volume.
