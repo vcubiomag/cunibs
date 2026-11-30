@@ -5,13 +5,13 @@ description: Monte Carlo analysis of tissue conductivity uncertainty at a fixed 
 
 import StudyFigure from '../../../components/StudyFigure.astro';
 
-Tissue conductivities are uncertain, and different conductivity values can change the predicted electric field. To estimate that effect at a fixed coil placement, specify a distribution for each tissue you want to vary. cuNIBS draws conductivity values from those distributions and solves the field for each draw. The example summarizes the resulting variation in a cortical region.
+Tissue conductivities are uncertain, and different conductivity values change the predicted electric field. To estimate that effect at a fixed coil placement, give each tissue you want to vary a distribution of conductivities. cuNIBS draws conductivity values from those distributions, solves the field for each draw, and reports how the field and the values you care about vary across the draws.
 
 ## How the analysis works
 
-cuNIBS solves the full head model for every conductivity draw. It forms each draw's system from per-tissue parts built once per subject and reuses the subject's preconditioner, so a draw costs a few milliseconds on a consumer GPU and 500 draws take a few seconds.
+cuNIBS solves the full head model for every conductivity draw. It forms each draw's system from per-tissue parts built once per subject and preconditions every draw with one hierarchy built at the distributions' mean conductivities, so a draw costs a few milliseconds on a consumer GPU and 500 draws take a few seconds.
 
-SimNIBS estimates conductivity uncertainty with generalized polynomial chaos (Saturnino et al.). It fits a smooth function of the conductivities to a few dozen full solves and then samples that function instead of the model. That works for outputs that change smoothly with conductivity, such as ROI means. It does not capture outputs that jump, such as the location of the peak, which moved to a different element within the draws for 30 of 40 subject and target pairs in the cuNIBS paper. Direct sampling makes no assumption about smoothness. Every draw is a full solve, so the distribution of any output is limited only by the number of draws.
+SimNIBS estimates conductivity uncertainty with generalized polynomial chaos (Saturnino et al.). It fits a smooth function of the conductivities to a few dozen full solves and then samples that function instead of the model. That works for outputs that change smoothly with conductivity, such as ROI means. Direct sampling makes no assumption about how an output depends on conductivity, so the distribution of any per-draw output is limited only by the number of draws.
 
 <StudyFigure name="uq-time" alt="Horizontal bars on a logarithmic time axis. cuNIBS, 500 draws: 3.6 seconds. SimNIBS polynomial chaos, 58 solves: about 14 minutes. SimNIBS, one solve per draw, 500 draws: about 2 hours.">
   Time to estimate conductivity uncertainty for one placement on one workstation. The polynomial chaos time is for the 58 solves Saturnino et al. needed.
@@ -20,65 +20,102 @@ SimNIBS estimates conductivity uncertainty with generalized polynomial chaos (Sa
 ## Conductivity distributions
 
 ```python
-from cunibs import ConductivityUQConfig
+from cunibs import uq
 
-config = ConductivityUQConfig(
-    n_samples=500,
-    tissue_cov={"gray_matter": 0.15, "csf": 0.05, "cortical_bone": 0.35},
-    seed=1,
-)
+config = uq.ConductivityUQConfig(uq.SATURNINO_2019, n_samples=500, seed=0)
 ```
 
-The coefficient of variation (CoV) is the standard deviation divided by the mean. A value of 0.15 specifies a standard deviation equal to 15% of the nominal conductivity for the default lognormal model. Choose values appropriate to your study. The built-in defaults are illustrative, and tissues are drawn independently of each other.
-
-This configuration varies the tissues named in `tissue_cov` independently. If you omit both `tissue_cov` and `perturbed_tags`, cuNIBS varies every tissue in the mesh. See [the uncertainty API](../../reference/uncertainty/) for the defaults and how to select tissues explicitly.
+`uq.SATURNINO_2019` is the conductivity model of Saturnino et al. (2019): white matter, gray matter, CSF, scalp, and both bone layers each follow a beta(3, 3) distribution over a range taken from measurements of fresh or live tissue, and tissues vary independently. It is the default, so `uq.ConductivityUQConfig()` describes the same analysis. Tissues the model does not name keep their nominal conductivity.
 
 ## Regional field variability
 
 Use the ROI from [Measure a region or depth profile](../region-and-depth/). Define `config` before that guide's subject block, then add these lines inside the block after it defines `roi`.
 
 ```python
-    uq = subject.simulate_conductivity_uq(
-        coil, placement, config, didt=1.0e6, record_rois={"cortex": roi}
+    result = subject.simulate_conductivity_uq(
+        coil, placement, config, record_rois={"cortex": roi}
     )
-    uq.save("ernie_c3_conductivity.h5")
+    result.save("ernie_c3_conductivity.h5")
 ```
 
-Add the following after the subject block to make a histogram. This step uses Matplotlib.
+Add the following after the subject block to describe the ROI mean across draws and plot it. The plot uses Matplotlib.
 
 ```python
 import matplotlib.pyplot as plt
-import numpy as np
 
-samples = uq.roi_samples["cortex"]
-low, median, high = np.quantile(samples, [0.025, 0.5, 0.975])
-print(f"Median: {median:.3f} V/m, central 95% of draws: {low:.3f} to {high:.3f} V/m")
+print(result.config)
+print(result.describe("cortex"))
 
+samples = result.roi_samples["cortex"]
 fig, ax = plt.subplots(layout="constrained")
 ax.hist(samples, bins="auto")
 ax.set(xlabel="Mean cortical field magnitude (V/m)", ylabel="Conductivity draws")
 fig.savefig("conductivity_histogram.png", dpi=180)
 ```
 
-For Ernie it prints `Median: 1.258 V/m, central 95% of draws: 1.237 to 1.282 V/m`.
+For Ernie, after the conductivity model, it prints:
 
-<StudyFigure name="example-uq-histogram" alt="Histogram of the mean cortical field over 500 conductivity draws, centred near 1.258 V/m, with the central 95% of draws shaded from about 1.237 to 1.282 V/m.">
+```text
+cortex over 500 draws: mean 1.244 V/m (s.e. 0.0014), SD 0.03056 V/m (s.e. 0.001), CoV 2.46%, median 1.238 V/m, central 95% 1.201 to 1.312 V/m
+```
+
+<StudyFigure name="example-uq-histogram" alt="Histogram of the mean cortical field over 500 conductivity draws, with the median and the central 95% of draws marked.">
   Spread of the ROI mean over 500 conductivity draws for Ernie at C3, with the median and the central 95% of draws marked.
 </StudyFigure>
 
-The interval describes the spread under the chosen conductivity model. Report the tissues, distribution, CoVs, seed, and sample count with the interval. To check that the sample count is large enough, rerun with a different `seed` and compare the intervals. If they differ by more than you would report, increase `n_samples`.
+`describe` reports the mean, standard deviation, coefficient of variation, median and central 95% of the draws. The standard errors (`s.e.`) are the Monte Carlo errors of the mean and standard deviation: how much they would move with another `seed`. If they are larger than you would report, increase `n_samples`. The interval describes the spread under the chosen conductivity model, so report the model with it. `print(result.config)` gives the distributions, sample count and seed.
 
-With `moments=True`, the result also holds a map of how much the field varies at each tetrahedron.
+## Change the distributions
 
-<StudyFigure name="uq-maps" alt="Two circular maps of the cortex seen from the coil, each with a dashed circle marking the ROI. The left shows field magnitude, strongest in the centre. The right shows the coefficient of variation, mostly below 5% and higher toward the edge of the map.">
-  Gray matter near a coil at C3, seen from the coil. Left: field magnitude at the nominal conductivities. Right: `cov_magnE` from 500 draws with the default CoVs for every tissue.
-</StudyFigure>
+Start from the default and change the tissues your sources disagree on, or write a model of your own. Every value is in S/m.
+
+```python
+wider_csf = uq.SATURNINO_2019.replace(csf=uq.Uniform(0.8, 1.8))
+brain_only = uq.SATURNINO_2019.only("white_matter", "gray_matter")
+own = uq.Prior({"gray_matter": uq.Beta(0.1, 0.6), "scalp": uq.Uniform(0.2, 1.0)})
+config = uq.ConductivityUQConfig(wider_csf, n_samples=500)
+```
+
+`uq.Beta(lo, hi, a=3, b=3)` and `uq.Uniform(lo, hi)` take the parameters SimNIBS gives its `beta` and `uniform` distributions. To study a fixed relative error, such as 50% in skull conductivity, give that tissue a uniform range around its nominal value.
+
+## Which tissue matters
+
+`sobol` gives each varying tissue's first-order Sobol index: the share of an output's variance that tissue's conductivity explains on its own.
+
+```python
+indices = result.sobol("cortex")
+```
+
+The first-order indices come from the same draws. The share they leave unexplained, one minus their sum, bounds what interactions between tissues contribute. To measure each tissue's total effect, interactions included, run the Saltelli design. It solves `n_samples * (P + 2)` draws for `P` varying tissues, about 4,000 for the default model at 500 samples.
+
+```python
+config = uq.ConductivityUQConfig(n_samples=500, design="saltelli")
+```
+
+With that design, each `SobolIndex` holds both `first` and `total`.
+
+## Other outputs
 
 | Question | Output |
 | --- | --- |
-| Where is the field most variable relative to its mean? | Retain `moments=True` and examine `cov_magnE`, or use `max_local_cov()` for its gray matter maximum. |
-| What is the highest field magnitude after averaging the maps? | `peak_mean_magnE()` finds the peak of the mean field magnitude map. |
-| How does the peak vary between draws? | `peak_samples` holds one gray matter peak per conductivity draw. |
-| How does the field vary in my ROI? | `roi_samples[name]` holds one volume-weighted ROI mean per draw. |
+| How does the strongest field vary between draws? | `percentile_samples["p99.9"]`, the 99.9th percentile of gray-matter field magnitude per draw. Request others with `percentiles=`. |
+| How does the stimulated volume vary? | `focality_samples`, the gray-matter volume at or above half the 99.9th percentile per draw. |
+| How far does the stimulated spot move? | `describe("center_of_gravity")`, each draw's distance from the mean centre of gravity of that volume. |
+| How does the field vary in my ROI? | `roi_samples[name]`, one volume-weighted ROI mean per draw. |
+| Where is the field most variable relative to its mean? | Retain `moments=True` and examine `cov_magnE`. |
+| What does the average field look like? | `mean_field`, the gray-matter metrics of the mean field magnitude map. |
 
-Use `iter_simulate_conductivity_uq` to run the same analysis for several placements. Consume each result in turn to avoid accumulating full moment arrays in memory.
+Use `iter_simulate_conductivity_uq` to run the same analysis for several placements. Each placement solves the same draws. Consume each result in turn to avoid accumulating full moment arrays in memory.
+
+## Your own conductivity values
+
+To solve conductivity values no distribution describes, such as calibrated values for one subject, the points of an external sampling design, tissues tied by a fixed ratio, or a sweep of one tissue, pass them as draws. Tissues you do not name keep their nominal conductivity.
+
+```python
+import numpy as np
+
+compact = np.linspace(0.003, 0.012, 16)
+draws = uq.ConductivityDraws({"cortical_bone": compact, "cancellous_bone": 3.6 * compact})
+```
+
+Pass `draws` where the examples pass `config`. The result holds the same per-draw outputs. Sobol indices need independently drawn tissues, so they come only from a `ConductivityUQConfig`.

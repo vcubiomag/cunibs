@@ -1,75 +1,134 @@
 ---
 title: Conductivity uncertainty API
-description: Configuration and results for Monte Carlo conductivity uncertainty analysis.
+description: Conductivity models, draws and results for Monte Carlo conductivity uncertainty analysis.
 ---
+
+## Distributions
+
+```python
+uq.Beta(lo, hi, a=3.0, b=3.0)
+uq.Uniform(lo, hi)
+```
+
+A conductivity in S/m between `lo` and `hi`, with `0 < lo < hi`. `Beta` follows a beta(`a`, `b`) distribution scaled to that range, and `Uniform` is uniform over it. Both expose `mean`, `std` and `ppf(u)`, the conductivity at quantile `u`.
+
+| SimNIBS `COND` | cuNIBS |
+| --- | --- |
+| `distribution_type="beta"`, `distribution_parameters=[a, b, lo, hi]` | `uq.Beta(lo, hi, a, b)` |
+| `distribution_type="uniform"`, `distribution_parameters=[lo, hi]` | `uq.Uniform(lo, hi)` |
+
+## `Prior`
+
+```python
+uq.Prior({tissue: distribution, ...})
+```
+
+An independent conductivity distribution for each tissue that varies. Tissues are [labels or volume tags](../inputs-and-head/#tissue-labels-and-tags) and are stored as tags. Every tissue a prior does not name keeps its nominal conductivity.
+
+| Method | Returns |
+| --- | --- |
+| `replace(**tissues)` | The prior with the tissues named by label set or added. |
+| `only(*tissues)` | The prior restricted to the named tissues. |
+| `str(prior)` | Each tissue's distribution, for a methods section. |
+
+### `uq.SATURNINO_2019`
+
+The conductivity model of Saturnino et al. (2019), Table 1: independent beta(3, 3) distributions on ranges taken from measurements of fresh or live tissue at low frequency near body temperature.
+
+| Tissue | Range (S/m) | Mean (S/m) | Coefficient of variation |
+| --- | --- | ---: | ---: |
+| White matter | 0.1 to 0.4 | 0.25 | 0.227 |
+| Gray matter | 0.1 to 0.6 | 0.35 | 0.270 |
+| CSF | 1.2 to 1.8 | 1.5 | 0.076 |
+| Scalp | 0.2 to 0.5 | 0.35 | 0.162 |
+| Cortical bone | 0.003 to 0.012 | 0.0075 | 0.227 |
+| Cancellous bone | 0.015 to 0.040 | 0.0275 | 0.172 |
+
+Its means differ from the nominal conductivities a forward simulation uses, so the mean field of an ensemble is not the field of a single simulation.
 
 ## `ConductivityUQConfig`
 
 ```python
-def __init__(
-    self, n_samples=500, seed=0, tissue_cov=None,
-    perturbed_tags=None, distribution="lognormal",
-): ...
+uq.ConductivityUQConfig(prior=uq.SATURNINO_2019, n_samples=500, seed=0, design="random")
 ```
-
-### Parameters
 
 | Parameter | Description |
 | --- | --- |
-| `n_samples` | Positive integer number of conductivity draws per placement. |
-| `seed` | Nonnegative integer random seed. |
-| `tissue_cov` | Mapping of [tissue labels or volume tags](../inputs-and-head/#tissue-labels-and-tags) to finite, nonnegative coefficients of variation. |
-| `perturbed_tags` | Optional sequence of tissue labels or volume tags to vary. |
-| `distribution` | `"lognormal"` or `"normal"`. Lognormal draws are positive with a mean equal to the nominal conductivity. Normal draws are clipped at one millionth of the nominal conductivity. |
+| `prior` | The `Prior` to draw from. |
+| `n_samples` | Positive number of draws. With `design="saltelli"`, the number of base draws. |
+| `seed` | Nonnegative random seed. |
+| `design` | `"random"` solves `n_samples` independent draws. `"saltelli"` solves `n_samples * (P + 2)` draws for `P` varying tissues in the layout of Saltelli et al. (2010), which total-order Sobol indices need. |
 
-If supplied, `perturbed_tags` determines which tissues vary. Otherwise a nonempty `tissue_cov` selects its named tissues. If neither selects a tissue, all tissues present vary. cuNIBS skips a selected tissue absent from the mesh with a warning and raises an error if every selected tissue is absent.
+Each tissue draws from its own random stream, seeded by `seed` and the tissue's tag. With the same seed, draw `k` of a tissue is the same value on every subject and placement, whichever other tissues vary, and changing one tissue's distribution leaves the other tissues' draws unchanged.
 
-### Default coefficients of variation
+`config.draw(mesh_tags)` returns the `ConductivityDraws` for a mesh holding the volume tags `mesh_tags`. A tissue of the prior that the mesh does not hold is skipped with a warning, and a prior that names none of the mesh's tissues raises an error. `str(config)` gives the prior, sample count, seed and design.
 
-Selected tissues without a CoV override use `uq.DEFAULT_TISSUE_COV`. These values are a starting point for exploring sensitivity, not estimates drawn from conductivity measurements. Each tissue is sampled independently. Set `tissue_cov` from the literature your study relies on, and report the values you used.
+## `ConductivityDraws`
 
-| Tissue | Default CoV |
-| --- | ---: |
-| White matter, gray matter, blood | 0.15 |
-| CSF | 0.05 |
-| Average bone, cortical bone, cancellous bone | 0.35 |
-| Scalp, eyes, muscle | 0.20 |
+```python
+uq.ConductivityDraws({tissue: values, ...})
+```
+
+Conductivity vectors to solve, as one array of positive values in S/m per tissue, all of the same length. Tissues not named keep their nominal conductivity. Use it for values no distribution describes: calibrated conductivities, an external sampling design, tissues tied by a fixed ratio, or a sweep of one tissue.
+
+| Attribute | Meaning |
+| --- | --- |
+| `tags` | The varying tissues, sorted. |
+| `sigma` | Conductivities in S/m with shape `(n_samples, len(tags))`. |
+| `config` | The `ConductivityUQConfig` that drew them, or `None` for values you supplied. |
+| `center`, `spread` | Each tissue's mean and standard deviation: the prior's for drawn values, the arrays' for supplied ones. |
+| `on_mesh(mesh_tags)` | The draws without the tissues the mesh lacks, with a warning. |
 
 ## Conductivity simulations
 
 ```python
 def simulate_conductivity_uq(
-    self, coil, placement, config, didt=1e6, *,
-    moments=False, record_rois={}, recovery="harmonic",
+    self, coil, placement, conductivity=None, didt=1e6, *,
+    moments=False, record_rois={}, percentiles=(99.9,), recovery="harmonic",
 ) -> ConductivityUQResult: ...
 
 def iter_simulate_conductivity_uq(
-    self, coil, placements, config, didt=1e6, *,
-    moments=False, record_rois={}, recovery="harmonic",
+    self, coil, placements, conductivity=None, didt=1e6, *,
+    moments=False, record_rois={}, percentiles=(99.9,), recovery="harmonic",
 ) -> Iterator[ConductivityUQResult]: ...
 ```
 
-### Returns
+| Parameter | Description |
+| --- | --- |
+| `conductivity` | A `ConductivityUQConfig`, a `ConductivityDraws`, or `None` for `ConductivityUQConfig()`. |
+| `moments` | Keep the per-tetrahedron mean, standard deviation and coefficient of variation of field magnitude. |
+| `record_rois` | ROIs from `subject.roi` or `resolve_target` whose volume-weighted mean field magnitude is recorded per draw. A name may not be `"focality"`, `"center_of_gravity"` or a percentile name such as `"p99"`. |
+| `percentiles` | Up to 15 percentiles of gray-matter field magnitude recorded per draw. |
+| `recovery` | As for [`simulate`](../simulation/#subjectsimulate-and-subjectiter_simulate), applied to every draw before any statistic. |
 
-Each placement is a `Placement` or a `CoilPose`, as for [`simulate`](../simulation/#subjectsimulate-and-subjectiter_simulate). `simulate_conductivity_uq` returns one `ConductivityUQResult`. The iterator yields one result per placement in input order. With a shared config, placements on the same mesh use the same conductivity draws. Per-draw summaries and ROI samples describe the field after applying the requested recovery.
+Each placement is a `Placement` or a `CoilPose`. `simulate_conductivity_uq` returns one `ConductivityUQResult`. The iterator yields one result per placement in input order, and every placement solves the same draws.
 
 ## `ConductivityUQResult`
 
-| Attribute or method | Meaning |
+| Attribute | Meaning |
 | --- | --- |
-| `sigma_samples` | Conductivity draws in S/m with shape `(n_samples, n_perturbed)`. Columns follow `perturbed_tags`. |
-| `peak_samples`, `focality_samples`, `peak_location_samples` | Gray matter peak (V/m), focality at 50% (m³), and peak location (mm), for each draw. These are `None` on meshes without gray matter. |
-| `roi_samples[name]` | One mean ROI field magnitude in V/m per draw. |
-| `mean_magnE`, `std_magnE`, `cov_magnE` | Retained together with `moments=True`, one value per tetrahedron in subject mesh order. Mean and standard deviation are in V/m. CoV is dimensionless. |
-| `summary` | `ConductivityUQSummary` with metrics of the mean field magnitude map and its region's largest local CoV. The high-level API summarizes gray matter when it is present. |
-| `compute_summary(region="gray_matter")` | Summarize retained moment arrays for a named tissue or `"all"`. |
-| `peak_mean_magnE(region="gray_matter")` | Peak of the mean magnitude map. For an uncached region, retain the moments. |
-| `max_local_cov(region="gray_matter")` | Largest per-tetrahedron CoV in the region. For an uncached region, retain the moments. |
-| `tissue_sensitivity(output="peak")` | Estimated variance share by tissue under a log-linear model. Also accepts `"focality"` or a recorded ROI name. |
-| `save(path)`, `ConductivityUQResult.load(path)` | Write or read the result in cuNIBS HDF5 format. |
+| `config` | The `ConductivityUQConfig` that drew the conductivities, or `None` for supplied draws. |
+| `sigma_samples` | Conductivities in S/m with shape `(n_samples, n_perturbed)`. Columns follow `perturbed_tags`. |
+| `percentile_samples[name]` | Gray-matter percentile of field magnitude per draw in V/m, keyed `"p99.9"`. |
+| `focality_samples` | Gray-matter volume at or above half the 99.9th percentile per draw, in m³. |
+| `center_of_gravity_samples` | Centre of gravity of that volume per draw, weighted by field magnitude and element volume, in mm, with shape `(n_samples, 3)`. |
+| `roi_samples[name]` | Volume-weighted ROI mean of field magnitude per draw, in V/m. |
+| `mean_field` | Gray-matter `FieldMetrics` of the mean field magnitude map. |
+| `mean_magnE`, `std_magnE`, `cov_magnE` | With `moments=True`, one value per tetrahedron in subject mesh order. Mean and standard deviation are in V/m. |
 
-The sensitivity fit uses the log of the output. Interpret it for positive, varying values. It estimates individual effects from the fitted model and omits interactions.
+The gray-matter outputs are empty or `None` on a mesh without gray matter. Per-draw outputs follow the rows of `sigma_samples`.
+
+| Method | Returns |
+| --- | --- |
+| `describe(output)` | A `SampleSummary` with the mean, standard deviation, coefficient of variation, 2.5th, 50th and 97.5th percentiles, and the Monte Carlo standard errors of the mean and standard deviation. A Saltelli run is described by its two independent blocks of draws. |
+| `sobol(output, n_bins=None)` | Each varying tissue's `SobolIndex(first, total)`, keyed by tag. |
+| `mean_field_metrics(region="gray_matter")` | `FieldMetrics` of the mean map for any region. A region other than gray matter needs `moments=True`. |
+| `save(path)`, `ConductivityUQResult.load(path)` | Write or read the result, with its config, in cuNIBS HDF5 format. |
+
+`output` is a recorded percentile name such as `"p99.9"`, `"focality"`, `"center_of_gravity"` (each draw's distance in mm from the mean centre of gravity), or a recorded ROI name.
+
+With `design="random"`, `sobol` estimates the first-order index from the draws themselves (Plischke, Borgonovo and Smith 2013). It sorts the draws by one tissue's conductivity, splits them into `n_bins` bins of equal count (by default the square root of the number of draws), and divides the variance of the bin means, less its expected sampling part, by the output's variance. `total` is `None`. With `design="saltelli"`, the first-order index uses the estimator of Saltelli et al. (2010) and the total-order index that of Jansen (1999). Sobol indices assume independent tissues, so a result from supplied draws has none.
 
 ## `cunibs.uq`
 
-`uq.sample_conductivities(config, perturbed_tags)` returns a CuPy sample matrix. `uq.build_conductivity_uq_precompute(ctx, perturbed_tags)` builds a reusable `ConductivityUQPrecompute` for the selected tissue tags. `uq.run_conductivity_uq(ctx, pre, coil, placement, config, *, pose=None, ...)` runs the ensemble with device-backed moment arrays and leaves the regional summary for the caller. Use `compute_summary()` to calculate it, and `to_numpy()` when you need the arrays on the host. It records `placement` in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.
+`uq.build_conductivity_uq_precompute(ctx, tags)` builds a reusable `ConductivityUQPrecompute` for the varying tissues `tags`. `uq.run_conductivity_uq(ctx, pre, coil, placement, draws, *, pose=None, ...)` solves one placement at every vector of `draws`, whose tags must match the precompute's, and returns a result with device moment arrays. Use `to_numpy()` when you need them on the host. It records `placement` in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.

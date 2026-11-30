@@ -21,7 +21,7 @@ if result.magnE is not None:
 
 A result file keeps the placement request and the coil pose solved, so a loaded result has the same `placement`, `pose`, and `transform`.
 
-Call `ConductivityUQResult.load("ernie_c3_conductivity.h5")` to reopen an uncertainty result. That file includes the per-draw values the run recorded. Use `moments=True` in the simulation to include per-tetrahedron mean, standard deviation, and CoV arrays in the saved result.
+Call `ConductivityUQResult.load("ernie_c3_conductivity.h5")` to reopen an uncertainty result. That file includes the per-draw values the run recorded and the `config` that drew the conductivities. Use `moments=True` in the simulation to include per-tetrahedron mean, standard deviation, and CoV arrays in the saved result.
 
 The two result classes use distinct cuNIBS HDF5 layouts. Keep the original mesh and coil files with the study data. For example, the metadata may identify a mesh by a hash, but the saved result only contains mesh arrays needed by the outputs you retained.
 

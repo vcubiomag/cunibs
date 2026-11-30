@@ -49,7 +49,7 @@ cuNIBS solves the same model as SimNIBS, and on the same head models the two cod
 | Each additional placement | 11 ms, 29 times faster than the pre-factorized SimNIBS solver and 813 times faster than a standard SimNIBS solve on the same workstation |
 | Each conductivity draw | 6.8 ms |
 
-The pre-factorized solver in SimNIBS 4.6 (Cao et al.) factors the system once for fixed conductivities and reuses the factors for every placement. Each new set of conductivities needs a new factorization, which took 23 s per draw. cuNIBS keeps a multigrid preconditioner instead, which serves every placement and every conductivity draw on the same head. At these speeds, placement sweeps, cohorts, and uncertainty analyses can use the full model where they would otherwise use a simplified or learned surrogate.
+The pre-factorized solver in SimNIBS 4.6 (Cao et al.) factors the system once for fixed conductivities and reuses the factors for every placement. Each new set of conductivities needs a new factorization, which took 23 s per draw. cuNIBS keeps a multigrid preconditioner instead, which serves every placement on the same head, and builds one more at the mean of the conductivity distributions, which serves every draw. At these speeds, placement sweeps, cohorts, and uncertainty analyses can use the full model where they would otherwise use a simplified or learned surrogate.
 
 ## Further reading
 
