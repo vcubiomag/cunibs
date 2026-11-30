@@ -7,9 +7,11 @@ description: Terms used in the cuNIBS documentation.
 
 **Centre of gravity.** The average position of gray matter elements above half the 99.9th-percentile field, weighted by field magnitude and volume.
 
+**Clearance.** The gap between the coil casing and the scalp, `clearance_mm`. The default is 4 mm.
+
 **Coefficient of variation (CoV).** Standard deviation divided by mean. A CoV of 0.15 is a spread of 15% of the mean.
 
-**Coil gap.** The distance from the scalp to the coil origin along the outward scalp normal, `distance_mm`.
+**Coil pose.** The coil's position and orientation as a 4 × 4 matrix, `CoilPose`, in the layout SimNIBS calls `matsimnibs`.
 
 **Conductivity.** How readily a tissue carries current, in siemens per metre (S/m). Each tissue has one value.
 
@@ -21,13 +23,13 @@ description: Terms used in the cuNIBS documentation.
 
 **Focality.** The volume of tissue with a field at or above a fraction of the 99.9th-percentile field. See [Interpret results](../../results/interpret-results/).
 
-**Handle point.** The point `handle_mm` whose direction from the coil centre, along the scalp, sets the coil's orientation.
+**Handle angle.** The clinical handle orientation, `handle_deg`, measured from the midsagittal line: 0° points the handle posteriorly, and positive angles turn it laterally toward the stimulated hemisphere.
 
 **Head model.** A tetrahedral mesh of the head with a tissue label on each tetrahedron, usually built from MRI by CHARM.
 
 **Node.** A corner of one or more tetrahedra. The potential is solved at the nodes.
 
-**Placement.** A coil position and orientation: a centre on the scalp, a handle direction, and a coil gap.
+**Placement.** A coil site as a clinician specifies it: a centre on the scalp, a handle direction, and a clearance. cuNIBS rests the coil on the scalp there and solves the resulting coil pose.
 
 **Potential.** The electric scalar potential, in volts, at each node. Its gradient and the coil's own contribution make up the field.
 
@@ -46,3 +48,5 @@ description: Terms used in the cuNIBS documentation.
 **Tag.** The integer label of a tissue (volume tags 1 to 10) or a tissue surface (surface tags 1001 to 1010).
 
 **Tetrahedron.** A four-cornered volume element. The head model is made of millions of them.
+
+**Tilt.** The angle between the coil's z axis and the scalp normal at its site. A placed coil tilts up to `max_tilt_deg` to rest on the head.

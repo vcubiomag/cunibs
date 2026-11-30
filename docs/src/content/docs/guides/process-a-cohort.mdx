@@ -5,7 +5,7 @@ description: Coil placement analysis across subject-specific head models.
 
 import { FileTree } from '@astrojs/starlight/components';
 
-When comparing TMS fields across a cohort, use the same placement rule on each subject's anatomy. This example places the coil over C3 and C4 using each subject's own EEG landmarks. The coil, gap, current slope, and field recovery are fixed across runs.
+When comparing TMS fields across a cohort, use the same placement rule on each subject's anatomy. This example places the coil over C3 and C4 using each subject's own EEG landmarks, with the handle at 45°. Positive angles turn toward the site's own side of the head, so the two placements mirror each other. The coil, clearance, current slope, and field recovery are fixed across runs.
 
 <FileTree>
 - subjects/
@@ -21,14 +21,13 @@ When comparing TMS fields across a cohort, use the same placement rule on each s
 
 ## Cohort simulation
 
-Inspect the CHARM segmentations first. The script checks each mesh and reads its cap landmarks, then uses one GPU solver context per subject. It reports subjects it skips and writes one row per simulated placement.
+Inspect the CHARM segmentations first. The script checks each mesh and its cap landmarks, then uses one GPU solver context per subject. It reports subjects it skips and writes one row per simulated placement.
 
 ```python
 import csv
 from pathlib import Path
 
 from cunibs import Coil, Placement, Subject, validate_mesh
-from cunibs.head import read_subject_cap
 
 model_dirs = sorted(Path("subjects").glob("m2m_*"))
 if not model_dirs:
@@ -36,6 +35,7 @@ if not model_dirs:
 
 coil = Coil.load("MagStim_D70")
 labels = ("C3", "C4")
+placements = [Placement(label, handle_deg=45) for label in labels]
 
 with Path("cohort_fields.csv").open("w", newline="") as file:
     writer = csv.writer(file)
@@ -55,14 +55,13 @@ with Path("cohort_fields.csv").open("w", newline="") as file:
             print(f"Skipping {subject_id}: missing gray matter")
             continue
 
-        try:
-            cap = read_subject_cap(model_dir)
-            placements = [Placement(cap[label], cap["Cz"]) for label in labels]
-        except (KeyError, ValueError, OSError) as error:
-            print(f"Skipping {subject_id}: {error}")
+        subject = Subject.from_mesh(mesh_path)
+        missing = (set(labels) - set(subject.electrodes)) | ({"LPA", "RPA"} - set(subject.fiducials))
+        if missing:
+            print(f"Skipping {subject_id}: no {', '.join(sorted(missing))} in its EEG cap")
             continue
 
-        with Subject.from_mesh(mesh_path) as subject:
+        with subject:
             results = subject.iter_simulate(coil, placements, didt=1.0e6)
             for label, result in zip(labels, results, strict=True):
                 writer.writerow([

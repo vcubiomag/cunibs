@@ -60,13 +60,12 @@ if not report.ok:
 
 ## HDF5 meshes and landmarks
 
-An HDF5 copy can keep the mesh and cap coordinates together. Pass the CHARM `eeg_positions` directory when saving, then use the same HDF5 file to load the model and read the landmarks.
+An HDF5 copy can keep the mesh and cap coordinates together. Pass the CHARM `eeg_positions` directory when saving. `Subject.from_mesh` then loads the model and its landmarks from the same HDF5 file.
 
 ```python
 from pathlib import Path
 
 from cunibs import Subject, load_mesh
-from cunibs.head import read_subject_cap
 
 model_dir = Path("m2m_subject01")
 output = Path("subject01.h5")
@@ -75,5 +74,5 @@ mesh = load_mesh(model_dir / "subject01.msh")
 mesh.save(output, eeg_positions=model_dir / "eeg_positions")
 
 subject = Subject.from_mesh(output)
-cap = read_subject_cap(output)
+print(subject.electrodes["C3"], subject.fiducials["LPA"])
 ```

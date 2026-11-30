@@ -11,7 +11,7 @@ Use `cunibs.fem` when you need direct CuPy arrays or control over the finite-ele
 | --- | --- |
 | `build_context(mesh)` | Build a `SolverContext` with reordered mesh arrays, scalp geometry, the finite-element operators, and the GPU solver. |
 | `solve_placement(ctx, dip_pos_m, dip_moment, center_mm, handle_mm, distance_mm, didt, ...)` | Solve one placement. Returns a `PlacementResult` with device arrays and a host coil transform. |
-| `solve_placements_block(ctx, dip_pos_m, dip_moment, sites, didt, ...)` | Solve up to `MAX_BLOCK` placements. Each site is a centre, handle, and gap tuple. Returns a list in site order. |
+| `solve_placements_block(ctx, dip_pos_m, dip_moment, sites, didt, ...)` | Solve up to `MAX_BLOCK` placements. Each site is a centre, handle, and origin offset tuple. Returns a list in site order. |
 | `solve_grounded(solver, b, *, tolerance=None, max_iters=None)` | Solve one right-hand side with one entry per mesh node. Returns the potential and `ColumnTelemetry`. |
 | `ensure_sweep_basis(ctx, coil, size=128)` | Build or return the context's basis for estimating initial guesses on later forward solves. |
 
@@ -21,7 +21,7 @@ The placement solvers return the raw field unless you provide a prebuilt recover
 
 ## Coil transforms and source field
 
-- `compute_coil_transform(ctx, center_mm, handle_mm, distance_mm)` returns one NumPy coil-to-head affine. `compute_coil_transforms(ctx, centers_mm, handles_mm, distances_mm)` returns a CuPy array of affines with translations in mm. For the batched version, send paired arrays of shape `(P, 3)` and one gap or one per placement. With `handles_mm=None`, the in-plane axes use a deterministic default.
+- `compute_coil_transform(ctx, center_mm, handle_mm, distance_mm)` returns one NumPy coil-to-head affine. `compute_coil_transforms(ctx, centers_mm, handles_mm, distances_mm)` returns a CuPy array of affines with translations in mm. For the batched version, send paired arrays of shape `(P, 3)` and one offset or one per placement. With `handles_mm=None`, the in-plane axes use a deterministic default. These are rigid frames along the scalp normal with the coil origin offset from the scalp, as `cunibs.placement.scalp_normal_poses` builds, with no casing check.
 - `coil_dadt_at_nodes` and `coil_dadt_block` evaluate the rate of change of the coil vector potential at mesh nodes, in V/m. The dipole positions are in metres and the affine translations are in mm.
 
 ## Recovery operators

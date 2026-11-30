@@ -51,14 +51,15 @@ def examples():
     # Indented blocks continue the subject block of the block before them, as the pages say.
     region_body = region[1].replace("\n", "\n    ").rstrip()
     uq_body = uq[1].replace("\n", "\n    ").rstrip()
-    check_body = optimize[1].replace("\n", "\n    ").rstrip()
+    check_body = optimize[2].replace("\n", "\n    ").rstrip()
     first_open = first[0].split("with Subject.from_mesh")[0]
     return {
         "first-simulation": first[0],
         "compare-placements": compare[0] + compare[1],
         "region-and-depth": region[0] + "    " + region_body.lstrip() + "\n" + region[2],
         "conductivity-uncertainty": uq[0] + region[0] + "    " + uq_body.lstrip() + "\n" + uq[2],
-        "optimize-placement": optimize[0] + "    " + check_body.lstrip() + "\n" + optimize[2],
+        "targeted-placement": optimize[0],
+        "optimize-placement": optimize[1] + "    " + check_body.lstrip() + "\n" + optimize[3],
         "process-a-cohort": cohort[0],
         "field-recovery": first_open
         + 'with Subject.from_mesh(model_dir / "ernie.msh") as subject:\n'
@@ -104,7 +105,7 @@ def draw_angle_sweep(theme, p, work):
     data = np.genfromtxt(work / "angle_sweep.csv", delimiter=",", names=True)
     line_plot(theme, p, "example-angle-sweep", data["angle_deg"],
               (("Peak", data["peak_V_per_m"]), ("99th percentile", data["p99_V_per_m"])),
-              "Handle angle from the Cz direction (°)", "Gray matter field (V/m)",
+              "Handle angle from posterior (°)", "Gray matter field (V/m)",
               xticks=data["angle_deg"])
 
 
@@ -165,10 +166,8 @@ def draw_search(theme, p, ns):
 def gray_matter_map(model_dir):
     """Project the gray matter surface under the C3 coil onto the coil plane, far to near."""
     from cunibs import Coil, Placement, Subject
-    from cunibs.head import read_subject_cap
 
-    cap = read_subject_cap(model_dir)
-    placement = Placement(center_mm=cap["C3"], handle_mm=cap["Cz"], distance_mm=4.0)
+    placement = Placement("C3", handle_deg=45)
     with Subject.from_mesh(model_dir / "ernie.msh") as subject:
         result = subject.simulate(Coil.load("MagStim_D70"), placement, didt=1.0e6, magnitude=True)
         mesh = subject.mesh
@@ -220,7 +219,7 @@ def draw_field_map(theme, p, surface):
     ax.scatter([0], [0], marker="+", s=70, color="#1a1a1a", linewidths=1.2, zorder=4)
     ax.annotate("", xy=(0, 22), xytext=(0, 5),
                 arrowprops={"arrowstyle": "-|>", "color": "#1a1a1a", "lw": 1.4, "mutation_scale": 11})
-    ax.text(2.5, 20, "toward Cz", color="#1a1a1a", fontsize=9.5, va="center",
+    ax.text(2.5, 20, "handle", color="#1a1a1a", fontsize=9.5, va="center",
             bbox={"boxstyle": "round,pad=0.15", "facecolor": "white", "edgecolor": "none", "alpha": 0.8})
     bar = fig.colorbar(plt.cm.ScalarMappable(Normalize(0, vmax), cmap), ax=ax,
                        orientation="horizontal", fraction=0.05, pad=0.02, aspect=30)

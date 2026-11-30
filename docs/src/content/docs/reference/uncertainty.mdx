@@ -51,7 +51,7 @@ def iter_simulate_conductivity_uq(
 
 ### Returns
 
-`simulate_conductivity_uq` returns one `ConductivityUQResult`. The iterator yields one result per placement in input order. With a shared config, placements on the same mesh use the same conductivity draws. Per-draw summaries and ROI samples describe the field after applying the requested recovery.
+Each placement is a `Placement` or a `CoilPose`, as for [`simulate`](../simulation/#subjectsimulate-and-subjectiter_simulate). `simulate_conductivity_uq` returns one `ConductivityUQResult`. The iterator yields one result per placement in input order. With a shared config, placements on the same mesh use the same conductivity draws. Per-draw summaries and ROI samples describe the field after applying the requested recovery.
 
 ## `ConductivityUQResult`
 
@@ -72,4 +72,4 @@ The sensitivity fit uses the log of the output. Interpret it for positive, varyi
 
 ## `cunibs.uq`
 
-`uq.sample_conductivities(config, perturbed_tags)` returns a CuPy sample matrix. `uq.build_conductivity_uq_precompute(ctx, perturbed_tags)` builds a reusable `ConductivityUQPrecompute` for the selected tissue tags. `uq.run_conductivity_uq(ctx, pre, coil, placement, config, ...)` runs the ensemble with device-backed moment arrays and leaves the regional summary for the caller. Use `compute_summary()` to calculate it, and `to_numpy()` when you need the arrays on the host.
+`uq.sample_conductivities(config, perturbed_tags)` returns a CuPy sample matrix. `uq.build_conductivity_uq_precompute(ctx, perturbed_tags)` builds a reusable `ConductivityUQPrecompute` for the selected tissue tags. `uq.run_conductivity_uq(ctx, pre, coil, placement, config, *, pose=None, ...)` runs the ensemble with device-backed moment arrays and leaves the regional summary for the caller. Use `compute_summary()` to calculate it, and `to_numpy()` when you need the arrays on the host. It records `placement` in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.

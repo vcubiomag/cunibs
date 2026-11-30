@@ -14,15 +14,15 @@ This example centres a 5 mm ROI on the gray matter surface beneath C3. cuNIBS se
 ```python
 import numpy as np
 from cunibs import Coil, Placement, Subject
-from cunibs.head import depth_to_surface_mm, project_to_scalp, read_subject_cap
+from cunibs.head import depth_to_surface_mm, project_to_scalp
 
-cap = read_subject_cap("m2m_ernie")
 coil = Coil.load("MagStim_D70")
-placement = Placement(cap["C3"], cap["Cz"])
+placement = Placement("C3", handle_deg=45)
 
 with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
-    scalp, inward = project_to_scalp(subject, placement.center_mm)
-    depth = depth_to_surface_mm(subject, placement.center_mm)[0]
+    c3 = subject.electrodes["C3"]
+    scalp, inward = project_to_scalp(subject, c3)
+    depth = depth_to_surface_mm(subject, c3)[0]
     if not np.isfinite(depth):
         raise ValueError("The inward ray did not intersect gray matter at C3.")
     cortical_point = scalp[0] + depth * inward[0]
@@ -32,7 +32,7 @@ with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
     print(f"Cortical mean: {result.roi_means['cortex']:.3f} V/m")
 ```
 
-For Ernie this prints `Cortical mean: 1.037 V/m`. `roi_means["cortex"]` is the mean of local field magnitudes. It is available with the default compact output. Inspect the ROI count with `roi.elem_idx.size` and its displacement with `roi.offset_mm` if the result seems unexpected.
+For Ernie this prints `Cortical mean: 1.258 V/m`. `roi_means["cortex"]` is the mean of local field magnitudes. It is available with the default compact output. Inspect the ROI count with `roi.elem_idx.size` and its displacement with `roi.offset_mm` if the result seems unexpected.
 
 ## Field as a function of depth
 

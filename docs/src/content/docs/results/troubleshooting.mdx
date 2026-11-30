@@ -7,14 +7,32 @@ description: Common errors and warnings in cuNIBS and how to resolve them.
 
 cuNIBS was installed without CuPy. Install exactly one extra, for example `python -m pip install "cunibs[cu13]"`. See [Installation](../../start/installation/).
 
-## Degenerate coil placement
+## A midline site rejects the handle angle
 
 ```
-ValueError: Degenerate coil placement at index 0 of 1: handle_mm ... so it lies ... degrees off
-the outward normal there and the coil's rotation about the normal is undefined.
+ValueError: Cz lies on the midline, where a handle angle has no lateral side, so handle_deg takes
+only 0 (posterior) or 180 (anterior) there, not 45. Place the coil with a CoilPose instead.
 ```
 
-The handle point lies on the scalp normal through the projected centre, so it cannot set a direction along the scalp. Move `handle_mm` sideways. A point 50 mm away along the intended handle direction works. See [Coil placement](../../inputs/coordinates/#coil-placement).
+`handle_deg` turns the handle toward the stimulated hemisphere, and a midline site has none. Use 0 or 180 there, or build the pose yourself as a `CoilPose`. See [Coil placement](../../inputs/coordinates/#coil-placement).
+
+## The subject has no electrodes or fiducials
+
+```
+ValueError: Placement center 'C3' is an electrode label, but this subject has no EEG positions.
+ValueError: handle_deg needs the subject's fiducials, and it has no LPA or RPA.
+```
+
+An electrode label needs the subject's EEG cap, and `handle_deg` needs its LPA and RPA fiducials. Load the mesh with `Subject.from_mesh` from the CHARM `m2m_` folder, where the cap sits in `eeg_positions/`, or from an HDF5 mesh saved with `eeg_positions`. Otherwise pass `electrodes=` and `fiducials=` to `Subject`, or place the coil with a `CoilPose`. See [EEG landmarks](../../inputs/coordinates/#eeg-landmarks).
+
+## `CoilIntersectsHeadWarning`
+
+```
+CoilIntersectsHeadWarning: 1 of 1 coil poses put the D70 casing on or in the scalp; pose 0 enters
+the head (1.99 mm along its own axis). Its field is that of a coil inside the head.
+```
+
+A `CoilPose` you passed to `simulate` or `iter_simulate` puts the coil casing on or inside the scalp. The field is still computed, but for a coil no real head allows. Poses from neuronavigation or another tool are often a few millimetres off the scalp of the mesh. Measure one with `subject.clearance(coil, pose)`, and move it out along its own axis with `subject.seat(coil, pose, clearance_mm=4.0)`. Placements and poses from `subject.place`, `subject.seat`, and `subject.target` rest on the head and never warn. To turn the warning into an error, use `warnings.simplefilter("error", cunibs.CoilIntersectsHeadWarning)`.
 
 ## The target lies outside its region
 

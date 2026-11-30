@@ -5,11 +5,11 @@ description: Coil placement optimization with a reciprocity-based search.
 
 import StudyFigure from '../../../components/StudyFigure.astro';
 
-To place a coil for a particular cortical target, decide which field measure to maximize and where the coil can sit. `cunibs.adm` estimates that measure for every candidate scalp position and handle orientation without a forward solve for each. Once you select a placement, use a forward simulation to compute its field throughout the head.
+To place a coil for a particular cortical target, decide which field measure to maximize and where the coil can sit. `subject.target` searches coil positions, handle angles, and tilts with the coil resting on the scalp, and returns the best pose. `cunibs.adm` scores a grid of candidate scalp positions with the coil held along the scalp normal, and returns the score at every candidate. Neither runs a forward solve for each candidate. Once you have a pose, use a forward simulation to compute its field throughout the head.
 
 ## How the search works
 
-`adm.optimize` does not run a forward simulation for each candidate. It solves once for a directional target, or three times for a magnitude target, and then scores every candidate centre over the full range of handle angles from those solves. Preparing a target takes under a second, and each additional candidate costs a small fraction of a forward simulation. Confirm the chosen placement with a forward simulation, as the example below does.
+Both searches use reciprocity. They solve once for a directional target, or three times for a magnitude target, and then score candidate poses from those solves without a forward simulation for each. Preparing a target takes under a second, and each additional candidate costs a small fraction of a forward simulation. Confirm the chosen pose with a forward simulation, as the examples below do.
 
 ## How it compares with the auxiliary dipole method
 
@@ -31,9 +31,51 @@ How well the auxiliary grid stands in for a coil depends on the coil. Gomez et a
 
 Replacing the coil in cuNIBS with the auxiliary grid reproduced the ADM's errors, so the difference comes from the coil approximation and not from the head model or the solver. Because cuNIBS does not approximate the coil, its accuracy does not depend on which coil you use, and there is no stand-in to verify for each coil. It also optimizes the handle angle continuously instead of choosing from a fixed set of angles. The search on that head took 0.45 s on a consumer GPU, against 463 s for SimNIBS on a 64-core server.
 
-## Cortical target and scalp candidates
+## Target a cortical point
 
-Use the Ernie data from [First simulation](../../start/first-simulation/). This example finds the gray matter surface beneath C3 and uses a 5 mm ROI around that point. The scalp candidate region has its own radius and spacing.
+Use the Ernie data from [First simulation](../../start/first-simulation/). This example finds the gray matter surface beneath C3 and maximizes the mean field over a 5 mm ROI around that point.
+
+```python
+import numpy as np
+from cunibs import Coil, Subject, Target
+from cunibs.head import depth_to_surface_mm, project_to_scalp
+
+coil = Coil.load("MagStim_D70")
+didt = 1.0e6
+
+with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
+    c3 = subject.electrodes["C3"]
+    scalp, inward = project_to_scalp(subject, c3)
+    depth = depth_to_surface_mm(subject, c3)[0]
+    if not np.isfinite(depth):
+        raise ValueError("The inward ray did not intersect gray matter at C3.")
+    cortical_point = scalp[0] + depth * inward[0]
+
+    best = subject.target(coil, Target(cortical_point, radius_mm=5.0), didt=didt)
+    print(f"Estimated target score: {best.objective:.3f} V/m")
+    print(best.pose)
+
+    result = subject.simulate(coil, best.pose, didt=didt)
+    result.save("ernie_targeted.h5")
+
+    raw = subject.simulate(coil, best.pose, didt=didt, recovery="raw", vectors=True)
+    mean_vector = best.target.weights.get() @ raw.E[best.target.elem_idx.get()]
+    print(f"Forward estimate of the same objective: {np.linalg.norm(mean_vector):.3f} V/m")
+```
+
+For Ernie the script prints:
+
+```
+Estimated target score: 1.348 V/m
+CoilPose(center_mm=[-65.42,  10.25,  69.48], clearance_mm=4.001, tilt_deg=2.50)
+Forward estimate of the same objective: 1.348 V/m
+```
+
+The search considers coil positions whose hotspot, the point of strongest field under the coil, lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal. `radius_mm` is 25 mm by default, and the window widens when the best pose lies on its edge. Every pose it considers rests on the scalp at `clearance_mm`, so the result never intersects the head. `best.pose` carries its clearance and tilt, and `best.E` holds the target field components at that pose. Pass `best.pose` to `simulate` for the full field. See [`Subject.target`](../../reference/optimization/#subjecttarget) for the options.
+
+## Search a candidate grid
+
+`adm.optimize` scores a grid of scalp centres. It holds the coil along the scalp normal at each centre with its origin `distance_mm` from the scalp, without tilt or a casing check, the same frames SimNIBS uses. It returns the best handle angle and score at every centre, which shows how the score varies over the scalp.
 
 <StudyFigure name="candidate-grid" alt="Seen from above, a disc of dots on the scalp around a central cross. The dots are shaded from light to dark by score. The best dot is circled, with an arrow showing the best handle direction. Labels mark radius_mm, spacing_mm, and a low to high score scale.">
   `head.scalp_grid` places candidate centres within `radius_mm` of the point you give, `spacing_mm` apart. The search finds the best handle angle at each centre and keeps the best centre.
@@ -41,21 +83,21 @@ Use the Ernie data from [First simulation](../../start/first-simulation/). This 
 
 ```python
 import numpy as np
-from cunibs import Coil, Placement, Subject, Target, adm, head, resolve_target
+from cunibs import Coil, Subject, Target, adm, head, resolve_target
 
-cap = head.read_subject_cap("m2m_ernie")
 coil = Coil.load("MagStim_D70")
 didt = 1.0e6
 
 with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
-    scalp, inward = head.project_to_scalp(subject, cap["C3"])
-    depth = head.depth_to_surface_mm(subject, cap["C3"])[0]
+    c3 = subject.electrodes["C3"]
+    scalp, inward = head.project_to_scalp(subject, c3)
+    depth = head.depth_to_surface_mm(subject, c3)[0]
     if not np.isfinite(depth):
         raise ValueError("The inward ray did not intersect gray matter at C3.")
     cortical_point = scalp[0] + depth * inward[0]
 
     target = resolve_target(subject, Target(cortical_point, radius_mm=5.0))
-    candidates = head.scalp_grid(subject, cap["C3"], radius_mm=20.0, spacing_mm=2.0)
+    candidates = head.scalp_grid(subject, c3, radius_mm=20.0, spacing_mm=2.0)
     search = adm.optimize(
         subject, coil, target, candidates, distance_mm=4.0, didt=didt
     )
@@ -64,11 +106,11 @@ with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
     print("Best scalp centre (mm):", search.best_center_mm)
     print("Best handle point (mm):", search.best_handle_mm)
 
-    result = subject.simulate(coil, search.best_placement, didt=didt)
+    result = subject.simulate(coil, search.best_pose, didt=didt)
     result.save("ernie_optimized.h5")
 
     raw = subject.simulate(
-        coil, search.best_placement, didt=didt, recovery="raw", vectors=True
+        coil, search.best_pose, didt=didt, recovery="raw", vectors=True
     )
     vectors = raw.E[target.elem_idx.get()]
     mean_vector = target.weights.get() @ vectors
@@ -85,15 +127,19 @@ Best handle point (mm): [-55.80076491  63.09161308  63.31629852]
 Forward estimate of the same objective: 1.300 V/m
 ```
 
-The forward simulation confirms the estimated score.
+The forward simulation confirms the estimated score. `search.best_pose` is a `CoilPose` in the grid's frame. The grid's frames do not tilt and keep the coil origin, not the casing, 4 mm from the scalp, so its best score here, 1.300 V/m, differs from the 1.348 V/m that `subject.target` finds.
 
 ## Check the estimate on your head
 
-The estimated score of any pose should match a forward simulation of that pose. To check it at a sample of candidates, add this code inside the subject block. It points the handle of each sampled candidate toward Cz.
+The estimated score of any pose should match a forward simulation of that pose. To check it at a sample of candidates, add this code inside the subject block of the grid example. It holds each sampled candidate in the grid's frame with the handle pointing toward Cz.
 
 ```python
+    from cunibs.placement import scalp_normal_poses
+
     recip = adm.build_reciprocity(subject, coil, target, candidates, distance_mm=4.0)
-    poses = [Placement(center, cap["Cz"], distance_mm=4.0) for center in candidates.centers_mm[::50]]
+    centers = candidates.centers_mm[::50]
+    toward_cz = np.broadcast_to(subject.electrodes["Cz"], centers.shape)
+    poses = scalp_normal_poses(subject, centers, toward_cz, distance_mm=4.0)
     estimates = np.linalg.norm(adm.evaluate(recip, coil, poses, didt=didt), axis=1)
     for pose, estimate in zip(poses, estimates, strict=True):
         raw = subject.simulate(coil, pose, didt=didt, recovery="raw", vectors=True)
@@ -121,7 +167,7 @@ For a magnitude target, the search averages the raw electric field vectors over 
 
 ## Spatial distribution of candidate scores
 
-Add this code after the subject block to plot the scalp candidates and winning handle on the main plane of the search patch. The colour at each centre shows its highest score across the searched rotations. This step uses Matplotlib.
+Add this code after the subject block of the grid example to plot the scalp candidates and winning handle on the main plane of the search patch. The colour at each centre shows its highest score across the searched rotations. This step uses Matplotlib.
 
 ```python
 import matplotlib.pyplot as plt

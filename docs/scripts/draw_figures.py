@@ -70,10 +70,10 @@ def draw_placement(theme, p):
     ax.text(1.67, 0.68, "Handle direction", color=p.ink, ha="center", va="top")
 
     arrow(ax, (0, 0.06), (0, coil_height), p.accent, style="<->", scale=10, shrinkA=0, shrinkB=0)
-    ax.text(-0.13, 0.43, "Coil gap", color=p.accent, ha="right", va="center")
+    ax.text(-0.13, 0.43, "Clearance", color=p.accent, ha="right", va="center")
     ax.scatter([0], [0], color=p.ink, s=16, zorder=3)
     ax.plot([0, 0], [-0.08, -0.21], color=p.muted, lw=0.75)
-    ax.text(0, -0.29, "Projected centre", color=p.muted, ha="center", va="top")
+    ax.text(0, -0.29, "Site", color=p.muted, ha="center", va="top")
     save(fig, "placement", theme)
 
 
@@ -158,7 +158,7 @@ def draw_handle_angles(theme, p):
         ax.text(1.0 * np.sin(a), 1.0 * np.cos(a), f"{angle}°", color=p.muted,
                 ha="center", va="center", fontsize=10)
     arrow(ax, (0, 0), (0, 0.82), p.accent, lw=1.7, scale=10, shrinkA=0)
-    ax.text(0, 1.04, "0°: toward Cz", color=p.accent, ha="center", va="center", fontsize=10.5)
+    ax.text(0, 1.04, "0°: posterior", color=p.accent, ha="center", va="center", fontsize=10.5)
 
     ax.scatter([0], [0], color=p.ink, s=20, zorder=3)
     ax.text(-0.12, -0.08, "C3 on\nthe scalp", color=p.ink, ha="right", va="top", fontsize=10.5)

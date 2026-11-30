@@ -11,17 +11,25 @@ cuNIBS reads the head models SimNIBS builds, uses the same conductivities and co
 | --- | --- |
 | `SESSION` with `subpath` | `Subject.from_mesh("m2m_subject/subject.msh")` |
 | `TMSLIST.fnamecoil` | `Coil.load(name_or_path)`. The 25 bundled models are the Drakaki et al. coils that SimNIBS ships in `Drakaki_BrainStim_2022`. |
-| `POSITION.centre` | `Placement.center_mm`, as coordinates. Read EEG labels with [`read_subject_cap`](../../inputs/coordinates/#eeg-landmarks). |
-| `POSITION.pos_ydir` | `Placement.handle_mm`. Both set the direction of the coil's y axis. |
-| `POSITION.distance` | `Placement.distance_mm`. Both default to 4 mm. |
+| `POSITION.centre` | `Placement(center)`, an [EEG label](../../inputs/coordinates/#eeg-landmarks) such as `"C3"` or a point in mm. |
+| `POSITION.pos_ydir` | `Placement(..., handle_deg)`, the handle's clinical angle, or the y axis of a `CoilPose`. Both set the direction of the coil's y axis. |
+| `POSITION.distance` | `Placement(..., clearance_mm=)`. Both default to 4 mm, but they measure different gaps. See below. |
 | `POSITION.didt` | `didt=` on `simulate`, in A/s. Both default to 1e6. |
-| `POSITION.matsimnibs` | `result.transform`, the same 4 × 4 coil-to-head matrix with translation in mm. |
+| `POSITION.matsimnibs` | `CoilPose(matsimnibs)`, solved as given. `result.transform` is the matrix of the pose solved. |
 | One `POSITION` per simulation | A list of placements passed to `iter_simulate`. |
 | `run_simnibs` writing a `.msh` | `simulate` returning a `FieldResult`. Save it with `result.save("out.h5")`. |
-| `TMSoptimize` with the ADM method | [`adm.optimize`](../../guides/optimize-placement/). It maximizes the same objective but evaluates it at the coil's own dipoles, so it can select a different pose. |
+| `TMSoptimize` with the ADM method | [`adm.optimize`](../../guides/optimize-placement/#search-a-candidate-grid). It searches the same frames and maximizes the same objective, but evaluates it at the coil's own dipoles, so it can select a different pose. [`subject.target`](../../guides/optimize-placement/) searches poses resting on the scalp instead. |
 | Uncertainty quantification with generalized polynomial chaos | [`simulate_conductivity_uq`](../../guides/conductivity-uncertainty/), with Monte Carlo draws. |
 
-`result.transform` is the matrix SimNIBS calls `matsimnibs`. To reproduce a cuNIBS placement in SimNIBS exactly, pass it as `pos.matsimnibs` rather than recomputing the position from `centre` and `pos_ydir`, because the two codes project the centre onto the scalp independently.
+## Coil positions
+
+SimNIBS holds the coil along the scalp normal and puts its origin `distance` mm out from the scalp. cuNIBS measures `clearance_mm` from the coil casing instead, and lets a `Placement` tilt up to `max_tilt_deg` to rest on the head. The same centre, handle, and 4 mm therefore give different poses in the two codes.
+
+`CoilPose` takes a `matsimnibs` matrix directly, and `result.transform` is the `matsimnibs` of the pose cuNIBS solved.
+
+- To reproduce a SimNIBS position in cuNIBS, pass its `matsimnibs` as `CoilPose(matsimnibs)`. `simulate` warns if the casing touches or enters the scalp.
+- To reproduce a cuNIBS placement in SimNIBS, pass `result.transform` as `pos.matsimnibs` rather than recomputing the position from `centre` and `pos_ydir`.
+- To build SimNIBS-style frames from centres and handle points, use `cunibs.placement.scalp_normal_poses(subject, centers_mm, handles_mm, distance_mm=4.0)`. It returns one `CoilPose` per centre, held along the normal of the nearest scalp triangle with the origin `distance_mm` out, without a casing check.
 
 ## Fields and recovery
 

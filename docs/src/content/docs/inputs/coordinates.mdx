@@ -9,32 +9,59 @@ The position of a coil or cortical target is meaningful only in relation to a pa
 
 ## EEG landmarks
 
-The cap files that CHARM writes use the coordinates of the mesh in the same subject directory. Use two landmarks to reproduce a placement relative to the same sites on different heads.
+The cap files that CHARM writes use the coordinates of the mesh in the same subject directory. `Subject.from_mesh` reads the electrodes and fiducials of one cap beside the mesh, or inside an HDF5 mesh saved with them. Name sites by electrode label to reproduce a placement relative to the same landmarks on different heads.
 
 ```python
-from cunibs import Placement
-from cunibs.head import find_cap, read_fiducials, read_subject_cap
+from cunibs import Placement, Subject
 
-cap = read_subject_cap("m2m_ernie")
-fiducials = read_fiducials(find_cap("m2m_ernie"))
-placement = Placement(cap["C3"], cap["Cz"], distance_mm=4.0)
+subject = Subject.from_mesh("m2m_ernie/ernie.msh")
+print(subject.electrodes["C3"], subject.fiducials["LPA"])
+placement = Placement("C3", handle_deg=45)
 ```
 
-The default cap is `EEG10-10_UI_Jurak_2007`. Supply `cap=` to read a different montage. Electrode positions include the reference electrode, usually Cz. Fiducials such as Nz, Iz, LPA, and RPA are returned separately.
+The default cap is `EEG10-10_UI_Jurak_2007`. Pass `cap=` to read a different montage. Electrode positions include the reference electrode, usually Cz. Fiducials Nz, Iz, LPA, and RPA are kept separately in `subject.fiducials`. For a mesh without a cap, pass `electrodes=` and `fiducials=` to `Subject`. `head.read_subject_cap` and `head.read_fiducials` read a cap without loading a subject.
 
 ## Coil placement
 
+cuNIBS takes a coil placement in one of three forms.
+
+### A site on the scalp
+
+`Placement` describes a site the way a clinician places a coil.
+
 | Parameter | Meaning |
 | --- | --- |
-| `center_mm` | The point cuNIBS projects to the nearest location on the scalp surface. |
-| `handle_mm` | A second point in the same coordinate system. Its direction from the projected centre is projected into the scalp tangent plane. |
-| `distance_mm` | How far to offset the coil origin outward from the scalp along the surface normal. The default is 4 mm. |
+| `center` | An electrode label of the subject's cap, such as `"C3"`, or a point in mm. The site is the scalp point nearest it. |
+| `handle_deg` | The handle angle in degrees, measured from the midsagittal line: 0 points the handle posteriorly, and a positive angle turns it laterally toward the stimulated hemisphere, so 45 is the usual posterolateral motor placement at both C3 and C4. A midline site takes only 0 or 180. Needs the LPA and RPA fiducials. |
+| `clearance_mm` | The gap between the coil casing and the scalp. The default of 4 mm allows for hair. |
+| `max_tilt_deg` | The largest tilt from the scalp normal. The default is 20°. |
 
-<StudyFigure name="placement" alt="Side view of a coil above a curved scalp, with the gap perpendicular to the scalp and an arrow showing the handle direction.">
-  The coil gap is measured along the outward normal at the projected scalp point.
+The coil is lowered along the scalp normal at the site until its casing is `clearance_mm` from the scalp. It then tilts, within `max_tilt_deg`, to sit as low as it can, so a flat coil rests on its rim and a bent coil on its wings. `subject.place(coil, placement)` returns the resulting `CoilPose` without solving.
+
+<StudyFigure name="placement" alt="Side view of a coil above a curved scalp. The clearance runs from the scalp to the coil casing along the outward scalp normal, and an arrow shows the handle direction.">
+  The clearance is the gap between the casing and the scalp, along the outward normal at the site.
 </StudyFigure>
 
-If cuNIBS reports a degenerate placement, move the handle point sideways relative to the scalp normal. The projected centre and a point directly on its normal cannot define a direction in the tangent plane.
+A midline site, a label ending in `z` such as `Cz` or a point within 5 mm of the midsagittal plane, has no lateral side, so it takes only `handle_deg` 0 or 180. Place the coil there at any other angle with a coil pose, below.
+
+### A coil pose
+
+`CoilPose(matrix_mm)` takes a 4 × 4 matrix `[x | y | z | c]`, the layout SimNIBS calls `matsimnibs`: `c` is the coil origin in mm, `y` points along the handle, and `z` points into the head. Use it for poses recorded by neuronavigation or computed elsewhere. `subject.simulate` solves it as given, and issues `cunibs.CoilIntersectsHeadWarning` if the casing touches or enters the scalp.
+
+```python
+import numpy as np
+from cunibs import CoilPose
+
+pose = CoilPose(np.loadtxt("neuronavigation_pose.txt"))
+print(f"Clearance: {subject.clearance(coil, pose):.2f} mm")
+pose = subject.seat(coil, pose, clearance_mm=4.0)
+```
+
+`subject.clearance` measures the casing-to-scalp distance, negative when the casing is inside the head. `subject.seat` moves the pose along its own z axis until the casing is the requested distance from the scalp, and keeps its orientation.
+
+### A cortical target
+
+`subject.target(coil, target)` searches positions, handle angles, and tilts for the pose resting on the scalp that gives the strongest field at a cortical target. See [Optimize coil placement](../../guides/optimize-placement/).
 
 ## Cortical depth
 
@@ -44,7 +71,8 @@ If cuNIBS reports a degenerate placement, move the handle point sideways relativ
 
 | Quantity | Unit |
 | --- | --- |
-| Mesh coordinates, placements, ROI centres and radii, depths | mm |
+| Mesh coordinates, placements, clearances, ROI centres and radii, depths | mm |
+| Handle and tilt angles | degrees |
 | Coil dipole positions | m |
 | Coil dipole moments | A·m² |
 | Current slope `didt` | A/s |
@@ -52,4 +80,4 @@ If cuNIBS reports a degenerate placement, move the handle point sideways relativ
 | Potential `v` | V |
 | Element volumes and focality | m³ (multiply by 10⁶ for cm³) |
 | Conductivity | S/m |
-| Coil-to-head affine `transform` | Translation in mm |
+| Coil pose matrix, `CoilPose.matrix` and `transform` | Translation in mm |

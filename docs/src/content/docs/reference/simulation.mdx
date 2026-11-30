@@ -3,22 +3,47 @@ title: Simulation
 description: Parameters and return values for loading a subject, simulating placements, and recording regions.
 ---
 
-Import `Subject`, `Placement`, and `Coil` from `cunibs`. See [First simulation](../../start/first-simulation/) for a complete example.
+Import `Subject`, `Placement`, `CoilPose`, and `Coil` from `cunibs`. See [First simulation](../../start/first-simulation/) for a complete example.
 
 ## `Placement`
 
 ```python
-Placement(center_mm, handle_mm, distance_mm=4.0)
+Placement(center, handle_deg, *, clearance_mm=4.0, max_tilt_deg=20.0)
 ```
 
-The centre and handle are finite XYZ points in mesh coordinates. The centre is projected onto the scalp. The handle point defines a tangent direction from that projection. An identical centre and handle is rejected at creation. A handle on the projected centre's normal is rejected when cuNIBS computes the placement. See [Coordinates and landmarks](../../inputs/coordinates/).
+A coil site as a clinician places it. `center` is an electrode label of the subject's EEG cap, such as `"C3"`, or an XYZ point in mesh coordinates. `handle_deg` is measured from the midsagittal line: 0 points the handle posteriorly, and a positive angle turns it laterally, away from the midline toward the stimulated hemisphere, so 45 is the usual 45° posterolateral motor placement at both C3 and C4. A midline site, a label ending in `z` such as `Cz` or a point within 5 mm of the midsagittal plane, takes only 0 or 180; place the coil there at any other angle with a [`CoilPose`](#coilpose). The angle needs the subject's LPA and RPA fiducials.
+
+The coil is lowered along the mean scalp normal of the 20 mm disc around the site until its casing is `clearance_mm` from the scalp. It tilts up to `max_tilt_deg` from that normal to sit as low as it can: a flat coil rests on its rim and a bent coil on its wings. `max_tilt_deg=0` holds it along the normal. Placements compare and hash by value. See [Coordinates and landmarks](../../inputs/coordinates/#coil-placement).
+
+## `CoilPose`
+
+```python
+CoilPose(matrix_mm)
+```
+
+A coil pose as a 4 × 4 matrix `[x | y | z | c]`, the layout SimNIBS calls `matsimnibs`. `c` is the coil origin in mm, `y` points along the handle, and `z` points into the head. The rotation must be proper and the last row `[0, 0, 0, 1]`.
+
+| Attribute | Meaning |
+| --- | --- |
+| `matrix` | The read-only 4 × 4 matrix. |
+| `center_mm`, `rotation` | The origin in mm, and the 3 × 3 rotation whose columns are the x, y, and z axes. |
+| `clearance_mm` | Casing-to-scalp distance in mm. `None` on a pose built from a matrix. |
+| `tilt_deg` | Tilt from the scalp normal at the site, in degrees. `None` on a pose built from a matrix. |
+| `site` | The `Placement` a pose was placed at, or `None`. |
+
+`subject.simulate` solves a `CoilPose` as given. A pose you build from a matrix is checked first, and `cunibs.CoilIntersectsHeadWarning`, a `UserWarning`, names any pose whose casing touches or enters the scalp. Poses from `place`, `seat`, and `target` rest on the head and are not checked again.
 
 ## `Subject`
 
 | API | Purpose |
 | --- | --- |
-| `Subject(mesh)` | Create a subject from a `HeadMesh`. |
-| `Subject.from_mesh(mesh_file)` | Load a supported file and create a subject. |
+| `Subject(mesh, *, electrodes=None, fiducials=None)` | Create a subject from a `HeadMesh`. `electrodes` and `fiducials` map labels to points in mm. |
+| `Subject.from_mesh(mesh_file, *, cap=None)` | Load a supported file and create a subject, with the electrodes and fiducials of an EEG cap. For a `.msh`, the cap is `eeg_positions/<cap>.csv` beside it. An `.h5` saved with `eeg_positions` carries its caps. The default cap is `EEG10-10_UI_Jurak_2007`. The subject has no landmarks when the default cap is absent, and a `cap` you name must exist. |
+| `subject.electrodes`, `subject.fiducials` | Label to position in mm. Fiducials are `Nz`, `Iz`, `LPA`, and `RPA`. Empty when the subject has none. |
+| `subject.place(coil, placement)` | The `CoilPose` the coil rests in at a `Placement`, or a list for a sequence. |
+| `subject.seat(coil, pose, clearance_mm=4.0)` | Move a `CoilPose` along its own z axis until the casing is `clearance_mm` from the scalp, keeping its orientation. Accepts a sequence. |
+| `subject.clearance(coil, pose)` | The least casing-to-scalp distance in mm. Negative when the casing is inside the head, by how far it must back out along its own axis. `inf` past 50 mm. Accepts a sequence. |
+| `subject.target(coil, target, ...)` | Search for the pose resting on the scalp that gives the strongest field at a cortical target. See [Placement search](../optimization/#subjecttarget). |
 | `subject.mesh` | Get the mesh in result order. Creates the GPU context on first access. |
 | `subject.element_order`, `subject.node_order` | Map result-order indices to indices in the loaded mesh. |
 | `subject.context` | Access the lazily created GPU solver context for advanced use. |
@@ -48,7 +73,7 @@ def iter_simulate(
 | Parameter | Description |
 | --- | --- |
 | `coil` | Coil model used for all placements. |
-| `placement`, `placements` | One `Placement` for `simulate`, or a sequence of placements for `iter_simulate`. |
+| `placement`, `placements` | One `Placement` or `CoilPose` for `simulate`, or a sequence of them for `iter_simulate`. |
 | `didt` | Finite rate of change of coil current in A/s. |
 | `magnitude`, `vectors`, `potential`, `nodal` | Flags that select which field arrays to retain. |
 | `recovery` | [Field recovery mode](../../concepts/field-recovery/) used for the summary and retained fields. |
@@ -56,7 +81,13 @@ def iter_simulate(
 
 ### Returns
 
-`simulate` returns a [`FieldResult`](../results-and-metrics/). `iter_simulate` yields one `FieldResult` per placement in input order. For long sweeps, `subject.prepare_sweep(coil, size=128)` can precompute an initial-guess basis. See [placement sweeps](../methods-and-reproducibility/#placement-sweeps) for the time and memory trade-offs.
+`simulate` returns a [`FieldResult`](../results-and-metrics/). `iter_simulate` yields one `FieldResult` per placement in input order. `result.placement` is the request, and `result.pose` is the `CoilPose` solved. For long sweeps, `subject.prepare_sweep(coil, size=128)` can precompute an initial-guess basis. See [placement sweeps](../methods-and-reproducibility/#placement-sweeps) for the time and memory trade-offs.
+
+## `cunibs.placement`
+
+`scalp_normal_poses(subject, centers_mm, handles_mm, distance_mm=4.0)` returns one `CoilPose` per centre, for comparisons with tools that place coils this way, such as SimNIBS. The coil's z axis is the inward normal of the scalp triangle nearest the centre, its origin sits `distance_mm` out along the outward normal, and its y axis points toward the handle point. The origin keeps the distance, not the casing, so `simulate` warns if a casing reaches into the scalp.
+
+The submodules hold the pieces `place`, `seat`, `clearance`, and `target` are built from: `placement.contact` (contact maps and the exact casing clearance), `placement.rest` (the rest pose over a site), `placement.clearance` (a posed coil's clearance), and `placement.search` (the targeted search).
 
 ## Regional measurements
 
