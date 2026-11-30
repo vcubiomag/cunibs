@@ -7,8 +7,9 @@ library what a draw costs without reuse: assemble the stiffness matrix at the dr
 build its hierarchy and RHS operator, then solve, reconstruct and recover the field.
 
 SimNIBS has no conductivity-sampling mode, so its draw is a full rebuild and solve, as timed by
-``simnibs_timing``. The hierarchy is built once at nominal conductivity; the number of draws that
-needed one of their own is counted, next to the largest conductivity contrast within a draw.
+``simnibs_timing``. The hierarchy is built once at the prior's mean conductivities; the number of
+draws that needed one of their own is counted, next to the largest conductivity contrast within a
+draw.
 """
 
 from __future__ import annotations
@@ -66,7 +67,6 @@ def _naive_draw(subject, coil, placement, operator, tags):
 
 
 def run(ctx: _run.Context) -> dict:
-    import cupy as cp
 
     from cunibs import Coil
     from cunibs.adm import resolve_target
@@ -75,7 +75,6 @@ def run(ctx: _run.Context) -> dict:
         ConductivityUQConfig,
         build_conductivity_uq_precompute,
         run_conductivity_uq,
-        sample_conductivities,
     )
 
     sid, path, subject = _data.reference(ctx)
@@ -83,17 +82,19 @@ def run(ctx: _run.Context) -> dict:
     (placement,) = _data.placements(subject, path, labels=("C3",))
     roi = resolve_target(subject, _objective.cortical_target(subject, placement))
     operator = ensure_recovery(subject.context, "harmonic")
-    tags = tuple(int(t) for t in np.unique(subject.mesh.tet_tags))
+    mesh_tags = np.unique(subject.mesh.tet_tags).tolist()
+    tags = ConductivityUQConfig(n_samples=1).draw(mesh_tags).tags
     precompute_ms, pre = _measure.once(
         lambda: build_conductivity_uq_precompute(subject.context, tags)
     )
 
     def ensemble(config):
         run_conductivity_uq(
-            subject.context, pre, coil, placement, config,
+            subject.context, pre, coil, placement, config.draw(mesh_tags),
             didt=_data.DIDT, record_rois={"roi": roi}, recovery=operator,
         )  # fmt: skip
 
+    # Also builds the hierarchy at the prior's mean, which every later ensemble reuses.
     ensemble(ConductivityUQConfig(n_samples=8, seed=1))
     rebuilds = set()
     # The library does not report fallbacks; this hook on our own precompute is where a draw
@@ -111,16 +112,14 @@ def run(ctx: _run.Context) -> dict:
             _measure.timed(lambda c=config: ensemble(c), 2 if ctx.quick else REPEATS, warmup=0)
         )
         ms = wall["median"]
-        sigmas = cp.asnumpy(sample_conductivities(config, pre.perturbed_tags))
+        sigmas = config.draw(mesh_tags).sigma
         sweep.append({"n": n, "wall_s": ms / 1e3, "ms_per_draw": ms / n, "wall_ms": wall})
         contrast.append(float((sigmas.max(axis=1) / sigmas.min(axis=1)).max()))
         print(f"{n:>5} draws: {ms / n:.2f} ms/draw", flush=True)
     per_draw_ms = min(s["ms_per_draw"] for s in sweep)
-    nominal = cp.asnumpy(pre.nominal_sigma)
+    center = ConductivityUQConfig(n_samples=1).draw(mesh_tags).center
 
-    draws = cp.asnumpy(
-        sample_conductivities(ConductivityUQConfig(NAIVE_DRAWS + 1, seed=2), pre.perturbed_tags)
-    )
+    draws = ConductivityUQConfig(n_samples=NAIVE_DRAWS + 1, seed=2).draw(mesh_tags).sigma
     naive_draw = _naive_draw(subject, coil, placement, operator, pre.perturbed_tags)
     naive_draw(draws[0])
     naive = [
@@ -137,7 +136,7 @@ def run(ctx: _run.Context) -> dict:
         "naive_ms_per_draw": _measure.stats(naive),
         "speedup_vs_naive": float(np.median(naive)) / per_draw_ms,
         "hierarchy_rebuilds": {"n": len(rebuilds), "draws": sum(s["n"] for s in sweep)},
-        "contrast": {"nominal": float(nominal.max() / nominal.min()), "max": max(contrast)},
+        "contrast": {"center": float(center.max() / center.min()), "max": max(contrast)},
     }
 
     timing = ctx.latest("simnibs_timing")

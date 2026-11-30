@@ -347,23 +347,26 @@ def test_uq_moments_and_per_draw_arrays_describe_the_recovered_field(
     fresh_subject, patch_mesh, d70_coil, patch_placement
 ):
     """Every statistic in the UQ loop has to read one field, not a mix of two."""
-    from cunibs import ConductivityUQConfig
+    from cunibs import ConductivityUQConfig, uq
 
     subject = fresh_subject(patch_mesh)
-    config = ConductivityUQConfig(n_samples=8, tissue_cov={2: 0.1}, seed=0)
+    config = ConductivityUQConfig(uq.Prior({2: uq.Uniform(0.25, 0.30)}), n_samples=8)
+    kw = {"moments": True, "percentiles": (100,)}
     raw = subject.simulate_conductivity_uq(
-        d70_coil, patch_placement, config, 1e6, moments=True, recovery="raw"
+        d70_coil, patch_placement, config, 1e6, recovery="raw", **kw
     )
     spr = subject.simulate_conductivity_uq(
-        d70_coil, patch_placement, config, 1e6, moments=True, recovery="spr_global"
+        d70_coil, patch_placement, config, 1e6, recovery="spr_global", **kw
     )
     assert raw.recovery == "raw"
     assert spr.recovery == "spr_global"
     # The moment field and the per-draw peaks are separate reductions over the same array, so
     # if only one had been switched they would disagree about which field they describe.
-    assert spr.peak_mean_magnE() < raw.peak_mean_magnE()
-    assert spr.peak_samples.max() < raw.peak_samples.max()
-    np.testing.assert_allclose(spr.peak_mean_magnE(), spr.peak_samples.mean(), rtol=0.15)
+    assert spr.mean_field["peak_magnE"] < raw.mean_field["peak_magnE"]
+    assert spr.percentile_samples["p100"].max() < raw.percentile_samples["p100"].max()
+    np.testing.assert_allclose(
+        spr.mean_field["peak_magnE"], spr.percentile_samples["p100"].mean(), rtol=0.15
+    )
 
 
 def test_tissue_slots_split_each_node_by_tissue(cp, two_tissue_cube_mesh):
@@ -1053,22 +1056,23 @@ def test_uq_matches_the_deterministic_field_for_every_mode(
     harmonic operator consumes the nodal potential rather than the per-element field, so it
     needs its own branch in the sampling loop.
     """
-    from cunibs import ConductivityUQConfig
+    from cunibs import uq
+    from cunibs.fem.assembly import TISSUE_CONDUCTIVITY
 
     subject = fresh_subject(patch_mesh)
-    # perturbed_tags has to be pinned as well as the CoV: cov_for falls back to the default
-    # table for any tissue tissue_cov does not name, so leaving it open would perturb the rest
-    # of the head and the single draw would not be the nominal one.
-    config = ConductivityUQConfig(n_samples=1, tissue_cov={2: 0.0}, perturbed_tags=(2,), seed=0)
-    uq = subject.simulate_conductivity_uq(
-        d70_coil, patch_placement, config, 1e6, moments=True, recovery=mode
+    draws = uq.ConductivityDraws({2: [TISSUE_CONDUCTIVITY[2]]})
+    result = subject.simulate_conductivity_uq(
+        d70_coil, patch_placement, draws, 1e6, moments=True, recovery=mode
     )
     deterministic = subject.simulate(
         d70_coil, patch_placement, 1e6, magnitude=True, recovery=mode
     )
-    assert uq.recovery == mode
+    assert result.recovery == mode
     np.testing.assert_allclose(
-        uq.mean_magnE, deterministic.magnE, rtol=2e-3, atol=1e-4 * deterministic.peak_magnE()
+        result.mean_magnE,
+        deterministic.magnE,
+        rtol=2e-3,
+        atol=1e-4 * deterministic.peak_magnE(),
     )
 
 

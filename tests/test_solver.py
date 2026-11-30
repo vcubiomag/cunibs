@@ -373,16 +373,17 @@ def test_solver_bindings_reject_dtype_inside_list_arg(cp):
     nanobind's list caster forwards the flags unchanged, so one wrong-dtype entry in the
     per-placement list is rejected rather than silently converted.
     """
-    from cunibs.solver import accumulate_moments_block
+    from cunibs.solver import roi_means
 
     stream = cp.cuda.get_current_stream().ptr
     n = 6
-    sum_e = cp.zeros(n, dtype=cp.float64)
-    sumsq_e = cp.zeros(n, dtype=cp.float64)
     good = cp.zeros(n, dtype=cp.float32)
+    ptr = cp.asarray([0, n], dtype=cp.int32)
+    elem = cp.arange(n, dtype=cp.int32)
+    weight = cp.full(n, 1.0 / n)
 
     with pytest.raises(TypeError):
-        accumulate_moments_block([good, good.astype(cp.float64)], sum_e, sumsq_e, stream)
+        roi_means([good, good.astype(cp.float64)], ptr, elem, weight, cp.empty((2, 1)), stream)
 
 
 @pytest.mark.realmesh

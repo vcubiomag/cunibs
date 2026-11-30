@@ -23,6 +23,7 @@ from cunibs import (
     ResolvedTarget,
     Subject,
     resolve_target,
+    uq,
 )
 from cunibs._memory import build_arena, release_scratch, scratch_pool, unpooled
 from cunibs._transfer import _SLOT_BYTES, AsyncCopier
@@ -88,7 +89,7 @@ def test_free_drops_and_rebuilds_context(fresh_subject, cube_mesh, synthetic_coi
 def test_free_clears_uq_precompute(fresh_subject, two_tissue_cube_mesh, synthetic_coil):
     subj = fresh_subject(two_tissue_cube_mesh)
     subj.simulate_conductivity_uq(
-        synthetic_coil, PLACEMENT, config=ConductivityUQConfig(n_samples=8, seed=0)
+        synthetic_coil, PLACEMENT, ConductivityUQConfig(uq.SATURNINO_2019.only(2, 3), 8)
     )
     assert subj._conductivity_uq_pre
 
@@ -491,21 +492,23 @@ def test_uq_on_a_mesh_with_no_gray_matter_skips_its_scalars(
     config = ConductivityUQConfig(n_samples=9, seed=0)
     with Subject(no_gray_matter) as subj:
         roi = subj.roi(_white_matter_point(no_gray_matter), 4.0, "white_matter")
-        uq = subj.simulate_conductivity_uq(
-            d70_coil, patch_placement, config, 1e6, moments=True, record_rois={"a": roi}
-        )
-    assert uq.summary is None
-    assert uq.peak_samples is None
-    assert np.isfinite(uq.mean_magnE).all()
-    assert uq.roi_samples["a"].shape == (9,)
-    assert set(uq.tissue_sensitivity("a")) == set(uq.perturbed_tags)
-    with pytest.raises(ValueError, match="no gray matter"):
-        uq.tissue_sensitivity("peak")
-    uq.save(tmp_path / "u.h5")
+        with pytest.warns(UserWarning, match=r"Skipping tissues \[2\]"):
+            result = subj.simulate_conductivity_uq(
+                d70_coil, patch_placement, config, 1e6, moments=True, record_rois={"a": roi}
+            )
+    assert result.mean_field is None
+    assert result.percentile_samples == {}
+    assert result.focality_samples is None and result.center_of_gravity_samples is None
+    assert np.isfinite(result.mean_magnE).all()
+    assert result.roi_samples["a"].shape == (9,)
+    assert set(result.sobol("a")) == set(result.perturbed_tags)
+    with pytest.raises(ValueError, match=r"records \['a'\]"):
+        result.describe("p99.9")
+    result.save(tmp_path / "u.h5")
     loaded = ConductivityUQResult.load(tmp_path / "u.h5")
-    assert loaded.summary is None
-    assert loaded.peak_samples is None
-    np.testing.assert_array_equal(loaded.mean_magnE, uq.mean_magnE)
+    assert loaded.mean_field is None
+    assert loaded.focality_samples is None
+    np.testing.assert_array_equal(loaded.mean_magnE, result.mean_magnE)
 
 
 @pytest.mark.realmesh
@@ -514,17 +517,25 @@ def test_uq_skips_a_named_tissue_the_mesh_does_not_hold(
 ):
     absent = next(t for t in (6, 7, 8, 9, 10) if t not in patch_mesh.tet_tags)
     subj = fresh_subject(patch_mesh)
-    with_absent = ConductivityUQConfig(n_samples=4, seed=0, tissue_cov={2: 0.2, absent: 0.1})
+    gray = uq.Prior({2: uq.Uniform(0.15, 0.4)})
+    with_absent = ConductivityUQConfig(
+        gray.replace(**{_label(absent): uq.Uniform(0.1, 0.2)}), 4
+    )
     with pytest.warns(UserWarning, match="Skipping tissues"):
         skipped = subj.simulate_conductivity_uq(d70_coil, patch_placement, with_absent, 1e6)
     alone = subj.simulate_conductivity_uq(
-        d70_coil,
-        patch_placement,
-        ConductivityUQConfig(n_samples=4, seed=0, tissue_cov={2: 0.2}),
-        1e6,
+        d70_coil, patch_placement, ConductivityUQConfig(gray, 4), 1e6
     )
     assert skipped.perturbed_tags == (2,)
-    np.testing.assert_array_equal(skipped.peak_samples, alone.peak_samples)
+    np.testing.assert_array_equal(
+        skipped.percentile_samples["p99.9"], alone.percentile_samples["p99.9"]
+    )
+
+
+def _label(tag):
+    from cunibs.mesh import VOLUME_KEY_TO_LABEL
+
+    return VOLUME_KEY_TO_LABEL[tag]
 
 
 def _fails_once_holding(cp, size):

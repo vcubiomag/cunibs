@@ -17,7 +17,7 @@ from cunibs.mesh import HeadMesh, MeshReport, load_mesh, validate_mesh
 from cunibs.placement import CoilIntersectsHeadWarning, CoilPose, Placement
 from cunibs.placement.targeted import TargetedPlacement
 from cunibs.simulation import FieldResult, Subject
-from cunibs.uq import ConductivityUQConfig, ConductivityUQResult, ConductivityUQSummary
+from cunibs.uq import ConductivityUQConfig, ConductivityUQResult
 
 __version__ = version("cunibs")
 
@@ -28,7 +28,6 @@ __all__ = [
     "CoilPose",
     "ConductivityUQConfig",
     "ConductivityUQResult",
-    "ConductivityUQSummary",
     "FieldResult",
     "HeadMesh",
     "MeshReport",

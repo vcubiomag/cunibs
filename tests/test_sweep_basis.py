@@ -61,15 +61,17 @@ def test_a_basis_does_not_seed_or_stamp_a_conductivity_run(
     fresh_subject, two_tissue_cube_mesh, synthetic_coil, cube_pose
 ):
     """Draws have their own warm start, so a forward basis must neither move them nor be recorded."""
-    from cunibs import ConductivityUQConfig
+    from cunibs import ConductivityUQConfig, uq
 
     placement = cube_pose([50, 50, 100], [50, 100, 100])
-    config = ConductivityUQConfig(n_samples=4, seed=0)
+    config = ConductivityUQConfig(uq.SATURNINO_2019.only(2, 3), n_samples=4)
     subject = fresh_subject(two_tissue_cube_mesh)
     before = subject.simulate_conductivity_uq(synthetic_coil, placement, config, DIDT)
     subject.prepare_sweep(synthetic_coil, size=4)
     after = subject.simulate_conductivity_uq(synthetic_coil, placement, config, DIDT)
-    np.testing.assert_array_equal(after.peak_samples, before.peak_samples)
+    np.testing.assert_array_equal(
+        after.percentile_samples["p99.9"], before.percentile_samples["p99.9"]
+    )
     assert after.provenance["sweep_basis_size"] is None
 
 

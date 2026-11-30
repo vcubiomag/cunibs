@@ -274,12 +274,12 @@ def test_patch_field_result_roundtrip(tmp_path, patch_subject, patch_placement, 
 @pytest.mark.realmesh
 def test_patch_uq_multi_tissue(patch_subject, patch_placement, d70_coil):
     """Conductivity UQ across three real tissues produces finite, non-trivial local variance."""
-    from cunibs import ConductivityUQConfig
+    from cunibs import ConductivityUQConfig, uq
 
     r = patch_subject.simulate_conductivity_uq(
         d70_coil,
         patch_placement,
-        ConductivityUQConfig(n_samples=64, perturbed_tags=(1, 2, 3), seed=0),
+        ConductivityUQConfig(uq.SATURNINO_2019.only(1, 2, 3), n_samples=64),
         1e6,
         moments=True,
     )

@@ -371,43 +371,37 @@ def test_node_weight_is_linear_in_values(cp, dev, stream):
     np.testing.assert_allclose(b, 3.0 * a, rtol=1e-12)
 
 
-def test_accumulate_moments_adds_to_the_running_sums(cp, stream):
+def test_accumulate_moments_adds_to_the_running_sums(cp, accumulate_moments):
     """sum_e += |E| and sumsq_e += |E|²: it accumulates, it does not overwrite."""
-    from cunibs.solver import accumulate_moments_block
-
     rng = np.random.default_rng(5)
     draws = rng.random((6, N_TET)).astype(np.float32) + 0.1
     sum_e = cp.zeros(N_TET, dtype=cp.float64)
     sumsq_e = cp.zeros(N_TET, dtype=cp.float64)
     for magn in draws:
-        accumulate_moments_block([cp.asarray(magn)], sum_e, sumsq_e, stream)
+        accumulate_moments([cp.asarray(magn)], sum_e, sumsq_e)
 
     ref = draws.astype(np.float64)
     np.testing.assert_allclose(cp.asnumpy(sum_e), ref.sum(axis=0), rtol=1e-12)
     np.testing.assert_allclose(cp.asnumpy(sumsq_e), (ref**2).sum(axis=0), rtol=1e-12)
 
 
-def test_accumulate_moments_respects_a_nonzero_starting_value(cp, stream):
-    from cunibs.solver import accumulate_moments_block
-
+def test_accumulate_moments_respects_a_nonzero_starting_value(cp, accumulate_moments):
     magn = cp.full(N_TET, 2.0, dtype=cp.float32)
     sum_e = cp.full(N_TET, 10.0, dtype=cp.float64)
     sumsq_e = cp.full(N_TET, 100.0, dtype=cp.float64)
-    accumulate_moments_block([magn], sum_e, sumsq_e, stream)
+    accumulate_moments([magn], sum_e, sumsq_e)
     np.testing.assert_allclose(cp.asnumpy(sum_e), 12.0)
     np.testing.assert_allclose(cp.asnumpy(sumsq_e), 104.0)
 
 
-def test_accumulate_moments_recovers_mean_and_variance(cp, stream):
+def test_accumulate_moments_recovers_mean_and_variance(cp, accumulate_moments):
     """The moments must reproduce the ensemble mean and variance the UQ path derives."""
-    from cunibs.solver import accumulate_moments_block
-
     rng = np.random.default_rng(6)
     draws = rng.random((64, N_TET)).astype(np.float32) + 0.5
     sum_e = cp.zeros(N_TET, dtype=cp.float64)
     sumsq_e = cp.zeros(N_TET, dtype=cp.float64)
     for magn in draws:
-        accumulate_moments_block([cp.asarray(magn)], sum_e, sumsq_e, stream)
+        accumulate_moments([cp.asarray(magn)], sum_e, sumsq_e)
 
     n = draws.shape[0]
     mean = cp.asnumpy(sum_e) / n

@@ -1203,35 +1203,6 @@ NB_MODULE(_solver_ext, m) {
         "transposed (k_i, n); every entry summed in an order set by n alone. With upper, only "
         "a <= b is summed and mirrored.");
 
-    m.def(
-        "accumulate_moments_block",
-        [](const std::vector<In<f32_1d>>& magn, const f64_1d& sum_e, const f64_1d& sumsq_e,
-           Stream stream) {
-            const int k = block_width(magn.size(), "accumulate_moments_block: bad sizes");
-            const std::size_t n = sum_e.shape(0);
-            require(sumsq_e.shape(0) == n, "accumulate_moments_block: bad sizes");
-            const auto ptrs = pack<const float*>(magn, k, n, "accumulate_moments_block: bad sizes");
-            launch_accumulate_moments_block(ptrs.data(), k, sum_e.data(), sumsq_e.data(), narrow(n),
-                                            stream);
-        },
-        native_call, dev("magn"), dev("sum_e"), dev("sumsq_e"), nb::arg("stream"),
-        "Streaming |E| moments for up to 8 draws, folded in the order given: sum_e += magn and "
-        "sumsq_e += magn^2, in place.");
-
-    m.def(
-        "row_dot",
-        [](const In<f64_2d>& a, const In<f64_2d>& s, const f64_2d& out, Stream stream) {
-            const std::size_t n = a.shape(0);
-            const std::size_t p = a.shape(1);
-            const std::size_t k = s.shape(0);
-            require(s.shape(1) == p && out.shape(0) == n && out.shape(1) == k,
-                    "row_dot: a must be (n, p), s (k, p) and out (n, k)");
-            launch_row_dot(a.data(), s.data(), out.data(), narrow(n), narrow(p), narrow(k), stream);
-        },
-        native_call, dev("a"), dev("s"), dev("out"), nb::arg("stream"),
-        "out = a @ s.T for a tall, narrow a, each entry summed in term order. A column's result "
-        "does not depend on k.");
-
     m.def("sweep_seed_work_size", &sweep_seed_work_size, nb::arg("n"), nb::arg("m"), nb::arg("k"),
           "Doubles of scratch sweep_seed needs for an (n, m) basis and k columns.");
 

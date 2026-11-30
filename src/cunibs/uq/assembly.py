@@ -7,7 +7,8 @@ apply every draw's operator from those parts, with no draw's matrix ever assembl
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 
 import cupy as cp
 import numpy as np
@@ -37,21 +38,28 @@ from cunibs.solver import AffineTerms, NativeVCycle
 class ConductivityUQPrecompute:
     """Reusable state for conductivity UQ on one mesh, amortised across placements/samples.
 
-    The nominal operator is the forward one, so the precompute solves on the forward solver: its
-    matrix, hierarchy and buffers. What it adds is the draws' operator ``A(sigma)`` as ``terms``,
-    an affine operator on that solver, so a block of draws is solved without any draw's matrix
-    being assembled.
+    The precompute solves on the forward solver: its ordering, pattern and buffers. What it adds is
+    the draws' operator ``A(sigma)`` as ``terms``, an affine operator on that solver, so a block of
+    draws is solved without any draw's matrix being assembled, and a hierarchy built at the
+    ensemble's centre (:attr:`~cunibs.uq.ConductivityDraws.center`), which every draw is
+    preconditioned with.
     """
 
     perturbed_tags: tuple[int, ...]
-    solver: GroundedSolver  # the forward solver, whose ordering and hierarchy every draw uses
+    solver: GroundedSolver  # the forward solver, whose ordering and pattern every draw uses
     terms: AffineTerms  # the parts of A(sigma) on solver.pcg, base first when there is one
     tolerance: float
     max_iters: int
-    nominal_sigma: cp.ndarray  # (n_perturbed,) f64
-    affine_has_base: (
-        bool  # whether terms lead with the fixed base, absent when all are perturbed
-    )
+    affine_has_base: bool  # whether terms lead with the fixed base, absent when all vary
+    # Per tetrahedron, for the right-hand sides: the part it belongs to (the index of its tissue in
+    # perturbed_tags, or P for the fixed base) and -volume x conductivity, with conductivity one in
+    # a varying tissue.
+    tet_part: cp.ndarray  # (n_tet,) int8
+    neg_vc: cp.ndarray  # (n_tet,) float32
+    # The last ensemble centre and its hierarchy, so the placements of one sweep build it once.
+    _center: bytes | None = field(default=None, init=False, repr=False)
+    _center_precond: NativeVCycle | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     @property
     def idx(self) -> cp.ndarray:
@@ -91,12 +99,26 @@ class ConductivityUQPrecompute:
         )
         return out
 
-    def preconditioner_for(self, sigma: npt.ArrayLike) -> NativeVCycle:
-        """Build a throwaway V-cycle matched to one draw's conductivities.
+    def preconditioner_at_center(self, center: npt.NDArray[np.float64]) -> NativeVCycle:
+        """The V-cycle every draw of an ensemble centred at ``center`` is preconditioned with.
 
-        Only for a draw the nominal-σ preconditioner fails to converge. The result is not
-        cached: draws are i.i.d. around nominal, so an extreme draw's hierarchy is no better a
-        default for the next draw than the nominal one.
+        The centre is :attr:`~cunibs.uq.ConductivityDraws.center`, which can sit far from the
+        nominal conductivities the forward hierarchy was built at. The last one is kept.
+        """
+        key = np.ascontiguousarray(center, dtype=np.float64).tobytes()
+        with self._lock:
+            if self._center != key:
+                self._center_precond = None
+                self._center_precond = self.preconditioner_for(center)
+                self._center = key
+            assert self._center_precond is not None
+            return self._center_precond
+
+    def preconditioner_for(self, sigma: npt.ArrayLike) -> NativeVCycle:
+        """Build a V-cycle matched to one conductivity vector.
+
+        A draw the shared preconditioner fails to converge gets one of its own, which is not
+        cached: an extreme draw's hierarchy is no better a default for the next draw.
         """
         with build_arena():
             pattern = self.solver.matrix(values=False)
@@ -148,16 +170,15 @@ def build_conductivity_uq_precompute(
     """Assemble the per-tissue stiffness components as affine terms on the forward solver."""
     solver = ctx.solver
     stream = cp.cuda.get_current_stream().ptr
-    with build_arena() as arena:
+    with build_arena():
         parts, nominal_direct = _reduced_parts(ctx, perturbed_tags)
         # Row 0 is the base, so the parts handed to the solver are one contiguous block either
         # way.
         base_data, tissue_data = parts[0], parts[1:]
 
-        with arena.resident():
-            nominal_sigma = cp.asarray(
-                [TISSUE_CONDUCTIVITY[t] for t in perturbed_tags], dtype=cp.float64
-            )
+        nominal_sigma = cp.asarray(
+            [TISSUE_CONDUCTIVITY[t] for t in perturbed_tags], dtype=cp.float64
+        )
 
         # Correctness gate: the linear model must reproduce the nominal direct assembly exactly.
         recon = base_data + nominal_sigma @ tissue_data
@@ -171,12 +192,18 @@ def build_conductivity_uq_precompute(
         has_base = bool(cp.any(base_data))
         terms = AffineTerms(solver.pcg, parts if has_base else tissue_data, stream)
 
+    lut = cp.full(max(TISSUE_CONDUCTIVITY) + 1, len(perturbed_tags), dtype=cp.int8)
+    lut[cp.asarray(perturbed_tags)] = cp.arange(len(perturbed_tags), dtype=cp.int8)
+    tet_part = lut[ctx.tet_tags]
+    cond = conductivity_per_tet(ctx.tet_tags).astype(cp.float32)
+    cond[tet_part < len(perturbed_tags)] = 1.0
     return ConductivityUQPrecompute(
         perturbed_tags=perturbed_tags,
         solver=solver,
         terms=terms,
         tolerance=DEFAULT_TOLERANCE,
         max_iters=DEFAULT_MAX_ITERS,
-        nominal_sigma=nominal_sigma,
         affine_has_base=has_base,
+        tet_part=tet_part,
+        neg_vc=cp.ascontiguousarray(-(ctx.vols * cond)),
     )

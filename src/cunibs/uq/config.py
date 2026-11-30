@@ -1,171 +1,234 @@
-"""Configuration and conductivity sampling for Monte Carlo conductivity UQ."""
+"""Conductivity draws for Monte Carlo conductivity UQ, from a prior or supplied directly."""
 
 from __future__ import annotations
 
-import math
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, get_args
 
 import cupy as cp
+import numpy as np
+import numpy.typing as npt
 
-from cunibs.fem.assembly import TISSUE_CONDUCTIVITY
-from cunibs.metrics import region_tag
+from cunibs.uq.prior import SATURNINO_2019, Prior, as_tissue_tag
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
 
-    from cunibs.mesh import TissueLabel
+    from cunibs.uq.prior import TissueMapping
 
-type Distribution = Literal["lognormal", "normal"]
-
-# Illustrative lognormal coefficients of variation for conductivity sensitivity analyses.
-# Override via ConductivityUQConfig.tissue_cov for a study-specific uncertainty model.
-DEFAULT_TISSUE_COV: dict[int, float] = {
-    1: 0.15,  # white matter
-    2: 0.15,  # gray matter
-    3: 0.05,  # CSF
-    4: 0.35,  # average bone
-    5: 0.20,  # scalp
-    6: 0.20,  # eye balls
-    7: 0.35,  # compact bone
-    8: 0.35,  # spongy bone
-    9: 0.15,  # blood
-    10: 0.20,  # muscle
-}
+type Design = Literal["random", "saltelli"]
 
 
-def _as_tag(key: int | TissueLabel, what: str) -> int:
-    """A tissue named by its volume tag or its label, as the tag."""
-    tag = region_tag(key) if isinstance(key, str) else int(key)
-    if tag not in TISSUE_CONDUCTIVITY:
-        raise ValueError(
-            f"{what} names tissue {key!r}, which has no built-in conductivity; use one of the "
-            f"tags {sorted(TISSUE_CONDUCTIVITY)} or their tissue labels."
-        )
-    return tag
+def _check_count(name: str, value: int, minimum: int) -> int:
+    if isinstance(value, bool) or int(value) != value or value < minimum:
+        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}.")
+    return int(value)
 
 
 @dataclass(frozen=True, init=False)
 class ConductivityUQConfig:
-    """Monte Carlo conductivity-uncertainty settings.
+    """How a conductivity Monte Carlo draws its conductivities.
 
-    Each perturbed tissue's conductivity is an independent random variable with the given
-    coefficient of variation. The lognormal model keeps σ strictly positive and is parameterised
-    so its mean equals the nominal ``TISSUE_CONDUCTIVITY`` value.
+    ``prior`` names the tissues that vary and their distributions; every other tissue keeps its
+    nominal conductivity. The default is :data:`~cunibs.uq.SATURNINO_2019`.
 
-    Tissues are named by volume tag or by label (``"gray_matter"``), and are stored as tags. The
-    perturbed set is ``perturbed_tags`` when given, otherwise the tissues ``tissue_cov`` names,
-    otherwise every tissue in the mesh. A perturbed tissue ``tissue_cov`` does not name takes its
-    CoV from ``DEFAULT_TISSUE_COV``.
+    ``design="random"`` solves ``n_samples`` independent draws. ``design="saltelli"`` solves
+    ``n_samples * (P + 2)`` draws for ``P`` varying tissues in the layout of Saltelli et al. (2010),
+    which :meth:`~cunibs.uq.ConductivityUQResult.sobol` needs for total-order indices.
 
-    The AMG preconditioner is built once at the nominal (ensemble-centre) σ and reused for the
-    whole run. The samples are i.i.d. about that centre, and the converged field is the same for
-    any preconditioner (only the iteration count changes). A draw that fails to reach tolerance
-    against it retries against a preconditioner rebuilt for that draw, so accuracy never depends
-    on the preconditioner tracking the sample.
+    Each tissue draws from its own random stream, seeded by ``seed`` and its tag, so draw ``k`` of a
+    tissue is the same on every subject and placement, whichever other tissues vary.
     """
 
-    n_samples: int = 500
-    seed: int = 0
-    tissue_cov: dict[int, float] = field(default_factory=dict, hash=False)
-    perturbed_tags: tuple[int, ...] | None = None
-    distribution: Distribution = "lognormal"
+    prior: Prior
+    n_samples: int
+    seed: int
+    design: Design
 
     def __init__(
         self,
+        prior: Prior = SATURNINO_2019,
         n_samples: int = 500,
         seed: int = 0,
-        tissue_cov: Mapping[int | TissueLabel, float] | None = None,
-        perturbed_tags: Iterable[int | TissueLabel] | None = None,
-        distribution: Distribution = "lognormal",
+        design: Design = "random",
     ) -> None:
-        if isinstance(n_samples, bool) or int(n_samples) != n_samples or n_samples < 1:
-            raise ValueError(f"n_samples must be a positive integer, got {n_samples!r}.")
-        if isinstance(seed, bool) or int(seed) != seed or seed < 0:
-            raise ValueError(f"seed must be a non-negative integer, got {seed!r}.")
-        if distribution not in get_args(Distribution.__value__):
+        if not isinstance(prior, Prior):
+            raise TypeError(f"prior must be a uq.Prior, got {type(prior).__name__}.")
+        n = _check_count("n_samples", n_samples, 1)
+        if design not in get_args(Design.__value__):
             raise ValueError(
-                f"distribution must be one of {get_args(Distribution.__value__)}, got "
-                f"{distribution!r}."
+                f"design must be one of {get_args(Design.__value__)}, got {design!r}."
             )
-        covs: dict[int, float] = {}
-        for key, value in (tissue_cov or {}).items():
-            tag = _as_tag(key, "tissue_cov")
-            if tag in covs:
-                raise ValueError(f"tissue_cov names tissue {tag} twice.")
-            cov = float(value)
-            if not (math.isfinite(cov) and cov >= 0.0):
-                raise ValueError(f"tissue_cov[{key!r}] must be finite and >= 0, got {value!r}.")
-            covs[tag] = cov
-        tags: tuple[int, ...] | None = None
-        if perturbed_tags is not None:
-            tags = tuple(_as_tag(t, "perturbed_tags") for t in perturbed_tags)
-            if not tags:
-                raise ValueError("perturbed_tags must name at least one tissue.")
-            if len(set(tags)) != len(tags):
-                raise ValueError(f"perturbed_tags names a tissue twice: {tags}.")
-            # A CoV for a tissue that is held fixed would be silently ignored.
-            unused = sorted(set(covs) - set(tags))
-            if unused:
-                raise ValueError(
-                    f"tissue_cov sets a CoV for tissues {unused} that perturbed_tags {tags} holds "
-                    "fixed. Add them to perturbed_tags or drop them from tissue_cov."
-                )
-        object.__setattr__(self, "n_samples", int(n_samples))
-        object.__setattr__(self, "seed", int(seed))
-        object.__setattr__(self, "tissue_cov", covs)
-        object.__setattr__(self, "perturbed_tags", tags)
-        object.__setattr__(self, "distribution", distribution)
+        if design == "saltelli" and n < 2:
+            raise ValueError("The Saltelli design needs n_samples >= 2.")
+        object.__setattr__(self, "prior", prior)
+        object.__setattr__(self, "n_samples", n)
+        object.__setattr__(self, "seed", _check_count("seed", seed, 0))
+        object.__setattr__(self, "design", design)
 
-    def cov_for(self, tag: int) -> float:
-        """Resolve the CoV for a tissue: explicit override, then the default table."""
-        if tag in self.tissue_cov:
-            return self.tissue_cov[tag]
-        return DEFAULT_TISSUE_COV[tag]
+    def draw(self, mesh_tags: Iterable[int]) -> ConductivityDraws:
+        """The conductivities this configuration solves on a mesh holding ``mesh_tags``.
 
-    def tags_for(self, mesh_tags: Iterable[int]) -> tuple[int, ...]:
-        """The tissues this configuration perturbs on a mesh holding ``mesh_tags``, sorted.
-
-        A named tissue the mesh does not hold is skipped with a warning, since its draws would
-        change nothing while still being reported. Naming only such tissues raises.
+        A tissue of the prior that the mesh does not hold is skipped with a warning, since its
+        draws would change nothing. A prior naming none of the mesh's tissues raises.
         """
         present = {int(t) for t in mesh_tags}
-        if self.perturbed_tags is not None:
-            tags = set(self.perturbed_tags)
-        elif self.tissue_cov:
-            tags = set(self.tissue_cov)
-        else:
-            tags = present
-        missing = sorted(tags - present)
-        if missing and not tags & present:
+        missing = sorted(set(self.prior) - present)
+        tags = tuple(t for t in self.prior if t in present)
+        if not tags:
             raise ValueError(
-                f"tissues {missing} are named for perturbation but the mesh holds none of their "
-                f"elements (it holds {sorted(present)})."
+                f"The prior varies tissues {sorted(self.prior)} but the mesh holds none of them "
+                f"(it holds {sorted(present)})."
             )
         if missing:
             warnings.warn(
-                f"Skipping tissues {missing}: they are named for perturbation but the mesh holds "
-                f"none of their elements (it holds {sorted(present)}).",
+                f"Skipping tissues {missing}: the prior varies them but the mesh holds none of "
+                f"their elements (it holds {sorted(present)}).",
                 stacklevel=2,
             )
-        return tuple(sorted(tags & present))
+        a = self._quantiles(tags, 0)
+        if self.design == "saltelli":
+            b = self._quantiles(tags, 1)
+            blocks = [a, b]
+            for j in range(len(tags)):
+                ab = a.copy()
+                ab[:, j] = b[:, j]
+                blocks.append(ab)
+            u = np.concatenate(blocks)
+        else:
+            u = a
+        u_dev = cp.asarray(u)
+        sigma = cp.empty_like(u_dev)
+        for j, tag in enumerate(tags):
+            sigma[:, j] = self.prior[tag].ppf(u_dev[:, j])
+        return ConductivityDraws._make(tags, cp.asnumpy(sigma), self)
+
+    def _quantiles(self, tags: tuple[int, ...], stream: int) -> npt.NDArray[np.float64]:
+        """``(n_samples, len(tags))`` uniforms, each column from its own tissue's stream."""
+        return np.stack(
+            [
+                np.random.default_rng([self.seed, tag, stream]).random(self.n_samples)
+                for tag in tags
+            ],
+            axis=1,
+        )
+
+    def __str__(self) -> str:
+        if self.design == "saltelli":
+            layout = f"Saltelli design on {self.n_samples} base draws"
+        else:
+            layout = f"{self.n_samples} independent draws"
+        return f"{layout}, seed {self.seed}: {self.prior}"
 
 
-def sample_conductivities(
-    config: ConductivityUQConfig, perturbed_tags: tuple[int, ...]
-) -> cp.ndarray:
-    """Draw ``(n_samples, len(perturbed_tags))`` conductivities on the GPU.
+@dataclass(frozen=True, eq=False, init=False)
+class ConductivityDraws:
+    """The conductivity vectors a Monte Carlo solves, one row per draw.
 
-    Lognormal draws are ``σ0·exp(s·z − s²/2)``, which makes ``E[σ] = σ0``, the nominal value.
+    Build one from your own arrays to solve conductivities no prior expresses: calibrated values,
+    an external sampling design, tissues tied by a fixed ratio, or a one-at-a-time sweep. Tissues
+    not named keep their nominal conductivity. :meth:`ConductivityUQConfig.draw` builds one from a
+    prior.
+
+    ``sigma`` is ``(n_samples, len(tags))`` in S/m, columns in ``tags`` order. ``config`` is the
+    configuration that drew them, or ``None`` for draws you supplied.
     """
-    rng = cp.random.default_rng(config.seed)
-    nominal = cp.asarray([TISSUE_CONDUCTIVITY[t] for t in perturbed_tags], dtype=cp.float64)
-    covs = cp.asarray([config.cov_for(t) for t in perturbed_tags], dtype=cp.float64)
-    z = rng.standard_normal((config.n_samples, len(perturbed_tags)), dtype=cp.float64)
-    if config.distribution == "lognormal":
-        s = cp.sqrt(cp.log1p(covs**2))
-        return nominal * cp.exp(z * s - 0.5 * s**2)
-    sigmas = nominal * (1.0 + covs * z)
-    # A normal model can wander non-physical; clamp to a small positive floor.
-    return cp.maximum(sigmas, 1e-6 * nominal)
+
+    tags: tuple[int, ...]
+    sigma: npt.NDArray[np.float64]
+    config: ConductivityUQConfig | None
+
+    def __init__(self, draws: TissueMapping[npt.ArrayLike]) -> None:
+        columns: dict[int, npt.NDArray[np.float64]] = {}
+        for key, values in draws.items():
+            tag = as_tissue_tag(key, "ConductivityDraws")
+            if tag in columns:
+                raise ValueError(f"ConductivityDraws names tissue {tag} twice.")
+            col = np.asarray(values, dtype=np.float64)
+            if col.ndim != 1 or col.size == 0:
+                raise ValueError(
+                    f"ConductivityDraws[{key!r}] must be a non-empty 1-D array, got shape "
+                    f"{col.shape}."
+                )
+            if not (np.isfinite(col).all() and (col > 0.0).all()):
+                raise ValueError(f"ConductivityDraws[{key!r}] must be finite and > 0 S/m.")
+            columns[tag] = col
+        if not columns:
+            raise ValueError("ConductivityDraws must name at least one tissue.")
+        lengths = {c.size for c in columns.values()}
+        if len(lengths) != 1:
+            raise ValueError(
+                f"Every tissue needs the same number of draws, got {sorted(lengths)}."
+            )
+        tags = tuple(sorted(columns))
+        self._set(tags, np.stack([columns[t] for t in tags], axis=1), None)
+
+    @classmethod
+    def _make(
+        cls,
+        tags: tuple[int, ...],
+        sigma: npt.NDArray[np.float64],
+        config: ConductivityUQConfig | None,
+    ) -> ConductivityDraws:
+        out = cls.__new__(cls)
+        out._set(tags, sigma, config)
+        return out
+
+    def _set(
+        self,
+        tags: tuple[int, ...],
+        sigma: npt.NDArray[np.float64],
+        config: ConductivityUQConfig | None,
+    ) -> None:
+        sigma = np.ascontiguousarray(sigma, dtype=np.float64)
+        sigma.setflags(write=False)
+        object.__setattr__(self, "tags", tags)
+        object.__setattr__(self, "sigma", sigma)
+        object.__setattr__(self, "config", config)
+
+    @property
+    def n_samples(self) -> int:
+        return int(self.sigma.shape[0])
+
+    @property
+    def center(self) -> npt.NDArray[np.float64]:
+        """Each tissue's mean conductivity in S/m: the prior's, or the draws' when supplied.
+
+        Taken from the prior when there is one, so it does not move with the number of draws.
+        """
+        if self.config is not None:
+            return np.array([self.config.prior[t].mean for t in self.tags])
+        return self.sigma.mean(axis=0)
+
+    @property
+    def spread(self) -> npt.NDArray[np.float64]:
+        """Each tissue's standard deviation in S/m: the prior's, or the draws' when supplied."""
+        if self.config is not None:
+            return np.array([self.config.prior[t].std for t in self.tags])
+        return self.sigma.std(axis=0)
+
+    def on_mesh(self, mesh_tags: Iterable[int]) -> ConductivityDraws:
+        """These draws without the tissues a mesh holding ``mesh_tags`` lacks, with a warning."""
+        present = {int(t) for t in mesh_tags}
+        keep = [j for j, t in enumerate(self.tags) if t in present]
+        if not keep:
+            raise ValueError(
+                f"The draws vary tissues {list(self.tags)} but the mesh holds none of them (it "
+                f"holds {sorted(present)})."
+            )
+        if len(keep) == len(self.tags):
+            return self
+        if self.config is not None:
+            raise ValueError(
+                "These draws came from a ConductivityUQConfig for another mesh. Draw them for this "
+                "mesh with config.draw(), which keeps the tissues aligned across meshes."
+            )
+        warnings.warn(
+            f"Skipping tissues {sorted(set(self.tags) - present)}: the draws vary them but the "
+            f"mesh holds none of their elements (it holds {sorted(present)}).",
+            stacklevel=2,
+        )
+        return ConductivityDraws._make(
+            tuple(self.tags[j] for j in keep), self.sigma[:, keep], self.config
+        )

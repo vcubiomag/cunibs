@@ -24,7 +24,6 @@ from cunibs._common import (
     as_point,
     check_didt,
     check_format_version,
-    check_roi_names,
     check_same_length,
     corrupt_as_value_error,
     opt_array,
@@ -72,6 +71,7 @@ if TYPE_CHECKING:
     from cunibs.coil import Coil
     from cunibs.placement.targeted import TargetedPlacement
     from cunibs.uq import (
+        ConductivityDraws,
         ConductivityUQConfig,
         ConductivityUQPrecompute,
         ConductivityUQResult,
@@ -580,20 +580,29 @@ class Subject:
             self.roi(p + depth * d, radius_mm=radius_mm, region=region) for depth in depths_mm
         ]
 
-    def _conductivity_uq_precompute(
-        self, config: ConductivityUQConfig
-    ) -> ConductivityUQPrecompute:
-        """Build (and cache) the per-tissue stiffness components for a UQ configuration.
+    def _conductivity_draws(
+        self, conductivity: ConductivityUQConfig | ConductivityDraws
+    ) -> ConductivityDraws:
+        """The draws a UQ run solves on this mesh, from a config or as supplied."""
+        from cunibs.uq import ConductivityUQConfig
 
-        Cached by the set of perturbed tissues (see :meth:`ConductivityUQConfig.tags_for`) so
-        repeated UQ runs on the same subject reuse the components and the nominal-σ AMG hierarchy.
+        with self._lock:
+            ctx = self.context
+            with cp.cuda.using_allocator(scratch_pool().malloc):
+                mesh_tags = cp.asnumpy(cp.unique(ctx.tet_tags)).tolist()
+        if isinstance(conductivity, ConductivityUQConfig):
+            return conductivity.draw(mesh_tags)
+        return conductivity.on_mesh(mesh_tags)
+
+    def _conductivity_uq_precompute(self, tags: tuple[int, ...]) -> ConductivityUQPrecompute:
+        """Build (and cache) the per-tissue stiffness components for the tissues ``tags``.
+
+        Cached by the set of varying tissues, so repeated UQ runs on the same subject reuse them.
         """
         from cunibs.uq import build_conductivity_uq_precompute
 
         with self._lock:
             ctx = self.context
-            with cp.cuda.using_allocator(scratch_pool().malloc):
-                tags = config.tags_for(cp.asnumpy(cp.unique(ctx.tet_tags)))
             if tags not in self._conductivity_uq_pre:
                 self._conductivity_uq_pre[tags] = self._build(
                     lambda: build_conductivity_uq_precompute(ctx, tags)
@@ -1033,10 +1042,11 @@ class Subject:
         self,
         coil: Coil,
         sites: Sequence[Placement | CoilPose],
-        config: ConductivityUQConfig,
+        conductivity: ConductivityUQConfig | ConductivityDraws,
         didt: float,
         moments: bool,
         record_rois: Mapping[str, ResolvedTarget],
+        percentiles: tuple[float, ...],
         recovery: Recovery,
     ) -> Iterator[ConductivityUQResult]:
         """One Monte Carlo per placement, reduced inside a scratch pool and yielded outside.
@@ -1049,7 +1059,8 @@ class Subject:
         if not sites:
             return
         ctx = self.context
-        pre = self._conductivity_uq_precompute(config)
+        draws = self._conductivity_draws(conductivity)
+        pre = self._conductivity_uq_precompute(draws.tags)
         temp_pool = scratch_pool()
         with cp.cuda.using_allocator(temp_pool.malloc):
             tissues = self._needed_tissues(moments, record_rois)
@@ -1067,23 +1078,18 @@ class Subject:
                     pre,
                     coil,
                     site,
-                    config,
+                    draws,
                     pose=pose,
                     didt=didt,
                     record_rois=record_rois,
+                    percentiles=percentiles,
                     recovery=op,
                     tissues=tissues,
                     region=gray_matter,
                     width=width,
                 )
-                # Summarised on the device before anything is copied back.
                 return replace(
                     result,
-                    summary=(
-                        None
-                        if gray_matter.empty
-                        else result.compute_summary(region_slice=gray_matter)
-                    ),
                     mean_magnE=cp.asnumpy(result.mean_magnE) if moments else None,
                     std_magnE=cp.asnumpy(result.std_magnE) if moments else None,
                     cov_magnE=cp.asnumpy(result.cov_magnE) if moments else None,
@@ -1116,27 +1122,29 @@ class Subject:
         self,
         coil: Coil,
         placements: Sequence[Placement | CoilPose],
-        config: ConductivityUQConfig,
+        conductivity: ConductivityUQConfig | ConductivityDraws | None = None,
         didt: float = 1e6,
         *,
         moments: bool = False,
         record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
+        percentiles: Sequence[float] = (99.9,),
         recovery: Recovery = "harmonic",
     ) -> Iterator[ConductivityUQResult]:
         """Stream a conductivity Monte Carlo per placement, in the order given.
 
-        Every sampled conductivity vector is solved with the same finite-element model, and
-        :class:`~cunibs.uq.ConductivityUQResult` reports per-tetrahedron moments of ``|E|``
-        instead of the deterministic :class:`FieldResult` that :meth:`iter_simulate`
-        returns. Every result carries its gray-matter summary.
+        ``conductivity`` is a :class:`~cunibs.uq.ConductivityUQConfig`, draws supplied as a
+        :class:`~cunibs.uq.ConductivityDraws`, or ``None`` for ``ConductivityUQConfig()``, which
+        draws from :data:`~cunibs.uq.SATURNINO_2019`. Every placement solves the same draws.
+        :class:`~cunibs.uq.ConductivityUQResult` reports statistics of ``|E|`` over the draws
+        instead of the field :meth:`iter_simulate` returns.
 
         ``moments=True`` also keeps the per-tetrahedron ``mean``/``std``/``cov`` arrays.
         The three come as a set, since any two determine the third.
 
-        Every result carries per-draw arrays of the gray-matter peak ``|E|``, focality, and
-        peak location. They are kilobytes, so there is no flag to enable them.
-        ``record_rois``, a ``{name: ResolvedTarget}`` mapping of ROIs from :meth:`roi` / ``resolve_target``,
-        adds each draw's volume-weighted mean ``|E|`` per ROI (``result.roi_samples[name]``).
+        Every result carries, per draw, the gray-matter ``percentiles`` of ``|E|``, the focality
+        volume and its centre of gravity. ``record_rois``, a ``{name: ResolvedTarget}`` mapping of
+        ROIs from :meth:`roi` / ``resolve_target``, adds each draw's volume-weighted mean ``|E|``
+        per ROI (``result.roi_samples[name]``).
 
         ``recovery`` takes the same values as :meth:`iter_simulate` and is applied to every
         draw before any statistic is taken, so the moment arrays and the per-draw scalars all
@@ -1146,21 +1154,36 @@ class Subject:
         # The loop lives in a separate generator so this stays a plain function: a `yield`
         # here would defer the check below to the caller's first next(), surfacing the error
         # at the consumption site instead of where the bad argument was passed.
+        from cunibs.uq import ConductivityDraws, ConductivityUQConfig
+        from cunibs.uq.result import check_output_names
+        from cunibs.uq.run import check_percentiles
+
         sites = _sites(placements, "iter_simulate_conductivity_uq")
+        if conductivity is None:
+            conductivity = ConductivityUQConfig()
+        if not isinstance(conductivity, ConductivityUQConfig | ConductivityDraws):
+            raise TypeError(
+                "conductivity must be a uq.ConductivityUQConfig, a uq.ConductivityDraws or None, "
+                f"got {type(conductivity).__name__}."
+            )
         recovery = validate_recovery(recovery)
         check_didt(didt)
-        check_roi_names(record_rois)
-        return self._iter_uq_reduced(coil, sites, config, didt, moments, record_rois, recovery)
+        check_output_names(record_rois)
+        percentiles = check_percentiles(percentiles)
+        return self._iter_uq_reduced(
+            coil, sites, conductivity, didt, moments, record_rois, percentiles, recovery
+        )
 
     def simulate_conductivity_uq(
         self,
         coil: Coil,
         placement: Placement | CoilPose,
-        config: ConductivityUQConfig,
+        conductivity: ConductivityUQConfig | ConductivityDraws | None = None,
         didt: float = 1e6,
         *,
         moments: bool = False,
         record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
+        percentiles: Sequence[float] = (99.9,),
         recovery: Recovery = "harmonic",
     ) -> ConductivityUQResult:
         """Run a conductivity Monte Carlo for a single placement.
@@ -1177,10 +1200,11 @@ class Subject:
         (result,) = self.iter_simulate_conductivity_uq(
             coil,
             [placement],
-            config,
+            conductivity,
             didt,
             moments=moments,
             record_rois=record_rois,
+            percentiles=percentiles,
             recovery=recovery,
         )
         return result

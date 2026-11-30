@@ -431,3 +431,35 @@ def fresh_subject():
 @pytest.fixture(scope="session")
 def reference_mesh_path() -> Path:
     return Path(os.environ["CUNIBS_REFERENCE_MESH"])
+
+
+@pytest.fixture
+def accumulate_moments(cp):
+    """Adds every field's values and squares to the running sums, as a UQ block does."""
+    return lambda fields, sum_e, sumsq_e: _accumulate_moments(cp, fields, sum_e, sumsq_e)
+
+
+def _accumulate_moments(cp, fields, sum_e, sumsq_e):
+    from cunibs.solver import draw_stats, draw_stats_work_size
+
+    n = int(sum_e.shape[0])
+    draw_stats(
+        list(fields),
+        None,
+        cp.full(n, -1, dtype=cp.int32),
+        sum_e,
+        sumsq_e,
+        cp.empty(0, dtype=cp.int32),
+        cp.empty(0, dtype=cp.uint64),
+        cp.empty(0, dtype=cp.float64),
+        cp.empty((0, 3), dtype=cp.float64),
+        0,
+        1.0,
+        [0.5],
+        1,
+        0,
+        0.5,
+        cp.empty(draw_stats_work_size(len(fields), 1, 0), dtype=cp.uint8),
+        cp.empty((len(fields), 5), dtype=cp.float64),
+        cp.cuda.get_current_stream().ptr,
+    )

@@ -255,12 +255,6 @@ void launch_region_summary(const void* const* fields, bool f64, int k, int n, co
                            int anchor, const double* fracs, int n_f, double cog_frac, void* work,
                            std::size_t work_bytes, double* out, cudaStream_t stream);
 
-// sum_e += magn[c] and sumsq_e += magn[c]^2 for k <= kMaxStageBlock draws, folded in draw order.
-void launch_accumulate_moments_block(const float* const* magn, int k, double* sum_e,
-                                     double* sumsq_e, int n, cudaStream_t stream);
-// out (n, k) = a (n, p) times s (k, p) transposed, each entry summed in term order.
-void launch_row_dot(const double* a, const double* s, double* out, int n, int p, int k,
-                    cudaStream_t stream);
 // out (n, k) fp64 = a s^T for fp32 a (n, p) and s (k, p), each entry summed in fp32 in term order.
 void launch_row_dot_f32(const float* a, const float* s, double* out, int n, int p, int k,
                         cudaStream_t stream);

@@ -2,7 +2,8 @@
 
 Backs the first paragraph of the cuNIBS paper's conductivity-uncertainty results. The same 500
 draws are solved at the production tolerance and again at 1e-9, and paired draw by draw: the
-gray-matter peak, the ROI mean, the ensemble-mean field, and whether the peak moved. A two-sample
+gray-matter 99.9th percentile, the ROI mean, the ensemble-mean field, and how far the centre of
+gravity moved. A two-sample
 Kolmogorov-Smirnov test compares the two peak distributions, and the standard error of the
 ensemble-mean peak is the Monte Carlo error the ensemble size leaves.
 """
@@ -57,21 +58,21 @@ def run(ctx: _run.Context) -> dict:
     (placement,) = _data.placements(subject, path, labels=("C3",))
     roi = resolve_target(subject, _objective.cortical_target(subject, placement))
     operator = ensure_recovery(subject.context, "harmonic")
-    tags = tuple(int(t) for t in np.unique(subject.mesh.tet_tags))
-    pre = build_conductivity_uq_precompute(subject.context, tags)
     n = 20 if ctx.quick else N_DRAWS
-    config = ConductivityUQConfig(n_samples=n)
+    draws = ConductivityUQConfig(n_samples=n).draw(np.unique(subject.mesh.tet_tags).tolist())
+    pre = build_conductivity_uq_precompute(subject.context, draws.tags)
 
     def ensemble(precompute):
         r = run_conductivity_uq(
-            subject.context, precompute, coil, placement, config,
+            subject.context, precompute, coil, placement, draws,
             didt=_data.DIDT, record_rois={"roi": roi}, recovery=operator,
         )  # fmt: skip
-        return r.peak_samples, r.roi_samples["roi"], r.peak_location_samples, r.mean_magnE
+        peak = r.percentile_samples["p99.9"]
+        return peak, r.roi_samples["roi"], r.center_of_gravity_samples, r.mean_magnE
 
-    peak, roi_mean, loc, mean = ensemble(pre)
+    peak, roi_mean, cog, mean = ensemble(pre)
     tight = dataclasses.replace(pre, tolerance=REFERENCE_TOLERANCE)
-    peak_t, roi_mean_t, loc_t, mean_t = ensemble(tight)
+    peak_t, roi_mean_t, cog_t, mean_t = ensemble(tight)
 
     mean_field = float(cp.abs(mean - mean_t).max() / cp.abs(mean_t).max())
     paired = {"peak": _paired(peak, peak_t), "roi_mean": _paired(roi_mean, roi_mean_t)}
@@ -84,7 +85,7 @@ def run(ctx: _run.Context) -> dict:
         **paired,
         "mean_field_max": mean_field,
         "max_deviation": max(paired["peak"]["max"], paired["roi_mean"]["max"], mean_field),
-        "n_draws_peak_moved": int((np.linalg.norm(loc - loc_t, axis=1) > 0).sum()),
+        "cog_max_shift_mm": float(np.linalg.norm(cog - cog_t, axis=1).max()),
         "peak_cov": peak_cov,
         "peak_mean_standard_error": peak_cov / np.sqrt(n),
     }

@@ -18,6 +18,7 @@ from cunibs._memory import release_scratch, scratch_pool
 from cunibs.adm import Target, build_reciprocity, evaluate, evaluate_frames
 from cunibs.adm.optimize import _frames, _project
 from cunibs.placement import scalp_normal_poses
+from cunibs.uq import SATURNINO_2019
 
 pytestmark = [pytest.mark.gpu, pytest.mark.realmesh]
 
@@ -123,7 +124,7 @@ def test_separate_subjects_match_serial(patch_mesh, d70_coil, placements, serial
 
 
 def test_uq_alongside_sweeps_matches_serial(patch_mesh, d70_coil, placements, serial):
-    config = ConductivityUQConfig(n_samples=8, seed=0)
+    config = ConductivityUQConfig(SATURNINO_2019.only(1, 2, 3), n_samples=8)
 
     def uq(subject):
         result = subject.simulate_conductivity_uq(

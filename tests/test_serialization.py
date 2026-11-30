@@ -16,26 +16,29 @@ def _make_uq_result(*, with_rois: bool) -> ConductivityUQResult:
     m, n = 6, 4
     mean = rng.random(m) + 0.5
     std = rng.random(m) * 0.1
-    r = ConductivityUQResult(
+    vols = rng.random(m) + 0.1
+    tags = np.array([2, 2, 2, 3, 3, 3], dtype=np.int32)
+    bary = rng.standard_normal((m, 3))
+    return ConductivityUQResult(
         mean_magnE=mean,
         std_magnE=std,
         cov_magnE=std / mean,
+        mean_field=metrics.compute_metrics(mean, vols, bary, tags),
         n_samples=n,
         perturbed_tags=(2, 3),
         sigma_samples=rng.random((n, 2)) + 0.5,
-        vols=rng.random(m) + 0.1,
-        tet_tags=np.array([2, 2, 2, 3, 3, 3], dtype=np.int32),
-        barycenters_mm=rng.standard_normal((m, 3)),
+        config=None,
+        vols=vols,
+        tet_tags=tags,
+        barycenters_mm=bary,
         placement=Placement([1, 2, 3], 45.0, clearance_mm=7.5),
         coil_name="synthetic",
         didt=1e6,
-        peak_samples=rng.random(n) + 1.0,
+        percentile_samples={"p99.9": rng.random(n) + 1.0},
         focality_samples=rng.random(n),
-        peak_location_samples=rng.standard_normal((n, 3)),
+        center_of_gravity_samples=rng.standard_normal((n, 3)),
         roi_samples={"m1": rng.random(n), "sma": rng.random(n)} if with_rois else {},
     )
-    # Subject attaches this on the device; a hand-built result reduces on the host.
-    return dataclasses.replace(r, summary=r.compute_summary())
 
 
 def _make_result() -> FieldResult:
@@ -227,8 +230,11 @@ def test_uq_result_roundtrip_without_record_rois(tmp_path):
     assert loaded.perturbed_tags == (2, 3)
     assert loaded.roi_samples == {}
     # Per-draw arrays are not tied to record_rois; they survive a round trip regardless.
-    for name in ("peak_samples", "focality_samples", "peak_location_samples"):
+    for name in ("focality_samples", "center_of_gravity_samples"):
         np.testing.assert_array_equal(getattr(loaded, name), getattr(r, name), err_msg=name)
+    np.testing.assert_array_equal(
+        loaded.percentile_samples["p99.9"], r.percentile_samples["p99.9"]
+    )
     assert loaded.placement == r.placement
 
 
@@ -240,8 +246,11 @@ def test_uq_result_roundtrip_with_record_rois(tmp_path):
     assert set(loaded.roi_samples) == {"m1", "sma"}
     for key, value in r.roi_samples.items():
         np.testing.assert_array_equal(loaded.roi_samples[key], value)
-    for name in ("peak_samples", "focality_samples", "peak_location_samples"):
+    for name in ("focality_samples", "center_of_gravity_samples"):
         np.testing.assert_array_equal(getattr(loaded, name), getattr(r, name), err_msg=name)
+    np.testing.assert_array_equal(
+        loaded.percentile_samples["p99.9"], r.percentile_samples["p99.9"]
+    )
 
 
 def test_roi_names_with_a_slash_survive_a_roundtrip(tmp_path):
@@ -265,8 +274,8 @@ def test_uq_result_format_version_mismatch_raises(tmp_path):
     path = tmp_path / "uq.h5"
     _make_uq_result(with_rois=False).save(path)
     with h5py.File(path, "r+") as f:
-        f.attrs["format_version"] = 2
-    with pytest.raises(ValueError, match="version 2 is not readable"):
+        f.attrs["format_version"] = 1
+    with pytest.raises(ValueError, match="version 1 is not readable"):
         ConductivityUQResult.load(path)
 
 
@@ -297,19 +306,12 @@ def test_unretained_arrays_are_absent_from_the_file(tmp_path, r, kept, dropped):
         assert getattr(loaded, name) is None, name
 
 
-def test_uq_result_needs_a_summary_to_save(tmp_path):
-    r = dataclasses.replace(_make_uq_result(with_rois=False), summary=None)
-    with pytest.raises(ValueError, match="compute_summary"):
-        r.save(tmp_path / "uq.h5")
-
-
-def test_uq_summary_from_loaded_result(tmp_path):
+def test_uq_mean_field_from_loaded_result(tmp_path):
     r = _make_uq_result(with_rois=True)
     path = tmp_path / "uq.h5"
     r.save(path)
     loaded = ConductivityUQResult.load(path)
-    _assert_same_metrics(loaded.summary.mean_field, r.summary.mean_field)
-    assert loaded.summary.max_local_cov == r.summary.max_local_cov
+    _assert_same_metrics(loaded.mean_field, r.mean_field)
 
 
 @pytest.mark.realmesh

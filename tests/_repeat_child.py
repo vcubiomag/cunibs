@@ -44,7 +44,7 @@ def digests(mesh_path: Path) -> dict[str, str]:
         uq = subject.simulate_conductivity_uq(
             coil, placements[0], ConductivityUQConfig(n_samples=8, seed=0), moments=True
         )
-        out["uq"] = _digest(uq.mean_magnE, uq.std_magnE, uq.peak_samples)
+        out["uq"] = _digest(uq.mean_magnE, uq.std_magnE, uq.percentile_samples["p99.9"])
         recip = build_reciprocity(subject, coil, target, top[:2], spacing_mm=4.0)
         out["adm"] = _digest(evaluate(recip, coil, placements[:2]))
     return out
