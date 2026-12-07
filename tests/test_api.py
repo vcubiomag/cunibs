@@ -135,15 +135,16 @@ def test_coil_pose_takes_a_rotation_written_to_a_few_decimals(decimals):
         m[:3, 3] = rng.standard_normal(3) * 50.0
         pose = CoilPose(m)
         rot = pose.rotation
-        np.testing.assert_allclose(rot.T @ rot, np.eye(3), atol=1e-14)
+        np.testing.assert_allclose(rot.T @ rot, np.eye(3), atol=1e-6)
         np.testing.assert_allclose(rot, m[:3, :3], atol=2.0 * 10.0**-decimals)
         np.testing.assert_array_equal(pose.center_mm, m[:3, 3])
 
 
-def test_coil_pose_keeps_an_exact_rotation_bit_for_bit():
+def test_coil_pose_keeps_a_rotation_orthonormal_to_fp32_bit_for_bit():
+    """The device places poses in fp32, and their clearance was measured at them."""
     q, _ = np.linalg.qr(np.random.default_rng(0).standard_normal((3, 3)))
     m = np.eye(4)
-    m[:3, :3] = q * np.sign(np.linalg.det(q))
+    m[:3, :3] = (q * np.sign(np.linalg.det(q))).astype(np.float32)
     np.testing.assert_array_equal(CoilPose(m).matrix, m)
 
 

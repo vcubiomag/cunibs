@@ -21,9 +21,11 @@ if TYPE_CHECKING:
     from cunibs.simulation import Subject
 
 # A rotation whose columns are this far from orthonormal is not one: four decimals of a text
-# export stay within it. One within it but past round-off is replaced by the nearest rotation.
+# export stay within it.
 _ROTATION_TOL = 1e-3
-_ROTATION_EXACT = 1e-9
+# One further off than this is replaced by the nearest rotation. The poses the device places are
+# orthonormal to fp32 and are kept as they are, since their clearance was measured at them.
+_ROTATION_EXACT = 1e-6
 # A clinician holds the coil within this tilt of the scalp normal.
 DEFAULT_MAX_TILT_DEG = 20.0
 DEFAULT_CLEARANCE_MM = 4.0
@@ -38,8 +40,8 @@ class CoilPose:
     """A coil's pose in the head, as the 4x4 matrix ``[x | y | z | c]`` SimNIBS calls matsimnibs.
 
     ``c`` is the coil's origin in mm, ``z`` points into the head, ``y`` along the handle, and the
-    rotation is proper. One given to a few decimals, as a text export holds it, is replaced by the
-    nearest rotation. Poses compare and hash by their matrix, which is read-only.
+    rotation is proper. One given to fewer than six decimals, as a text export may hold it, is
+    replaced by the nearest rotation. Poses compare and hash by their matrix, which is read-only.
 
     A pose from :meth:`~cunibs.Subject.place`, :meth:`~cunibs.Subject.seat` or
     :meth:`~cunibs.Subject.target` also records its exact casing-to-scalp ``clearance_mm``, its

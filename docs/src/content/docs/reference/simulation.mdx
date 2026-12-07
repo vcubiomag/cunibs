@@ -21,7 +21,7 @@ The coil is lowered along the mean scalp normal of the 20 mm disc around the sit
 CoilPose(matrix_mm)
 ```
 
-A coil pose as a 4 × 4 matrix `[x | y | z | c]`, the layout SimNIBS calls `matsimnibs`. `c` is the coil origin in mm, `y` points along the handle, and `z` points into the head. The rotation must be proper and the last row `[0, 0, 0, 1]`. A rotation written to four or more decimals, as in a text export, is accepted and replaced by the nearest proper rotation.
+A coil pose as a 4 × 4 matrix `[x | y | z | c]`, the layout SimNIBS calls `matsimnibs`. `c` is the coil origin in mm, `y` points along the handle, and `z` points into the head. The rotation must be proper and the last row `[0, 0, 0, 1]`. A rotation written to four or more decimals, as in a text export, is accepted, and one further than 10⁻⁶ from orthonormal is replaced by the nearest proper rotation.
 
 | Attribute | Meaning |
 | --- | --- |
