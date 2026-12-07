@@ -220,7 +220,9 @@ def test_only_poses_on_or_in_the_scalp_warn(sphere):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         warn_if_intersecting(sphere, coil, [_pose_at(R_MM + 10.0)])
-    with pytest.warns(CoilIntersectsHeadWarning, match=r"1 of 2 coil poses.*pose 1 has scalp 4.00 mm above"):
+    with pytest.warns(
+        CoilIntersectsHeadWarning, match=r"1 of 2 coil poses.*pose 1 has scalp 4.00 mm above"
+    ):
         warn_if_intersecting(sphere, coil, [_pose_at(R_MM + 10.0), _pose_at(R_MM - 5.0)])
 
 

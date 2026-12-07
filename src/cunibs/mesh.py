@@ -405,6 +405,26 @@ def _write_h5(arrays: MeshArrays, path: Path, caps: dict[str, str]) -> None:
                 group[cap] = text
 
 
+def _as_dtype(array: Any, dtype: type[np.generic], name: str) -> Any:
+    """A host or device array as the dtype the device kernels read it in."""
+    if not isinstance(array, cp.ndarray):
+        array = np.asarray(array)
+    if array.dtype == dtype:
+        return array
+    if array.dtype.kind not in ("fiu" if dtype is np.float64 else "iu"):
+        raise ValueError(f"{name} has dtype {array.dtype}, expected {np.dtype(dtype)}.")
+    if (
+        dtype is np.int32
+        and array.size
+        and not (
+            int(array.min()) >= np.iinfo(np.int32).min
+            and int(array.max()) <= np.iinfo(np.int32).max
+        )
+    ):
+        raise ValueError(f"{name} holds a value outside the int32 range.")
+    return array.astype(dtype)
+
+
 def _shape_problem(arrays: MeshArrays) -> str | None:
     """What is wrong with the arrays' shapes, or ``None``. Nothing on the device checks them."""
     for name, width in (("nodes_mm", 3), ("tet_nodes", 4), ("surf_tris", 3)):
@@ -469,7 +489,8 @@ def _eeg_caps(source: str | Path | None) -> dict[str, str]:
 class HeadMesh:
     """Store a tetrahedral head mesh.
 
-    Node coordinates use millimetres. Element indices are zero-based.
+    Node coordinates use millimetres. Element indices are zero-based. The arrays are held as
+    float64 coordinates and int32 indices and tags, converted if given in another width.
 
     Each array may be given on the device instead of on the host, in which case it is copied down
     the first time something reads it and not before. :func:`~cunibs.fem.solve.build_context`
@@ -499,6 +520,11 @@ class HeadMesh:
         validate: bool = True,
     ) -> None:
         if validate:
+            nodes_mm = _as_dtype(nodes_mm, np.float64, "nodes_mm")
+            tet_nodes = _as_dtype(tet_nodes, np.int32, "tet_nodes")
+            tet_tags = _as_dtype(tet_tags, np.int32, "tet_tags")
+            surf_tris = _as_dtype(surf_tris, np.int32, "surf_tris")
+            surf_tags = _as_dtype(surf_tags, np.int32, "surf_tags")
             problem = _shape_problem(
                 MeshArrays(nodes_mm, tet_nodes, tet_tags, surf_tris, surf_tags)
             )

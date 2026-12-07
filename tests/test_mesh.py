@@ -858,3 +858,36 @@ def test_save_refuses_a_tag_the_file_cannot_hold(tmp_path, name, value):
     getattr(mesh, name)[0] = value
     with pytest.raises(ValueError, match=name):
         mesh.save(tmp_path / "saved.h5")
+
+
+@pytest.mark.gpu
+def test_a_mesh_given_in_other_widths_solves_like_the_same_mesh(
+    cube_mesh, synthetic_coil, cube_pose
+):
+    """float32 nodes and int64 indices are what other tools hand over."""
+    from cunibs import Subject
+
+    narrow = HeadMesh(
+        cube_mesh.nodes_mm.astype(np.float32),
+        cube_mesh.tet_nodes.astype(np.int64),
+        cube_mesh.tet_tags.astype(np.int64),
+        cube_mesh.surf_tris.astype(np.int64),
+        cube_mesh.surf_tags.astype(np.uint8),
+    )
+    assert narrow.nodes_mm.dtype == np.float64 and narrow.tet_nodes.dtype == np.int32
+    pose = cube_pose([50.0, 50.0, 100.0], [50.0, 100.0, 100.0])
+    with Subject(narrow) as a, Subject(cube_mesh) as b:
+        np.testing.assert_array_equal(
+            a.simulate(synthetic_coil, pose).magnE, b.simulate(synthetic_coil, pose).magnE
+        )
+
+
+def test_a_mesh_rejects_indices_that_are_not_integers(cube_mesh):
+    with pytest.raises(ValueError, match="tet_nodes has dtype float64"):
+        HeadMesh(
+            cube_mesh.nodes_mm,
+            cube_mesh.tet_nodes.astype(np.float64),
+            cube_mesh.tet_tags,
+            cube_mesh.surf_tris,
+            cube_mesh.surf_tags,
+        )
