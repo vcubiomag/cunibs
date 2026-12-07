@@ -524,7 +524,9 @@ def _certify(ctx, coil, tf, cmap, clusters, x, f, didt, magnitude) -> ContactSea
     keep = np.array(_distinct(x, order))
     frames, _, flags = contact_frames(cmap, clusters, cp.asarray(x[keep]))
     if coil.casing_m is not None:
-        frames, clear_k = certify_frames(ctx, certificate_casing(coil.casing_m), cmap, frames)
+        frames, clear_k = certify_frames(
+            ctx, certificate_casing(coil.casing_m), cmap.clearance_mm, frames
+        )
     else:
         clear_k = np.full(len(keep), np.nan)
     exact_k = exact_functional(tf, coil, frames, didt)

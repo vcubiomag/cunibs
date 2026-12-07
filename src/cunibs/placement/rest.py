@@ -380,13 +380,10 @@ def place_sites(
     axes = [handle_axis(f, s, fiducials) for f, s in zip(frames, sites, strict=True)]
     clusters = contact_clusters(coil.contact_m)
     rests = []
-    # The certificate reads only a map's clearance, so one map per clearance is kept for it.
-    by_clearance: dict[float, ContactMap] = {}
     for frame, site, h in zip(frames, sites, axes, strict=True):
         theta = math.atan2(float(h @ frame.t2), float(h @ frame.t1))
         cmap = axis_map(ctx, frame, clusters, site.clearance_mm)
         ab, seated, flags = rest_tilt(cmap, clusters, theta, site.max_tilt_deg)
-        by_clearance.setdefault(site.clearance_mm, cmap)
         rests.append((theta, ab, seated, flags))
     host = cp.asnumpy(
         cp.stack(
@@ -407,9 +404,9 @@ def place_sites(
     poses: list[CoilPose | None] = [None] * len(sites)
     out_rests: list[SiteRest | None] = [None] * len(sites)
     # Sites sharing a clearance are certified together.
-    for clearance, cmap in sorted(by_clearance.items()):
+    for clearance in sorted({s.clearance_mm for s in sites}):
         idx = [i for i, s in enumerate(sites) if s.clearance_mm == clearance]
-        certified, clear = certify_frames(ctx, casing, cmap, seated[cp.asarray(idx)])
+        certified, clear = certify_frames(ctx, casing, clearance, seated[cp.asarray(idx)])
         certified = cp.asnumpy(certified)
         for j, i in enumerate(idx):
             a, b = host[i, :2]

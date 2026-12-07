@@ -241,7 +241,7 @@ def test_seated_poses_rest_at_the_clearance(cp, sphere):
         d = _point_tri_dist(near, tri).min()
         assert CLEARANCE_MM - 0.02 <= d <= CLEARANCE_MM + 0.02
     certified, clearance = certify_frames(
-        sphere, certificate_casing(coil.casing_m), cmap, frames
+        sphere, certificate_casing(coil.casing_m), CLEARANCE_MM, frames
     )
     assert (clearance >= CLEARANCE_MM - 1e-3).all()
     moved = cp.asnumpy(cp.linalg.norm(certified[:, :3, 3] - frames[:, :3, 3], axis=1))

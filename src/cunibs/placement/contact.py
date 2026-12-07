@@ -808,16 +808,16 @@ def certificate_casing(casing_m: npt.NDArray[np.float64]) -> cp.ndarray:
 
 
 def certify_frames(
-    ctx: SolverContext, coil_casing_mm: cp.ndarray, cmap: ContactMap, frames: cp.ndarray
+    ctx: SolverContext, coil_casing_mm: cp.ndarray, clearance_mm: float, frames: cp.ndarray
 ) -> tuple[cp.ndarray, npt.NDArray[np.float64]]:
-    """Each frame moved, if it must be, until its casing triangles clear the scalp by the clearance
-    less :data:`CERTIFY_TOL_MM`; returns the frames and their exact clearances.
+    """Each frame moved, if it must be, until its casing triangles clear the scalp by
+    ``clearance_mm`` less :data:`CERTIFY_TOL_MM`; returns the frames and their exact clearances.
 
     A frame short of it is moved by the shortest translation that, to first order, clears every
     casing triangle within reach along its own contact direction (:func:`_min_push`, solved on the
     device). Contact on both sides of a coil that wraps the head is why a single direction is not
     enough. The map seats a pose on sampled casing points, so the move is micrometres."""
-    d = cmap.clearance_mm
+    d = float(clearance_mm)
     out = cp.ascontiguousarray(frames, dtype=cp.float64).copy()
     n = int(out.shape[0])
     stream = cp.cuda.get_current_stream().ptr

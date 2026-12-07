@@ -110,9 +110,9 @@ def seat_poses(
         )
     moved = matrices.copy()
     moved[:, :3, 3] -= lift[:, None] * matrices[:, :3, 2]
-    clusters = contact_clusters(coil.contact_m)
-    cmap = axis_map(ctx, _axis_frame(moved[0]), clusters, clearance_mm)
-    certified, clear = certify_frames(ctx, casing_triangles(coil), cmap, cp.asarray(moved))
+    certified, clear = certify_frames(
+        ctx, casing_triangles(coil), clearance_mm, cp.asarray(moved)
+    )
     certified = cp.asnumpy(certified)
     return [
         CoilPose._placed(certified[i], float(clear[i]), coil=coil) for i in range(len(poses))
