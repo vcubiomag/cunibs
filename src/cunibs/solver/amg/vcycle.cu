@@ -754,11 +754,13 @@ void NativeVCycle::set_coarse(int n, const float* ainv, cudaStream_t stream) {
     zero_async(amax.get(), 1, stream, "vcycle", "amax");
     launch_threads(count, vc_abs_max_kernel, stream, count, ainv, amax.get());
     const unsigned int bits = read_back(amax.get(), stream, "vcycle", "amax");
-    coarse_scale_ = bits != 0 ? __builtin_bit_cast(float, bits) : 1.0f;
-    coarse_ainv_ = device_alloc<__half>(count, "coarse ainv");
-    launch_threads(count, vc_scale_half_kernel, stream, count, ainv, 1.0f / coarse_scale_,
-                   coarse_ainv_.get());
+    const float scale = bits != 0 ? __builtin_bit_cast(float, bits) : 1.0f;
+    auto half = device_alloc<__half>(count, "coarse ainv");
+    launch_threads(count, vc_scale_half_kernel, stream, count, ainv, 1.0f / scale, half.get());
     sync_stream(stream, "vcycle", "coarse copy");
+    // Set together once the copy has landed, so a failure leaves the hierarchy as it was.
+    coarse_scale_ = scale;
+    coarse_ainv_ = std::move(half);
     coarse_n_ = n;
 }
 
