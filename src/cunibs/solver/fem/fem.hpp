@@ -291,6 +291,24 @@ void launch_sweep_seed(const float* q, const double* b, int n, int m, int k, dou
 
 int qtree_record_floats(int n_dir);
 
+// A tree and one field's records over it. center is the tree's centre in world mm, theta the
+// opening angle and scale what multiplies the field.
+struct TreeField {
+    const double* center;
+    const float* box;
+    const int* pt_lo;
+    const int* pt_hi;
+    const int* child_lo;
+    const int* child_hi;
+    const int* slot;
+    float theta;
+    int n_src;
+    int order;
+    const float* rec;
+    int n_dir;
+    double scale;
+};
+
 // Equivalents of the cells listed in `cells`, all of one level and all with a slot; their
 // children's must be built.
 void launch_qtree_equiv(const int* cells, int n_cells, const float* box, const int* pt_lo,
@@ -307,25 +325,19 @@ void launch_qtree_equiv(const int* cells, int n_cells, const float* box, const i
 // block offset). A block's nodes are one group of the traversal, so a node's value depends on its
 // block alone. Then every cell whose 64 surrounding nodes are sampled fills its own eight nodes of
 // fine, the lattices of half the spacing, (2 nx - 1, 2 ny - 1, 2 nz - 1) nodes from fine_off[l],
-// which hold NaN until then. center is the tree's centre, scale multiplies the field.
+// which hold NaN until then.
 std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, std::int64_t n_all,
                                    const std::int64_t* lv, const double* lf,
                                    const std::int64_t* blk, int n_levels, std::int64_t n_blocks,
                                    int group_nodes, int dilate, const double* origin,
-                                   const double* basis, const double* center, const float* box,
-                                   const int* pt_lo, const int* pt_hi, const int* child_lo,
-                                   const int* child_hi, const int* slot, float theta, int n_src,
-                                   int order, const float* rec, int n_dir, double scale, float* q,
-                                   int nf, const std::int64_t* fine_off, float* fine,
-                                   cudaStream_t stream);
+                                   const double* basis, const TreeField& tree, float* q, int nf,
+                                   const std::int64_t* fine_off, float* fine, cudaStream_t stream);
 
 // The tree field at points (n, 3) (world mm), out (n, 3 n_dir) = scale * Q: each point grouped
 // with those in its cube of side group_mm about the tree's centre, so that its value depends on
 // that cube alone.
-void launch_qtree_at(const double* points, double group_mm, int n, const double* center,
-                     const float* box, const int* pt_lo, const int* pt_hi, const int* child_lo,
-                     const int* child_hi, const int* slot, float theta, int n_src, int order,
-                     const float* rec, int n_dir, double scale, float* out, cudaStream_t stream);
+void launch_qtree_at(const double* points, double group_mm, int n, const TreeField& tree,
+                     float* out, cudaStream_t stream);
 
 // The tree's point records (see qtree_record_floats) of the adjoint weights of the potentials lam
 // (n_dir, n_nodes): record p is node order[p] at src[p] (fp32, 3 floats), with each set's 1/4 sum

@@ -21,7 +21,6 @@ import cupy as cp
 import numpy as np
 
 from cunibs._common import weak_cache
-from cunibs.adm.qtree import _SCALE_MM
 from cunibs.placement.contact import seat_arrays
 from cunibs.placement.equivalent import equivalent_dipoles
 from cunibs.solver import (
@@ -76,7 +75,6 @@ class GradedField:
     _floats: cp.ndarray = field(init=False)
     _blocks: cp.ndarray = field(init=False)
     _n_blocks: int = field(init=False)
-    _center: cp.ndarray = field(init=False)
 
     def __post_init__(self) -> None:
         f = self.cmap.frame
@@ -97,7 +95,6 @@ class GradedField:
             off += nb[0] * nb[1] * nb[2]
         self._blocks = cp.asarray(np.array(blocks, dtype=np.int64))
         self._n_blocks = off
-        self._center = cp.asarray(np.asarray(self.tree.tree.center, dtype=np.float64))
 
     @property
     def n_directions(self) -> int:
@@ -110,8 +107,6 @@ class GradedField:
 
         Each block of :data:`GROUP_NODES` nodes a side is one group of the tree's traversal, so a
         node's value depends on its block alone."""
-        tf = self.tree
-        tree = tf.tree
         n = lattice_sample(
             self.need,
             self.sampled,
@@ -123,19 +118,7 @@ class GradedField:
             _DILATE,
             self._origin,
             self._basis.ravel(),
-            self._center,
-            tree.box,
-            tree.pt_lo,
-            tree.pt_hi,
-            tree.child_lo,
-            tree.child_hi,
-            tf.slot,
-            THETA,
-            int(tree.src.shape[0]),
-            tf.order,
-            tf.rec,
-            self.n_directions,
-            _SCALE_MM,
+            *self.tree.native(THETA),
             self.q,
             field_node_floats(self.n_directions),
             self.fine_off,

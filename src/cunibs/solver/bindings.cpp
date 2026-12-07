@@ -292,6 +292,19 @@ PoseArgs pose_args(const SeatArgs& seat, const In<Rows3f>& dip_pos, const In<Row
     return a;
 }
 
+TreeField tree_field(const In<f64_1d>& center, const In<Rows4f>& box, const In<i32_1d>& pt_lo,
+                     const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo,
+                     const In<i32_1d>& child_hi, const In<i32_1d>& slot, float theta, int n_src,
+                     int order, const In<f32_1d>& rec, int n_dir, double scale) {
+    const std::size_t n_cells = box.shape(0);
+    require(center.shape(0) == 3 && pt_lo.shape(0) == n_cells && pt_hi.shape(0) == n_cells &&
+                child_lo.shape(0) == n_cells && child_hi.shape(0) == n_cells &&
+                slot.shape(0) == n_cells,
+            "tree_field: centre must be (3,) and the per-cell arrays must match box");
+    return TreeField{center.data(), box.data(), pt_lo.data(), pt_hi.data(), child_lo.data(),
+                     child_hi.data(), slot.data(), theta, n_src, order, rec.data(), n_dir, scale};
+}
+
 }  // namespace
 
 NB_MODULE(_solver_ext, m) {
@@ -1384,16 +1397,16 @@ NB_MODULE(_solver_ext, m) {
             require(sampled.shape(0) == n_all &&
                         q.shape(0) == n_all * static_cast<std::size_t>(nf) &&
                         lf.shape(0) == lv.shape(0) && blk.shape(0) == lv.shape(0) &&
-                        origin.shape(0) == 3 && basis.shape(0) == 9 && center.shape(0) == 3 &&
-                        slot.shape(0) == box.shape(0) && nf >= 3 * n_dir && nf <= 12 &&
-                        nf % 4 == 0 && fine_off.shape(0) == lv.shape(0),
+                        origin.shape(0) == 3 && basis.shape(0) == 9 && nf >= 3 * n_dir &&
+                        nf <= 12 && nf % 4 == 0 && fine_off.shape(0) == lv.shape(0),
                     "lattice_sample: shape mismatch");
             return launch_lattice_sample(
                 need.data(), sampled.data(), static_cast<std::int64_t>(n_all), lv.data(), lf.data(),
                 blk.data(), narrow(lv.shape(0)), n_blocks, group_nodes, dilate, origin.data(),
-                basis.data(), center.data(), box.data(), pt_lo.data(), pt_hi.data(),
-                child_lo.data(), child_hi.data(), slot.data(), theta, n_src, order, rec.data(),
-                n_dir, scale, q.data(), nf, fine_off.data(), fine.data(), stream);
+                basis.data(),
+                tree_field(center, box, pt_lo, pt_hi, child_lo, child_hi, slot, theta, n_src,
+                           order, rec, n_dir, scale),
+                q.data(), nf, fine_off.data(), fine.data(), stream);
         },
         native_call, dev("need"), dev("sampled"), dev("lv"), dev("lf"), dev("blk"),
         nb::arg("n_blocks"), nb::arg("group_nodes"), nb::arg("dilate"), dev("origin"), dev("basis"),
@@ -1412,13 +1425,12 @@ NB_MODULE(_solver_ext, m) {
            const In<i32_1d>& slot, float theta, int n_src, int order, const In<f32_1d>& rec,
            int n_dir, double scale, const f32_2d& out, Stream stream) {
             const std::size_t n = points.shape(0);
-            require(group_mm > 0.0 && center.shape(0) == 3 && out.shape(0) == n &&
-                        extent(out, 1) == 3 * n_dir && slot.shape(0) == box.shape(0),
+            require(group_mm > 0.0 && out.shape(0) == n && extent(out, 1) == 3 * n_dir,
                     "qtree_at: shape mismatch");
-            launch_qtree_at(points.data(), group_mm, narrow(n), center.data(), box.data(),
-                            pt_lo.data(), pt_hi.data(),
-                            child_lo.data(), child_hi.data(), slot.data(), theta, n_src, order,
-                            rec.data(), n_dir, scale, out.data(), stream);
+            launch_qtree_at(points.data(), group_mm, narrow(n),
+                            tree_field(center, box, pt_lo, pt_hi, child_lo, child_hi, slot, theta,
+                                       n_src, order, rec, n_dir, scale),
+                            out.data(), stream);
         },
         native_call, dev("points"), nb::arg("group_mm"), dev("center"), dev("box"),
         dev("pt_lo"), dev("pt_hi"), dev("child_lo"), dev("child_hi"), dev("slot"),

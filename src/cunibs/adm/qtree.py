@@ -43,7 +43,7 @@ class SourceTree:
     """An octree over a subject's nodes: their order, positions about ``center`` (fp32 mm), and per
     cell a box ``(center, half-width)``, its node range and, for internal cells, its children."""
 
-    center: npt.NDArray[np.float64]
+    center: cp.ndarray  # (3,) float64, world mm
     order: cp.ndarray
     src: cp.ndarray
     box: cp.ndarray
@@ -104,10 +104,10 @@ _point_records = cp.ElementwiseKernel(
 def build_source_tree(nodes_mm: cp.ndarray, leaf_size: int = LEAF_SIZE) -> SourceTree:
     """The octree of ``nodes_mm`` with leaves of at most ``leaf_size`` nodes."""
     nodes = cp.asarray(nodes_mm, dtype=cp.float64)
-    lo, hi = cp.asnumpy(nodes.min(0)), cp.asnumpy(nodes.max(0))
+    lo, hi = nodes.min(0), nodes.max(0)
     center = 0.5 * (lo + hi)
     half = 0.5 * float((hi - lo).max()) * (1.0 + 1e-6) + 1e-6
-    rel = nodes - cp.asarray(center)
+    rel = nodes - center
     q = cp.clip(
         ((rel + half) / (2.0 * half) * (1 << _DEPTH)).astype(cp.int64), 0, (1 << _DEPTH) - 1
     )
@@ -207,29 +207,35 @@ class TreeField:
         """``Q`` at world points ``(N, 3)`` in mm, as ``(N, D, 3)`` float32 in SI units. Each point
         is grouped with those in its cube of side ``group_mm``, and its value depends only on that
         cube."""
-        tree = self.tree
         points = cp.ascontiguousarray(cp.asarray(points_mm, dtype=cp.float64).reshape(-1, 3))
         out = cp.empty((int(points.shape[0]), 3 * self.n_directions), dtype=cp.float32)
         qtree_at(
             points,
             float(group_mm),
-            cp.asarray(np.asarray(tree.center, dtype=np.float64)),
+            *self.native(self.theta),
+            out,
+            cp.cuda.get_current_stream().ptr,
+        )
+        return out.reshape(-1, self.n_directions, 3)
+
+    def native(self, theta: float) -> tuple:
+        """The tree and these records as the native calls take them, to be opened at ``theta``."""
+        tree = self.tree
+        return (
+            tree.center,
             tree.box,
             tree.pt_lo,
             tree.pt_hi,
             tree.child_lo,
             tree.child_hi,
             self.slot,
-            float(self.theta),
+            float(theta),
             int(tree.src.shape[0]),
             self.order,
             self.rec,
             self.n_directions,
             _SCALE_MM,
-            out,
-            cp.cuda.get_current_stream().ptr,
         )
-        return out.reshape(-1, self.n_directions, 3)
 
 
 def _records(tree: SourceTree, n_dir: int, order: int) -> cp.ndarray:

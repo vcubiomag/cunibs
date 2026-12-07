@@ -1036,12 +1036,10 @@ struct GroupedField {
 };
 
 GroupedField grouped_field(const float4* groups, const int* group_lo, const int* group_hi,
-                           int n_bound, const int* totals, const float* pts, const float* box,
-                           const int* pt_lo, const int* pt_hi, const int* child_lo,
-                           const int* child_hi, const int* slot, float theta, int n_src,
-                           int order, const float* rec, int n_dir, double scale,
+                           int n_bound, const int* totals, const float* pts, const TreeField& t,
                            cudaStream_t stream, const char* kOrigin, const int* fault = nullptr) {
-    const int w = 3 * n_dir;
+    const int w = 3 * t.n_dir;
+    const float4* box = reinterpret_cast<const float4*>(t.box);
     const ScratchBuffer<int> entries_in =
         scratch_alloc<int>(n_bound + 1, stream, kOrigin, "entries_in");
     const ScratchBuffer<int> slices = scratch_alloc<int>(n_bound + 1, stream, kOrigin, "slices");
@@ -1073,11 +1071,10 @@ GroupedField grouped_field(const float4* groups, const int* group_lo, const int*
         scratch_alloc<int>(n_bound + 1, stream, kOrigin, "n_sources");
     const ScratchBuffer<int> overflow = scratch_alloc<int>(1, stream, kOrigin, "overflow");
     zero_async(overflow.get(), 1, stream, kOrigin, "overflow");
-    const int k_equiv = order * order * order;
+    const int k_equiv = t.order * t.order * t.order;
     qtree_traverse_kernel<<<static_cast<unsigned>(n_bound), kTraverseBlock, 0, stream>>>(
-        groups, n_bound, reinterpret_cast<const float4*>(box), pt_lo, pt_hi, child_lo,
-        child_hi, slot, theta, n_src, k_equiv, n_entries.get(), n_sources.get(), nullptr, nullptr,
-        overflow.get(), totals);
+        groups, n_bound, box, t.pt_lo, t.pt_hi, t.child_lo, t.child_hi, t.slot, t.theta, t.n_src,
+        k_equiv, n_entries.get(), n_sources.get(), nullptr, nullptr, overflow.get(), totals);
     lattice_plan_kernel<<<grid_for(n_bound + 1), kBlock, 0, stream>>>(
         totals, n_bound, n_entries.get(), n_sources.get(), group_lo, group_hi, w,
         entries_in.get(), slices.get(), part.get());
@@ -1108,7 +1105,7 @@ GroupedField grouped_field(const float4* groups, const int* group_lo, const int*
     const int n_slices = static_cast<int>(host[3]);
     const std::int64_t n_part = host[4];
     if (host[5] != 0)
-        throw std::runtime_error("lattice_sample: tree traversal outgrew its stack for " +
+        throw std::runtime_error(std::string(kOrigin) + ": tree traversal outgrew its stack for " +
                                  std::to_string(host[5]) + " groups.");
     GroupedField out;
     out.n_groups = ng;
@@ -1117,20 +1114,20 @@ GroupedField grouped_field(const float4* groups, const int* group_lo, const int*
 
     const ScratchBuffer<int2> entries = scratch_alloc<int2>(total, stream, kOrigin, "entries");
     qtree_traverse_kernel<<<static_cast<unsigned>(ng), kTraverseBlock, 0, stream>>>(
-        groups, ng, reinterpret_cast<const float4*>(box), pt_lo, pt_hi, child_lo, child_hi,
-        slot, theta, n_src, k_equiv, n_entries.get(), n_sources.get(), entry_ptr.get(),
-        entries.get(), overflow.get(), nullptr);
+        groups, ng, box, t.pt_lo, t.pt_hi, t.child_lo, t.child_hi, t.slot, t.theta, t.n_src,
+        k_equiv, n_entries.get(), n_sources.get(), entry_ptr.get(), entries.get(), overflow.get(),
+        nullptr);
     out.res = scratch_alloc<float>(static_cast<std::size_t>(nn) * w, stream, kOrigin, "res");
-    dispatch<kTreeDirections>(n_dir, "lattice_sample: n_dir must be 1 or 3", [&]<int D>() {
+    dispatch<kTreeDirections>(t.n_dir, "qtree: n_dir must be 1 or 3", [&]<int D>() {
         const ScratchBuffer<float> partials = scratch_alloc<float>(n_part, stream, kOrigin, "part");
         qtree_eval_kernel<D><<<grid_for(n_slices, kWarpsPerBlock), kWarpsPerBlock * kWarp, 0,
                                stream>>>(group_lo, group_hi, groups, ng,
-                                         pts, rec, entry_ptr.get(), entries.get(),
+                                         pts, t.rec, entry_ptr.get(), entries.get(),
                                          slice_ptr.get(), part_off.get(), n_slices,
                                          partials.get());
         qtree_reduce_kernel<<<static_cast<unsigned>(ng), kBlock, 0, stream>>>(
             partials.get(), part_off.get(), slice_ptr.get(), group_lo, group_hi, ng, w,
-            scale, out.res.get());
+            t.scale, out.res.get());
     });
     return out;
 }
@@ -1141,13 +1138,11 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
                                    const std::int64_t* lv, const double* lf,
                                    const std::int64_t* blk, int n_levels, std::int64_t n_blocks,
                                    int group_nodes, int dilate, const double* origin,
-                                   const double* basis, const double* center, const float* box,
-                                   const int* pt_lo, const int* pt_hi, const int* child_lo,
-                                   const int* child_hi, const int* slot, float theta, int n_src,
-                                   int order, const float* rec, int n_dir, double scale, float* q,
-                                   int nf, const std::int64_t* fine_off, float* fine,
+                                   const double* basis, const TreeField& tree, float* q, int nf,
+                                   const std::int64_t* fine_off, float* fine,
                                    cudaStream_t stream) {
     constexpr const char* kOrigin = "lattice_sample";
+    const int n_dir = tree.n_dir;
     if (n_all <= 0 || n_blocks <= 0) return 0;
     const int n_bound = static_cast<int>(n_blocks);
     const ScratchBuffer<unsigned char> want =
@@ -1184,12 +1179,11 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
     const ScratchBuffer<int> totals = scratch_alloc<int>(2, stream, kOrigin, "totals");
     lattice_group_kernel<<<grid_for(n_blocks + 1), kBlock, 0, stream>>>(
         lv, lf, blk, n_levels, n_blocks, group_nodes, packed_sum.get(), origin, basis,
-        center, idx.get(), pts.get(), groups.get(), group_lo.get(), group_hi.get(), totals.get());
+        tree.center, idx.get(), pts.get(), groups.get(), group_lo.get(), group_hi.get(),
+        totals.get());
 
-    const GroupedField f =
-        grouped_field(groups.get(), group_lo.get(), group_hi.get(), n_bound, totals.get(),
-                      pts.get(), box, pt_lo, pt_hi, child_lo, child_hi, slot, theta, n_src, order,
-                      rec, n_dir, scale, stream, kOrigin);
+    const GroupedField f = grouped_field(groups.get(), group_lo.get(), group_hi.get(), n_bound,
+                                         totals.get(), pts.get(), tree, stream, kOrigin);
     const int nn = f.n_points;
     if (nn == 0) return 0;
     lattice_store_kernel<<<grid_for(static_cast<std::int64_t>(nn) * n_dir), kBlock, 0, stream>>>(
@@ -1276,12 +1270,10 @@ __global__ void at_scatter_kernel(const float* __restrict__ res, const int* __re
 
 }  // namespace
 
-void launch_qtree_at(const double* points, double group_mm, int n, const double* center,
-                     const float* box, const int* pt_lo,
-                     const int* pt_hi, const int* child_lo, const int* child_hi, const int* slot,
-                     float theta, int n_src, int order, const float* rec, int n_dir,
-                     double scale, float* out, cudaStream_t stream) {
+void launch_qtree_at(const double* points, double group_mm, int n, const TreeField& tree,
+                     float* out, cudaStream_t stream) {
     constexpr const char* kOrigin = "qtree_at";
+    const double* center = tree.center;
     if (n <= 0) return;
     const ScratchBuffer<unsigned long long> key =
         scratch_alloc<unsigned long long>(n, stream, kOrigin, "key");
@@ -1321,10 +1313,9 @@ void launch_qtree_at(const double* points, double group_mm, int n, const double*
         points, group_mm, perm.get(), head.get(), gid.get(), n, center, pts.get(), groups.get(),
         group_lo.get(), group_hi.get(), totals.get());
     const GroupedField f = grouped_field(groups.get(), group_lo.get(), group_hi.get(), n,
-                                         totals.get(), pts.get(), box, pt_lo, pt_hi, child_lo,
-                                         child_hi, slot, theta, n_src, order, rec, n_dir, scale,
-                                         stream, kOrigin, fault.get());
-    const int w = 3 * n_dir;
+                                         totals.get(), pts.get(), tree, stream, kOrigin,
+                                         fault.get());
+    const int w = 3 * tree.n_dir;
     at_scatter_kernel<<<grid_for(static_cast<std::int64_t>(n) * w), kBlock, 0, stream>>>(
         f.res.get(), perm.get(), n, w, out);
 }
