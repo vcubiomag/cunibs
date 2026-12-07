@@ -469,9 +469,15 @@ void launch_coarse_gemv(int n, const __half* ainv, float scale, const float* b, 
                    x);
 }
 
-// Setup-only: one thread per row takes the row's max |a_ij| as its scale, then lays the row out
-// in its slots as a_ij / scale in fp16, with a zero in each far column's low-half slot. An
-// all-zero row keeps a scale of 1 so the reciprocal stays finite.
+// A row's max |a_ij|, or 1 for an all-zero row so the reciprocal stays finite.
+__device__ __forceinline__ float vc_row_scale(const float* __restrict__ src, int begin, int end) {
+    float scale = 0.0f;
+    for (int j = begin; j < end; ++j) scale = fmaxf(scale, fabsf(src[j]));
+    return scale > 0.0f ? scale : 1.0f;
+}
+
+// Setup-only: one thread per row takes vc_row_scale as its scale, then lays the row out in its
+// slots as a_ij / scale in fp16, with a zero in each far column's low-half slot.
 __global__ void __launch_bounds__(kBlock)
     vc_pack_values_kernel(int n, const int* __restrict__ row_ptr,
                           const int* __restrict__ slot_ptr, const std::int16_t* __restrict__ cols,
@@ -479,14 +485,10 @@ __global__ void __launch_bounds__(kBlock)
                           float* __restrict__ row_scale) {
     const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= n) return;
-    const int row_b = row_ptr[row];
-    const int row_e = row_ptr[row + 1];
-    float scale = 0.0f;
-    for (int j = row_b; j < row_e; ++j) scale = fmaxf(scale, fabsf(src[j]));
-    if (!(scale > 0.0f)) scale = 1.0f;
+    const float scale = vc_row_scale(src, row_ptr[row], row_ptr[row + 1]);
     row_scale[row] = scale;
     const float inv = 1.0f / scale;
-    int j = row_b;
+    int j = row_ptr[row];
     for (int s = slot_ptr[row]; s < slot_ptr[row + 1]; ++s) {
         dst[s] = (cols[s] > kSlotNearMax) ? __float2half(0.0f) : __float2half(src[j++] * inv);
     }
@@ -537,14 +539,10 @@ __global__ void __launch_bounds__(kBlock)
                         __half* __restrict__ dst, float* __restrict__ row_scale) {
     const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (row >= n) return;
-    const int row_b = row_ptr[row];
-    const int row_e = row_ptr[row + 1];
-    float scale = 0.0f;
-    for (int j = row_b; j < row_e; ++j) scale = fmaxf(scale, fabsf(src[j]));
-    if (!(scale > 0.0f)) scale = 1.0f;
+    const float scale = vc_row_scale(src, row_ptr[row], row_ptr[row + 1]);
     row_scale[row] = scale;
     const float inv = 1.0f / scale;
-    int j = row_b;
+    int j = row_ptr[row];
     int o = out_ptr[row];
     for (int s = slot_ptr[row]; s < slot_ptr[row + 1]; ++s) {
         const std::int16_t c = cols[s];
@@ -697,18 +695,15 @@ void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const
     lvl.dinv = device_clone(dinv, static_cast<std::size_t>(n_rows), stream, "level dinv");
     lvl.p_row_ptr =
         device_clone(p_row_ptr, static_cast<std::size_t>(n_rows) + 1, stream, "level P ptr");
-    lvl.p_col_idx =
-        device_clone(p_col_idx, static_cast<std::size_t>(p_nnz), stream, "level P idx");
-    lvl.p_values = device_clone(p_values, static_cast<std::size_t>(p_nnz), stream, "level P val");
     lvl.r_row_ptr =
         device_clone(r_row_ptr, static_cast<std::size_t>(n_coarse) + 1, stream, "level R ptr");
     lvl.r_col_idx =
         device_clone(r_col_idx, static_cast<std::size_t>(p_nnz), stream, "level R idx");
-    lvl.r_values = device_clone(r_values, static_cast<std::size_t>(p_nnz), stream, "level R val");
     // The finest level's transfers carry most of a cycle's transfer bytes, so they are packed:
     // fp16 values, which P's entries span within the normal range, and P's columns as offsets.
     // R's values round the same fp32 numbers P's do, so R stays P's exact transpose and the cycle
     // symmetric. The coarser levels' transfers are small and hold entries below fp16's range.
+    bool packed = false;
     if (levels_.empty()) {
         const std::size_t pn = static_cast<std::size_t>(p_nnz);
         lvl.p_base = device_alloc<int>(static_cast<std::size_t>(n_rows), "level P base");
@@ -717,21 +712,23 @@ void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const
         lvl.r_half = device_alloc<__half>(pn, "level R half");
         const ScratchBuffer<int> wide = scratch_alloc<int>(1, stream, "vcycle", "P wide");
         zero_async(wide.get(), 1, stream, "vcycle", "P wide");
-        launch_threads(n_rows, vc_pack_p_kernel, stream, n_rows, lvl.p_row_ptr.get(),
-                       lvl.p_col_idx.get(), lvl.p_values.get(), lvl.p_base.get(), lvl.p_off.get(),
-                       lvl.p_half.get(), wide.get());
-        launch_threads(p_nnz, vc_scale_half_kernel, stream, p_nnz, lvl.r_values.get(), 1.0f,
+        launch_threads(n_rows, vc_pack_p_kernel, stream, n_rows, p_row_ptr, p_col_idx, p_values,
+                       lvl.p_base.get(), lvl.p_off.get(), lvl.p_half.get(), wide.get());
+        launch_threads(p_nnz, vc_scale_half_kernel, stream, p_nnz, r_values, 1.0f,
                        lvl.r_half.get());
-        if (read_back(wide.get(), stream, "vcycle", "P wide") != 0) {
+        packed = read_back(wide.get(), stream, "vcycle", "P wide") == 0;
+        if (!packed) {
             lvl.p_base.reset();
             lvl.p_off.reset();
             lvl.p_half.reset();
             lvl.r_half.reset();
-        } else {
-            lvl.p_col_idx.reset();
-            lvl.p_values.reset();
-            lvl.r_values.reset();
         }
+    }
+    if (!packed) {
+        const std::size_t pn = static_cast<std::size_t>(p_nnz);
+        lvl.p_col_idx = device_clone(p_col_idx, pn, stream, "level P idx");
+        lvl.p_values = device_clone(p_values, pn, stream, "level P val");
+        lvl.r_values = device_clone(r_values, pn, stream, "level R val");
     }
     sync_stream(stream, "vcycle", "level copies");
     levels_.push_back(std::move(lvl));
