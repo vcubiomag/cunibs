@@ -322,13 +322,10 @@ def _pack_msh(
     tet_tags: npt.ArrayLike,
     tris_1based: npt.ArrayLike,
     tri_tags: npt.ArrayLike,
-    extra_blocks: Sequence[tuple[int, int, bytes]] = (),
 ) -> bytes:
     """Serialize a binary Gmsh 2.2 mesh in the dialect :func:`parse_msh_binary` reads.
 
-    Element ids are assigned triangles first, then tetrahedra. ``extra_blocks`` appends raw
-    ``(elem_type, count, payload)`` blocks after the tets, which the tests use to exercise the
-    reader's element-skipping path.
+    Element ids are assigned triangles first, then tetrahedra.
     """
     nodes = np.ascontiguousarray(nodes_mm, dtype=np.float64).reshape(-1, 3)
     tets = np.ascontiguousarray(tets_1based, dtype=np.int32).reshape(-1, 4)
@@ -356,26 +353,22 @@ def _pack_msh(
     tet_blk[:, 2] = tet_tags
     tet_blk[:, 3:] = tets
 
-    total = n_tri + n_tet + sum(count for _, count, _ in extra_blocks)
-
-    parts = [
-        b"$MeshFormat\n2.2 1 8\n",
-        struct.pack("<i", 1),
-        b"\n$EndMeshFormat\n",
-        b"$Nodes\n%d\n" % n_nodes,
-        node_rec.tobytes(),
-        b"$EndNodes\n",
-        b"$Elements\n%d\n" % total,
-        struct.pack("<3i", 2, n_tri, 2),
-        tri_blk.tobytes(),
-        struct.pack("<3i", 4, n_tet, 2),
-        tet_blk.tobytes(),
-    ]
-    for elem_type, count, payload in extra_blocks:
-        parts.append(struct.pack("<3i", elem_type, count, 2))
-        parts.append(payload)
-    parts.append(b"$EndElements\n")
-    return b"".join(parts)
+    return b"".join(
+        [
+            b"$MeshFormat\n2.2 1 8\n",
+            struct.pack("<i", 1),
+            b"\n$EndMeshFormat\n",
+            b"$Nodes\n%d\n" % n_nodes,
+            node_rec.tobytes(),
+            b"$EndNodes\n",
+            b"$Elements\n%d\n" % (n_tri + n_tet),
+            struct.pack("<3i", 2, n_tri, 2),
+            tri_blk.tobytes(),
+            struct.pack("<3i", 4, n_tet, 2),
+            tet_blk.tobytes(),
+            b"$EndElements\n",
+        ]
+    )
 
 
 _H5_FORMAT_VERSION = 1

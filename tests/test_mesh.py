@@ -6,8 +6,21 @@ import struct
 import numpy as np
 import pytest
 
-from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh, load_mesh, parse_msh_binary
-from cunibs.mesh import _pack_msh as pack_msh
+from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh, _pack_msh, load_mesh, parse_msh_binary
+
+
+def pack_msh(nodes, tets, tet_tags, tris, tri_tags, extra_blocks=()):
+    """A packed mesh with raw ``(elem_type, count, payload)`` element blocks after its tets."""
+    blob = _pack_msh(nodes, tets, tet_tags, tris, tri_tags)
+    head, opener, rest = blob.partition(b"$EndNodes\n$Elements\n")
+    count, _, body = rest.partition(b"\n")
+    extra = b"".join(
+        struct.pack("<3i", elem_type, n, 2) + payload for elem_type, n, payload in extra_blocks
+    )
+    total = int(count) + sum(n for _, n, _ in extra_blocks)
+    closer = b"$EndElements\n"
+    return head + opener + b"%d\n" % total + body.removesuffix(closer) + extra + closer
+
 
 # Node 5 is unused and must be removed during reindexing.
 _NODES = np.array(
