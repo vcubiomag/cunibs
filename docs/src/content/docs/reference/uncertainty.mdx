@@ -49,19 +49,18 @@ Its means differ from the nominal conductivities a forward simulation uses, so t
 ## `ConductivityUQConfig`
 
 ```python
-uq.ConductivityUQConfig(prior=uq.SATURNINO_2019, n_samples=500, seed=0, design="random")
+uq.ConductivityUQConfig(prior=uq.SATURNINO_2019, n_samples=500, seed=0)
 ```
 
 | Parameter | Description |
 | --- | --- |
 | `prior` | The `Prior` to draw from. |
-| `n_samples` | Positive number of draws. With `design="saltelli"`, the number of base draws. |
+| `n_samples` | Positive number of independent draws. |
 | `seed` | Nonnegative random seed. |
-| `design` | `"random"` solves `n_samples` independent draws. `"saltelli"` solves `n_samples * (P + 2)` draws for `P` varying tissues in the layout of Saltelli et al. (2010), which total-order Sobol indices need. |
 
 Each tissue draws from its own random stream, seeded by `seed` and the tissue's tag. With the same seed, draw `k` of a tissue is the same value on every subject and placement, whichever other tissues vary, and changing one tissue's distribution leaves the other tissues' draws unchanged.
 
-`config.draw(mesh_tags)` returns the `ConductivityDraws` for a mesh holding the volume tags `mesh_tags`. A tissue of the prior that the mesh does not hold is skipped with a warning, and a prior that names none of the mesh's tissues raises an error. `str(config)` gives the prior, sample count, seed and design.
+`config.draw(mesh_tags)` returns the `ConductivityDraws` for a mesh holding the volume tags `mesh_tags`. A tissue of the prior that the mesh does not hold is skipped with a warning, and a prior that names none of the mesh's tissues raises an error. `str(config)` gives the prior, sample count and seed.
 
 ## `ConductivityDraws`
 
@@ -84,12 +83,14 @@ Conductivity vectors to solve, as one array of positive values in S/m per tissue
 ```python
 def simulate_conductivity_uq(
     self, coil, placement, conductivity=None, didt=1e6, *,
-    moments=False, record_rois={}, percentiles=(99.9,), recovery="harmonic",
+    moments=False, sobol_maps=False, record_rois={}, percentiles=(99.9,),
+    recovery="harmonic",
 ) -> ConductivityUQResult: ...
 
 def iter_simulate_conductivity_uq(
     self, coil, placements, conductivity=None, didt=1e6, *,
-    moments=False, record_rois={}, percentiles=(99.9,), recovery="harmonic",
+    moments=False, sobol_maps=False, record_rois={}, percentiles=(99.9,),
+    recovery="harmonic",
 ) -> Iterator[ConductivityUQResult]: ...
 ```
 
@@ -97,6 +98,7 @@ def iter_simulate_conductivity_uq(
 | --- | --- |
 | `conductivity` | A `ConductivityUQConfig`, a `ConductivityDraws`, or `None` for `ConductivityUQConfig()`. |
 | `moments` | Keep the per-tetrahedron mean, standard deviation and coefficient of variation of field magnitude. |
+| `sobol_maps` | Return each varying tissue's Sobol indices of field magnitude in every tetrahedron. Needs a `ConductivityUQConfig`. See [Sobol maps](#sobol-maps). |
 | `record_rois` | ROIs from `subject.roi` or `resolve_target` whose volume-weighted mean field magnitude is recorded per draw. A name may not be `"focality"`, `"center_of_gravity"` or a percentile name such as `"p99"`. |
 | `percentiles` | Up to 15 percentiles of gray-matter field magnitude recorded per draw. |
 | `recovery` | As for [`simulate`](../simulation/#subjectsimulate-and-subjectiter_simulate), applied to every draw before any statistic. |
@@ -115,20 +117,58 @@ Each placement is a `Placement` or a `CoilPose`. `simulate_conductivity_uq` retu
 | `roi_samples[name]` | Volume-weighted ROI mean of field magnitude per draw, in V/m. |
 | `mean_field` | Gray-matter `FieldMetrics` of the mean field magnitude map. |
 | `mean_magnE`, `std_magnE`, `cov_magnE` | With `moments=True`, one value per tetrahedron in subject mesh order. Mean and standard deviation are in V/m. |
+| `sobol_maps` | With `sobol_maps=True`, a `SobolMaps`. Otherwise `None`. |
 
 The gray-matter outputs are empty or `None` on a mesh without gray matter. Per-draw outputs follow the rows of `sigma_samples`.
 
 | Method | Returns |
 | --- | --- |
-| `describe(output)` | A `SampleSummary` with the mean, standard deviation, coefficient of variation, 2.5th, 50th and 97.5th percentiles, and the Monte Carlo standard errors of the mean and standard deviation. A Saltelli run is described by its two independent blocks of draws. |
-| `sobol(output, n_bins=None)` | Each varying tissue's `SobolIndex(first, total)`, keyed by tag. |
+| `describe(output)` | A `SampleSummary` with the mean, standard deviation, coefficient of variation, 2.5th, 50th and 97.5th percentiles, and the Monte Carlo standard errors of the mean and standard deviation. |
+| `sobol(output, n_bootstrap=1000)` | A `SobolIndices` holding each varying tissue's `SobolIndex`. |
 | `mean_field_metrics(region="gray_matter")` | `FieldMetrics` of the mean map for any region. A region other than gray matter needs `moments=True`. |
 | `save(path)`, `ConductivityUQResult.load(path)` | Write or read the result, with its config, in cuNIBS HDF5 format. |
 
 `output` is a recorded percentile name such as `"p99.9"`, `"focality"`, `"center_of_gravity"` (each draw's distance in mm from the mean centre of gravity), or a recorded ROI name.
 
-With `design="random"`, `sobol` estimates the first-order index from the draws themselves (Plischke, Borgonovo and Smith 2013). It sorts the draws by one tissue's conductivity, splits them into `n_bins` bins of equal count (by default the square root of the number of draws), and divides the variance of the bin means, less its expected sampling part, by the output's variance. `total` is `None`. With `design="saltelli"`, the first-order index uses the estimator of Saltelli et al. (2010) and the total-order index that of Jansen (1999). Sobol indices assume independent tissues, so a result from supplied draws has none.
+### Sobol indices
+
+`sobol` fits a polynomial chaos expansion to the draws by least squares (Sudret 2008) and reads the indices from its coefficients. The polynomials are orthonormal to each tissue's distribution: Jacobi polynomials for `Beta`, Legendre polynomials for `Uniform`. The expansion holds every product of them up to a total degree. Each output takes the degree, up to 5, that predicts left-out draws best, among the degrees whose term count is at most a third of the number of draws. `P` tissues at degree `d` have `(P + d)! / (P! d!)` terms, so six tissues need 84 draws for degree 2, 252 for degree 3 and 630 for degree 4. Fewer than `3 (P + 1)` draws raise an error.
+
+`SobolIndices` maps each varying tissue, by tag or by name, to its `SobolIndex`, and prints as a table.
+
+| `SobolIndex` field | Meaning |
+| --- | --- |
+| `first` | Share of the output's variance the tissue explains on its own. |
+| `total` | Share it explains with its interactions included. |
+| `first_interval`, `total_interval` | 95% intervals as `(low, high)`. |
+
+| `SobolIndices` attribute | Meaning |
+| --- | --- |
+| `interactions`, `interactions_interval` | One minus the sum of the first-order indices, with its 95% interval. |
+| `r2` | Leave-one-out coefficient of determination of the expansion. `1 - r2` is the share of the variance the expansion does not predict, which the intervals do not cover. |
+| `degree` | Total degree the output chose. |
+
+The intervals come from refitting the chosen expansion to `n_bootstrap` resamples of the draws, seeded by the config's seed. An output that does not vary has indices of zero. Sobol indices assume independent tissues, so a result from supplied draws has none.
+
+`uq.fit_sobol(prior, tags, sigma, outputs, *, n_bootstrap=1000, seed=0)` fits several outputs at once, where `sigma` is `(n, P)` and `outputs` is `(n, K)`. It returns a `SobolFit` with `first` and `total` of shape `(P, K)`, `interactions`, `r2` and `degree` of shape `(K,)`, and the replicates `first_replicates`, `total_replicates` of shape `(n_bootstrap, P, K)` and `interactions_replicates`. Every output sees the same resamples. Results that solved the same draws, such as several placements or subjects under one config, are not independent, so take the interval of a statistic over them, such as a cohort median, from the replicates of that statistic.
+
+### Sobol maps
+
+With `sobol_maps=True` the run fits one polynomial chaos expansion to the field magnitude in every tetrahedron and returns the indices as a `SobolMaps`. The expansion's regression weights depend only on the draws, so each coefficient is a weighted sum of the draws' fields, which the run accumulates as it solves, 32 draws at a time. No other per-draw field is stored.
+
+The expansion has degree 3 with hyperbolic truncation (Blatman and Sudret 2011): each tissue's own terms up to degree 3 and the products of two tissues' linear terms. `P` tissues have `1 + 3 P + P (P - 1) / 2` terms, 34 for six tissues, and the run needs three draws per term. The degree is the same in every element and for any number of draws.
+
+| `SobolMaps` attribute | Meaning |
+| --- | --- |
+| `tissues` | Volume tags of the varying tissues. |
+| `first`, `total` | First-order and total indices as float32 with shape `(len(tissues), n_tet)`, rows in `tissues` order and columns in subject mesh order. |
+| `interactions` | Share of each element's variance no tissue explains on its own, with shape `(n_tet,)`. |
+| `maps[tissue]` | That tissue's `SobolMap(first, total)`, by tag or by name. |
+
+An element whose field does not vary has indices of zero. The maps carry no intervals and no `r2`, since an element keeps its coefficients and not its draws. To check an element, record it as an ROI and compare with `sobol`. The maps do not depend on how many draws solve at once, and a rerun reproduces them bit for bit.
+
+During the run the maps hold four bytes per tetrahedron for every term and every staged draw on the device, about 1.2 GB for a head of 4.8 million tetrahedra and six tissues. The returned maps take 230 MB on the host for that head. `save` writes them and `load` reads them back.
 
 ## `cunibs.uq`
 
-`uq.build_conductivity_uq_precompute(ctx, tags)` builds a reusable `ConductivityUQPrecompute` for the varying tissues `tags`. `uq.run_conductivity_uq(ctx, pre, coil, placement, draws, *, pose=None, ...)` solves one placement at every vector of `draws`, whose tags must match the precompute's, and returns a result with device moment arrays. Use `to_numpy()` when you need them on the host. It records `placement` in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.
+`uq.build_conductivity_uq_precompute(ctx, tags)` builds a reusable `ConductivityUQPrecompute` for the varying tissues `tags`. `uq.run_conductivity_uq(ctx, pre, coil, placement, draws, *, pose=None, ...)` solves one placement at every vector of `draws`, whose tags must match the precompute's, and returns a result with device moment arrays, and device Sobol maps with `sobol_maps=True`. Use `to_numpy()` when you need them on the host. It records `placement` in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.

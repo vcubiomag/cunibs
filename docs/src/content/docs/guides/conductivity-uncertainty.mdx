@@ -80,19 +80,42 @@ config = uq.ConductivityUQConfig(wider_csf, n_samples=500)
 
 ## Which tissue matters
 
-`sobol` gives each varying tissue's first-order Sobol index: the share of an output's variance that tissue's conductivity explains on its own.
+`sobol` gives each varying tissue's Sobol indices for one output. The first-order index is the share of the output's variance that tissue's conductivity explains on its own. The total index adds the share it explains through interactions with other tissues.
 
 ```python
 indices = result.sobol("cortex")
+print(indices)
+gray = indices["gray_matter"]
+gray.first, gray.first_interval
+indices.interactions, indices.r2
 ```
 
-The first-order indices come from the same draws. The share they leave unexplained, one minus their sum, bounds what interactions between tissues contribute. To measure each tissue's total effect, interactions included, run the Saltelli design. It solves `n_samples * (P + 2)` draws for `P` varying tissues, about 4,000 for the default model at 500 samples.
+The indices come from the draws already solved. cuNIBS fits a polynomial chaos expansion to them and reads the indices from its coefficients, so they need no extra solves.
+
+- Each index carries a 95% interval for the sampling error of the draws.
+- `interactions` is the share of the variance no tissue explains on its own.
+- `r2` says how well the expansion predicts draws it was not fitted to. Near one, the indices describe the output. If it is well below one, the output is too irregular for the expansion at this number of draws, so solve more draws.
+
+More draws let the expansion reach a higher degree. With the default prior's six tissues, 500 draws support degree 3 and 630 support degree 4.
+
+### Where each tissue matters
+
+An ROI's indices describe one number. To see which tissue drives the field's variability at every point of the head, ask the run for Sobol maps.
 
 ```python
-config = uq.ConductivityUQConfig(n_samples=500, design="saltelli")
+    result = subject.simulate_conductivity_uq(coil, placement, config, sobol_maps=True)
+    maps = result.sobol_maps
+    gray = maps["gray_matter"]
+    gray.first, gray.total
+    maps.interactions
 ```
 
-With that design, each `SobolIndex` holds both `first` and `total`.
+`gray.first` and `gray.total` hold one index per tetrahedron in subject mesh order: the share of that element's variance of field magnitude that gray-matter conductivity explains on its own, and with its interactions. `maps.first` and `maps.total` stack every varying tissue, with rows in `maps.tissues` order.
+
+- The run fits the expansion while it solves, so the maps need no extra solves. They add 10 to 20% to the run time, most of it for recovering the field in every tissue and copying the maps to the host.
+- Every element uses the same expansion: degree 3 in each tissue, plus the products of pairs of tissues. With six tissues it has 34 terms and needs at least 102 draws.
+- The maps carry no intervals and no `r2`. To check them at a place you care about, record an ROI there and compare with `result.sobol`.
+- An element whose field does not vary has indices of zero.
 
 ## Other outputs
 
@@ -103,9 +126,10 @@ With that design, each `SobolIndex` holds both `first` and `total`.
 | How far does the stimulated spot move? | `describe("center_of_gravity")`, each draw's distance from the mean centre of gravity of that volume. |
 | How does the field vary in my ROI? | `roi_samples[name]`, one volume-weighted ROI mean per draw. |
 | Where is the field most variable relative to its mean? | Retain `moments=True` and examine `cov_magnE`. |
+| Which tissue drives the variability at each point? | Request `sobol_maps=True` and examine `sobol_maps`. |
 | What does the average field look like? | `mean_field`, the gray-matter metrics of the mean field magnitude map. |
 
-Use `iter_simulate_conductivity_uq` to run the same analysis for several placements. Each placement solves the same draws. Consume each result in turn to avoid accumulating full moment arrays in memory.
+Use `iter_simulate_conductivity_uq` to run the same analysis for several placements. Each placement solves the same draws. Consume each result in turn to avoid accumulating full moment arrays and Sobol maps in memory.
 
 ## Your own conductivity values
 
@@ -118,4 +142,4 @@ compact = np.linspace(0.003, 0.012, 16)
 draws = uq.ConductivityDraws({"cortical_bone": compact, "cancellous_bone": 3.6 * compact})
 ```
 
-Pass `draws` where the examples pass `config`. The result holds the same per-draw outputs. Sobol indices need independently drawn tissues, so they come only from a `ConductivityUQConfig`.
+Pass `draws` where the examples pass `config`. The result holds the same per-draw outputs. Sobol indices and maps need independently drawn tissues, so they come only from a `ConductivityUQConfig`.
