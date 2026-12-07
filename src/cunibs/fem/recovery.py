@@ -541,19 +541,20 @@ class RecoveredField(NamedTuple):
         *,
         zeroed: bool = False,
         vectors: bool = True,
+        magnE: list[cp.ndarray] | None = None,
     ) -> RecoveredField:
         """Buffers for ``k`` placements against ``op``.
 
         A recovery limited to some tissues leaves the other elements unwritten; ``zeroed`` makes
         those read as zero for a caller that reduces over every element. ``vectors=False`` leaves
         out the per-element field, which is the largest of the three, for a caller that reads only
-        ``magnE``.
+        ``magnE``. ``magnE`` gives the ``k`` magnitude buffers for a caller that owns them.
         """
         new = cp.zeros if zeroed else cp.empty
         return cls(
             E_slots=[cp.empty((op.n_slots, 3), dtype=cp.float32) for _ in range(k)],
             E=[new((n_tet, 3), dtype=cp.float32) for _ in range(k)] if vectors else [],
-            magnE=[new(n_tet, dtype=cp.float32) for _ in range(k)],
+            magnE=[new(n_tet, dtype=cp.float32) for _ in range(k)] if magnE is None else magnE,
         )
 
 

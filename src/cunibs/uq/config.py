@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, get_args
+from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
@@ -16,8 +16,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from cunibs.uq.prior import TissueMapping
-
-type Design = Literal["random", "saltelli"]
 
 
 def _check_count(name: str, value: int, minimum: int) -> int:
@@ -33,39 +31,26 @@ class ConductivityUQConfig:
     ``prior`` names the tissues that vary and their distributions; every other tissue keeps its
     nominal conductivity. The default is :data:`~cunibs.uq.SATURNINO_2019`.
 
-    ``design="random"`` solves ``n_samples`` independent draws. ``design="saltelli"`` solves
-    ``n_samples * (P + 2)`` draws for ``P`` varying tissues in the layout of Saltelli et al. (2010),
-    which :meth:`~cunibs.uq.ConductivityUQResult.sobol` needs for total-order indices.
-
-    Each tissue draws from its own random stream, seeded by ``seed`` and its tag, so draw ``k`` of a
-    tissue is the same on every subject and placement, whichever other tissues vary.
+    The ``n_samples`` draws are independent. Each tissue draws from its own random stream, seeded
+    by ``seed`` and its tag, so draw ``k`` of a tissue is the same on every subject and placement,
+    whichever other tissues vary.
     """
 
     prior: Prior
     n_samples: int
     seed: int
-    design: Design
 
     def __init__(
         self,
         prior: Prior = SATURNINO_2019,
         n_samples: int = 500,
         seed: int = 0,
-        design: Design = "random",
     ) -> None:
         if not isinstance(prior, Prior):
             raise TypeError(f"prior must be a uq.Prior, got {type(prior).__name__}.")
-        n = _check_count("n_samples", n_samples, 1)
-        if design not in get_args(Design.__value__):
-            raise ValueError(
-                f"design must be one of {get_args(Design.__value__)}, got {design!r}."
-            )
-        if design == "saltelli" and n < 2:
-            raise ValueError("The Saltelli design needs n_samples >= 2.")
         object.__setattr__(self, "prior", prior)
-        object.__setattr__(self, "n_samples", n)
+        object.__setattr__(self, "n_samples", _check_count("n_samples", n_samples, 1))
         object.__setattr__(self, "seed", _check_count("seed", seed, 0))
-        object.__setattr__(self, "design", design)
 
     def draw(self, mesh_tags: Iterable[int]) -> ConductivityDraws:
         """The conductivities this configuration solves on a mesh holding ``mesh_tags``.
@@ -87,39 +72,20 @@ class ConductivityUQConfig:
                 f"their elements (it holds {sorted(present)}).",
                 stacklevel=2,
             )
-        a = self._quantiles(tags, 0)
-        if self.design == "saltelli":
-            b = self._quantiles(tags, 1)
-            blocks = [a, b]
-            for j in range(len(tags)):
-                ab = a.copy()
-                ab[:, j] = b[:, j]
-                blocks.append(ab)
-            u = np.concatenate(blocks)
-        else:
-            u = a
+        # Each column comes from its own tissue's stream, so a tissue's draws do not depend on
+        # which other tissues vary. The trailing zero keeps the streams earlier versions drew.
+        u = np.stack(
+            [np.random.default_rng([self.seed, tag, 0]).random(self.n_samples) for tag in tags],
+            axis=1,
+        )
         u_dev = cp.asarray(u)
         sigma = cp.empty_like(u_dev)
         for j, tag in enumerate(tags):
             sigma[:, j] = self.prior[tag].ppf(u_dev[:, j])
         return ConductivityDraws._make(tags, cp.asnumpy(sigma), self)
 
-    def _quantiles(self, tags: tuple[int, ...], stream: int) -> npt.NDArray[np.float64]:
-        """``(n_samples, len(tags))`` uniforms, each column from its own tissue's stream."""
-        return np.stack(
-            [
-                np.random.default_rng([self.seed, tag, stream]).random(self.n_samples)
-                for tag in tags
-            ],
-            axis=1,
-        )
-
     def __str__(self) -> str:
-        if self.design == "saltelli":
-            layout = f"Saltelli design on {self.n_samples} base draws"
-        else:
-            layout = f"{self.n_samples} independent draws"
-        return f"{layout}, seed {self.seed}: {self.prior}"
+        return f"{self.n_samples} independent draws, seed {self.seed}: {self.prior}"
 
 
 @dataclass(frozen=True, eq=False, init=False)

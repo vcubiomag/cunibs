@@ -53,9 +53,6 @@ def _uniform_draws(n, p, seed=0):
     return np.random.default_rng(seed).uniform(0.1, 0.5, size=(n, p))
 
 
-_RANDOM = uq.ConductivityUQConfig(n_samples=4)
-
-
 def test_describe_reports_the_spread_and_its_monte_carlo_error():
     y = np.random.default_rng(1).normal(2.0, 0.1, 4000)
     d = _result(_uniform_draws(4000, 1), {"m1": y}).describe("m1")
@@ -87,27 +84,103 @@ def test_describe_unknown_output_lists_what_is_available():
         bare.describe("focality")
 
 
-def test_given_data_sobol_finds_the_driving_tissue():
-    sigma = _uniform_draws(4000, 3, seed=2)
-    r = _result(sigma, {"m1": sigma[:, 0] ** 3}, config=_RANDOM)
-    s = r.sobol("m1")
-    assert s[1].first == pytest.approx(1.0, abs=0.02)
-    assert s[2].first < 0.01 and s[3].first < 0.01
-    assert all(v.total is None for v in s.values())
+def _config(p, family=uq.Uniform, lo=0.1, hi=0.5):
+    return uq.ConductivityUQConfig(uq.Prior({t: family(lo, hi) for t in range(1, p + 1)}))
 
 
-def test_given_data_sobol_splits_an_additive_output_by_variance():
-    """y = 2 x1 + x2 over equal-variance inputs: first-order indices 4/5 and 1/5."""
-    sigma = _uniform_draws(20000, 2, seed=3)
-    r = _result(sigma, {"m1": 2 * sigma[:, 0] + sigma[:, 1]}, config=_RANDOM)
+def _standard(sigma, lo=0.1, hi=0.5):
+    """The draws mapped to [-1, 1] over the prior's range."""
+    return 2.0 * (sigma - lo) / (hi - lo) - 1.0
+
+
+def test_sobol_finds_the_driving_tissue():
+    sigma = _uniform_draws(400, 3, seed=2)
+    r = _result(sigma, {"m1": sigma[:, 0] ** 3}, config=_config(3))
     s = r.sobol("m1")
-    assert s[1].first == pytest.approx(0.8, abs=0.02)
-    assert s[2].first == pytest.approx(0.2, abs=0.02)
+    assert s[1].first == pytest.approx(1.0, abs=1e-9)
+    assert s[1].total == pytest.approx(1.0, abs=1e-9)
+    assert s[2].total < 1e-9 and s[3].total < 1e-9
+    assert s.interactions == pytest.approx(0.0, abs=1e-9)
+    assert s.r2 == pytest.approx(1.0, abs=1e-9)
+
+
+def test_sobol_splits_main_effects_and_interactions_by_variance():
+    """y = x1 + x2^2 + x1 x3 over uniform inputs on [-1, 1]: the three terms are orthogonal,
+    with variances 1/3, 4/45 and 1/9."""
+    sigma = _uniform_draws(400, 3, seed=3)
+    x = _standard(sigma)
+    r = _result(sigma, {"m1": x[:, 0] + x[:, 1] ** 2 + x[:, 0] * x[:, 2]}, config=_config(3))
+    s = r.sobol("m1")
+    np.testing.assert_allclose([s[t].first for t in (1, 2, 3)], [15 / 24, 4 / 24, 0], atol=1e-9)
+    np.testing.assert_allclose(
+        [s[t].total for t in (1, 2, 3)], [20 / 24, 4 / 24, 5 / 24], atol=1e-9
+    )
+    assert s.interactions == pytest.approx(5 / 24, abs=1e-9)
+    # An output inside the expansion is refitted exactly on every resample.
+    assert s[1].first_interval == pytest.approx((15 / 24, 15 / 24), abs=1e-6)
+    assert s.interactions_interval == pytest.approx((5 / 24, 5 / 24), abs=1e-6)
+
+
+def test_the_map_expansion_keeps_main_effects_and_pairwise_products():
+    """The same y = x1 + x2^2 + x1 x3 lies in the map expansion, whose coefficients are a fixed
+    weighting of the draws' outputs."""
+    from cunibs.uq.sobol import map_expansion
+
+    sigma = _uniform_draws(400, 3, seed=3)
+    x = _standard(sigma)
+    expansion = map_expansion(_config(3).prior, (1, 2, 3), sigma)
+    orders = expansion.orders
+    # The constant, three terms a tissue, and one product a pair.
+    assert len(orders) == 1 + 3 * 3 + 3
+    assert orders.sum(axis=1).max() == 3
+    assert orders[(orders > 0).sum(axis=1) == 2].max() == 1
+    power = (expansion.weights @ (x[:, 0] + x[:, 1] ** 2 + x[:, 0] * x[:, 2]))[1:] ** 2
+    first = expansion.first_order[1:].T @ power / power.sum()
+    total = expansion.involved[1:].T @ power / power.sum()
+    np.testing.assert_allclose(first, [15 / 24, 4 / 24, 0], atol=1e-9)
+    np.testing.assert_allclose(total, [20 / 24, 4 / 24, 5 / 24], atol=1e-9)
+
+    with pytest.raises(ValueError, match="at least 39 draws, got 38"):
+        map_expansion(_config(3).prior, (1, 2, 3), sigma[:38])
+
+
+def test_sobol_weighs_the_polynomials_by_a_beta_prior():
+    """y = x1 + x1 x2 over beta(3, 3) inputs on [-1, 1], whose variance is 1/7."""
+    sigma = 0.1 + 0.4 * np.random.default_rng(4).beta(3.0, 3.0, size=(400, 2))
+    x = _standard(sigma)
+    r = _result(sigma, {"m1": x[:, 0] + x[:, 0] * x[:, 1]}, config=_config(2, uq.Beta))
+    s = r.sobol("m1")
+    assert s[1].first == pytest.approx(7 / 8, abs=1e-9)
+    assert s[2].first == pytest.approx(0.0, abs=1e-9)
+    assert s[2].total == pytest.approx(1 / 8, abs=1e-9)
+
+
+def test_sobol_intervals_bracket_a_noisy_output():
+    sigma = _uniform_draws(400, 2, seed=5)
+    x = _standard(sigma)
+    noise = np.random.default_rng(6).normal(0.0, 0.2, 400)
+    s = _result(sigma, {"m1": x[:, 0] + 0.5 * x[:, 1] + noise}, config=_config(2)).sobol("m1")
+    for index in s.values():
+        lo, hi = index.first_interval
+        assert lo < index.first < hi
+    assert s.r2 < 0.99
+
+
+def test_sobol_takes_the_degree_the_draws_support():
+    """A quartic in two tissues has 15 terms, so it needs 45 draws to be fitted."""
+    quartic = {n: _uniform_draws(n, 2, seed=7) for n in (40, 200)}
+    few, many = (
+        _result(sigma, {"m1": _standard(sigma)[:, 0] ** 4}, config=_config(2)).sobol("m1")
+        for sigma in quartic.values()
+    )
+    assert few.degree <= 3 and few.r2 < 0.999
+    assert many.degree >= 4 and many.r2 == pytest.approx(1.0, abs=1e-9)
 
 
 def test_sobol_of_a_constant_output_is_zero():
-    r = _result(_uniform_draws(64, 2), {"m1": np.full(64, 3.0)}, config=_RANDOM)
-    assert r.sobol("m1") == {1: uq.SobolIndex(0.0, None), 2: uq.SobolIndex(0.0, None)}
+    s = _result(_uniform_draws(64, 2), {"m1": np.full(64, 3.0)}, config=_config(2)).sobol("m1")
+    zero = uq.SobolIndex(0.0, 0.0, (0.0, 0.0), (0.0, 0.0))
+    assert dict(s) == {1: zero, 2: zero}
 
 
 def test_sobol_refuses_draws_supplied_directly():
@@ -116,58 +189,32 @@ def test_sobol_refuses_draws_supplied_directly():
         r.sobol("m1")
 
 
-@pytest.mark.parametrize("n_bins", [1, 33])
-def test_given_data_sobol_needs_two_draws_in_each_of_two_bins(n_bins):
-    r = _result(_uniform_draws(64, 1), {"m1": np.arange(64.0)}, config=_RANDOM)
-    with pytest.raises(ValueError, match="n_bins"):
-        r.sobol("m1", n_bins=n_bins)
+def test_sobol_needs_enough_draws_for_a_linear_expansion():
+    r = _result(_uniform_draws(8, 2), {"m1": np.arange(8.0)}, config=_config(2))
+    with pytest.raises(ValueError, match="at least 9 draws"):
+        r.sobol("m1")
 
 
-def _ishigami(sigma):
-    x = (sigma - 1.5) * 2.0 * np.pi
-    return (
-        10.0
-        + np.sin(x[:, 0])
-        + 7.0 * np.sin(x[:, 1]) ** 2
-        + 0.1 * x[:, 2] ** 4 * np.sin(x[:, 0])
-    )
+def test_sobol_prints_each_tissue_by_name():
+    sigma = _uniform_draws(64, 2)
+    s = _result(sigma, {"m1": sigma[:, 0]}, config=_config(2)).sobol("m1")
+    assert "white matter" in str(s) and "interactions" in str(s)
+    assert s["white_matter"] is s[1]
+    assert "csf" not in s
 
 
-# Analytic indices of the Ishigami function with a = 7, b = 0.1 on [-pi, pi]^3.
-_V = 49 / 8 + 0.1 * np.pi**4 / 5 + 0.01 * np.pi**8 / 18 + 0.5
-_V1 = 0.5 * (1 + 0.1 * np.pi**4 / 5) ** 2
-_V13 = 0.01 * np.pi**8 * (1 / 18 - 1 / 50)
-_ISHIGAMI_FIRST = (_V1 / _V, 49 / 8 / _V, 0.0)
-_ISHIGAMI_TOTAL = ((_V1 + _V13) / _V, 49 / 8 / _V, _V13 / _V)
-
-
-def _ishigami_result(design, n):
-    prior = uq.Prior({t: uq.Uniform(1.0, 2.0) for t in (1, 2, 3)})
-    config = uq.ConductivityUQConfig(prior, n_samples=n, seed=3, design=design)
-    draws = config.draw([1, 2, 3])
-    return _result(draws.sigma, {"y": _ishigami(draws.sigma)}, config=config)
-
-
-@pytest.mark.gpu
-def test_given_data_sobol_matches_the_ishigami_indices():
-    s = _ishigami_result("random", 20000).sobol("y")
-    np.testing.assert_allclose([v.first for v in s.values()], _ISHIGAMI_FIRST, atol=0.02)
-
-
-@pytest.mark.gpu
-def test_saltelli_sobol_matches_the_ishigami_indices():
-    s = _ishigami_result("saltelli", 8192).sobol("y")
-    np.testing.assert_allclose([v.first for v in s.values()], _ISHIGAMI_FIRST, atol=0.03)
-    np.testing.assert_allclose([v.total for v in s.values()], _ISHIGAMI_TOTAL, atol=0.03)
-
-
-@pytest.mark.gpu
-def test_saltelli_describe_uses_only_the_independent_blocks():
-    r = _ishigami_result("saltelli", 64)
-    assert r.n_samples == 64 * 5
-    assert r.describe("y").n == 128
-    with pytest.raises(ValueError, match="n_bins"):
-        r.sobol("y", n_bins=4)
+def test_fit_sobol_resamples_every_output_alike():
+    sigma = _uniform_draws(200, 2, seed=8)
+    x = _standard(sigma)
+    noise = np.random.default_rng(9).normal(0.0, 0.1, (200, 2))
+    y = np.stack([x[:, 0] + noise[:, 0], x[:, 0] * x[:, 1] + noise[:, 1]], axis=1)
+    prior = _config(2).prior
+    both = uq.fit_sobol(prior, (1, 2), sigma, y, n_bootstrap=20)
+    alone = uq.fit_sobol(prior, (1, 2), sigma, y[:, 1], n_bootstrap=20)
+    assert both.first.shape == (2, 2) and both.first_replicates.shape == (20, 2, 2)
+    np.testing.assert_allclose(both.total_replicates[:, :, 1], alone.total_replicates[:, :, 0])
+    assert both.interactions[0] < 0.05
+    assert both.interactions[1] > 0.9
 
 
 def test_mean_field_metrics_reads_gray_matter_without_the_moments():
@@ -203,6 +250,17 @@ def test_a_result_round_trips_with_its_config(tmp_path):
     )
     np.testing.assert_array_equal(loaded.center_of_gravity_samples, r.center_of_gravity_samples)
     assert loaded.mean_field["peak_magnE"] == r.mean_field["peak_magnE"]
+
+
+@pytest.mark.gpu
+def test_a_file_holding_a_saltelli_design_is_refused(tmp_path):
+    config = uq.ConductivityUQConfig(n_samples=8)
+    r = _result(config.draw([1, 2]).sigma, config=config)
+    r.save(tmp_path / "uq.h5")
+    with h5py.File(tmp_path / "uq.h5", "r+") as f:
+        f["config"].attrs["design"] = "saltelli"
+    with pytest.raises(ValueError, match="Saltelli"):
+        ConductivityUQResult.load(tmp_path / "uq.h5")
 
 
 def test_a_result_from_supplied_draws_round_trips_without_a_config(tmp_path):

@@ -308,7 +308,6 @@ def test_mean_field_does_not_depend_on_retaining_the_moments(cp, two_tissue_subj
 @pytest.mark.parametrize("recovery", ["raw", "harmonic"])
 def test_uq_of_a_zero_field_is_zero(cp, two_tissue_subject, recovery):
     """A forward solve returns zeros at didt=0, and an empty warm-start basis must do the same."""
-    from cunibs import uq
     from cunibs._memory import release_scratch, scratch_pool
 
     release_scratch()
@@ -324,7 +323,6 @@ def test_uq_of_a_zero_field_is_zero(cp, two_tissue_subject, recovery):
     )
     assert not r.mean_magnE.any()
     assert not r.percentile_samples["p99.9"].any()
-    assert r.sobol("p99.9") == {2: uq.SobolIndex(0.0, None), 3: uq.SobolIndex(0.0, None)}
 
 
 @pytest.mark.realmesh
@@ -441,6 +439,94 @@ def test_sobol_identifies_the_varying_tissue(two_tissue_subject):
     s = r.sobol("p99.9")
     assert s[3].first > 0.9
     assert s[2].first < 0.05
+
+
+def test_sobol_maps_are_each_elements_own_fit(cp, two_tissue_subject):
+    """The maps are the expansion's least-squares fit in every element. An element's own per-draw
+    field, recorded as a one-element ROI, fitted on the host gives the same indices."""
+    from cunibs.adm import Target, resolve_target
+    from cunibs.uq.sobol import map_expansion
+
+    subj = two_tissue_subject
+    points = ([50, 50, 80], [30, 60, 60], [70, 40, 30])
+    rois = {f"e{k}": resolve_target(subj, Target(p)) for k, p in enumerate(points)}
+    config = _config(64, seed=5)
+    r = subj.simulate_conductivity_uq(
+        _coil(), _placement(), config, sobol_maps=True, record_rois=rois
+    )
+    maps = r.sobol_maps
+    n_tet = int(subj.context.tet_tags.shape[0])
+    assert maps.tissues == r.perturbed_tags == (2, 3)
+    assert maps.first.shape == maps.total.shape == (2, n_tet)
+    assert isinstance(maps.first, np.ndarray) and maps.first.dtype == np.float32
+    assert r.mean_magnE is None and isinstance(r.tet_tags, np.ndarray)
+
+    expansion = map_expansion(config.prior, r.perturbed_tags, r.sigma_samples)
+    for name, roi in rois.items():
+        (e,) = cp.asnumpy(roi.elem_idx)
+        power = (expansion.weights @ r.roi_samples[name])[1:] ** 2
+        first = expansion.first_order[1:].T @ power / power.sum()
+        total = expansion.involved[1:].T @ power / power.sum()
+        np.testing.assert_allclose(maps.first[:, e], first, atol=1e-4)
+        np.testing.assert_allclose(maps.total[:, e], total, atol=1e-4)
+        assert maps.interactions[e] == pytest.approx(1.0 - first.sum(), abs=2e-4)
+
+    varies = maps.total.any(axis=0)
+    assert varies.any()
+    assert np.isfinite(maps.first).all() and np.isfinite(maps.total).all()
+    assert (maps.first >= 0.0).all() and (maps.first <= maps.total).all()
+    np.testing.assert_allclose(
+        (maps.first.sum(axis=0) + maps.interactions)[varies], 1.0, atol=1e-5
+    )
+    assert not maps.interactions[~varies].any()
+    np.testing.assert_array_equal(maps["gray_matter"].first, maps.first[0])
+    np.testing.assert_array_equal(maps[3].total, maps.total[1])
+    for missing in ("skull", 9):
+        with pytest.raises(KeyError):
+            maps[missing]
+
+
+def test_sobol_maps_cover_the_tissues_the_recovery_writes(cp, two_tissue_subject):
+    """A run that recovers one tissue maps that tissue as the full run does, and nothing else."""
+    from cunibs.fem.recovery import ensure_recovery
+    from cunibs.uq import build_conductivity_uq_precompute, run_conductivity_uq
+
+    subj = two_tissue_subject
+    ctx = subj.context
+    config = _config(40, seed=7)
+    whole = subj.simulate_conductivity_uq(_coil(), _placement(), config, sobol_maps=True)
+    part = run_conductivity_uq(
+        ctx,
+        build_conductivity_uq_precompute(ctx, (2, 3)),
+        _coil(),
+        _placement(),
+        config.draw([2, 3]),
+        recovery=ensure_recovery(ctx, "harmonic", {2}),
+        tissues={2},
+        sobol_maps=True,
+    ).sobol_maps
+    gray = cp.asnumpy(ctx.tet_tags) == 2
+    for name in ("first", "total"):
+        got = cp.asnumpy(getattr(part, name))
+        np.testing.assert_allclose(
+            got[:, gray], getattr(whole.sobol_maps, name)[:, gray], atol=1e-5
+        )
+        assert not got[:, ~gray].any()
+
+
+def test_sobol_maps_need_enough_draws_from_a_prior(two_tissue_subject):
+    from cunibs import uq
+
+    with pytest.raises(ValueError, match="at least 24 draws, got 16"):
+        two_tissue_subject.simulate_conductivity_uq(
+            _coil(), _placement(), _config(16), sobol_maps=True
+        )
+    rng = np.random.default_rng(0)
+    supplied = uq.ConductivityDraws({t: rng.uniform(*_RANGES[t], 32) for t in (2, 3)})
+    with pytest.raises(ValueError, match="supplied directly"):
+        two_tissue_subject.simulate_conductivity_uq(
+            _coil(), _placement(), supplied, sobol_maps=True
+        )
 
 
 @pytest.mark.parametrize(("small_n", "large_n"), [(8, 64), (32, 200)])
@@ -680,6 +766,21 @@ def test_uq_result_save_load(tmp_path, two_tissue_subject):
     assert loaded.config == r.config
     assert loaded.recovery == r.recovery
     assert loaded.provenance == {k: v for k, v in r.provenance.items() if v is not None}
+    assert loaded.sobol_maps is None
+
+
+def test_uq_result_saves_its_sobol_maps(tmp_path, two_tissue_subject):
+    from cunibs.uq import ConductivityUQResult
+
+    r = two_tissue_subject.simulate_conductivity_uq(
+        _coil(), _placement(), _config(32, seed=3), sobol_maps=True
+    )
+    path = tmp_path / "uq.h5"
+    r.save(path)
+    loaded = ConductivityUQResult.load(path).sobol_maps
+    assert loaded.tissues == r.sobol_maps.tissues
+    np.testing.assert_array_equal(loaded.first, r.sobol_maps.first)
+    np.testing.assert_array_equal(loaded.total, r.sobol_maps.total)
 
 
 def test_affine_block_solves_each_draw_against_its_own_matrix(cp, two_tissue_subject):
@@ -846,6 +947,27 @@ def test_uq_does_not_depend_on_the_block_width(
                 )
             )
     assert all(r == results[0] for r in results)
+
+
+@pytest.mark.realmesh
+def test_sobol_maps_do_not_depend_on_the_block_width(
+    fresh_subject, patch_mesh, d70_coil, patch_placement
+):
+    from cunibs.simulation import _block_width
+
+    config = _config(27, seed=3)
+    results = []
+    for width in (8, 2):
+        with _block_width(width):
+            maps = (
+                fresh_subject(patch_mesh)
+                .simulate_conductivity_uq(
+                    d70_coil, patch_placement, config, 1e6, sobol_maps=True
+                )
+                .sobol_maps
+            )
+        results.append((maps.first.tobytes(), maps.total.tobytes()))
+    assert results[0] == results[1]
 
 
 @pytest.mark.realmesh

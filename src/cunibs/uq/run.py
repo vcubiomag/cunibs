@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 from typing import TYPE_CHECKING
 
 import cupy as cp
@@ -29,7 +30,8 @@ from cunibs.solver import (
     roi_means,
     row_dot_f32,
 )
-from cunibs.uq.result import ConductivityUQResult, check_output_names
+from cunibs.uq.result import ConductivityUQResult, SobolMaps, check_output_names
+from cunibs.uq.sobol import map_expansion
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -83,6 +85,73 @@ _moments = cp.ElementwiseKernel(
     """,
     "cunibs_uq_moments",
 )
+
+
+# How many blocks of fields the Sobol maps stage before a pass over the coefficients. A pass reads
+# and writes every coefficient, which is most of its memory traffic, so its cost per draw falls
+# with the draws it takes. At four blocks of eight a pass runs at the memory's rate on a consumer
+# card and is bound by its arithmetic on a data-centre one.
+MAP_BLOCKS = 4
+
+
+@functools.cache
+def _add_coefficients(terms: int, depth: int) -> cp.ElementwiseKernel:
+    """Adds ``depth`` staged draws' fields to each element's ``terms`` expansion coefficients.
+
+    ``staged`` is ``(depth, n_tet)``, ``w`` ``(terms, depth)`` and ``coef`` ``(terms, n)``. A
+    coefficient takes the draws one after another in the order staged, so it does not depend on
+    how they were blocked. A row past the staged draws carries zero weights.
+    """
+    # An element's coefficients stay in registers across the draws. Updating them in memory one
+    # term at a time runs at 70% of this rate, and sharing a weight between several elements of
+    # one thread is no faster.
+    return cp.ElementwiseKernel(
+        "raw float32 staged, raw float32 w, raw int32 index, bool gather, int64 n_tet, int64 n",
+        "raw float32 coef",
+        f"""
+        const long long e = gather ? (long long)index[i] : i;
+        float c[{terms}];
+        for (int k = 0; k < {terms}; ++k) c[k] = coef[(long long)k * n + i];
+        for (int j = 0; j < {depth}; ++j) {{
+            const float y = staged[(long long)j * n_tet + e];
+            for (int k = 0; k < {terms}; ++k) c[k] = fmaf(w[k * {depth} + j], y, c[k]);
+        }}
+        for (int k = 0; k < {terms}; ++k) coef[(long long)k * n + i] = c[k];
+        """,
+        f"cunibs_uq_add_coefficients_{terms}_{depth}",
+    )
+
+
+@functools.cache
+def _share_kernel(involved: bytes, first_order: bytes, tissues: int) -> cp.ElementwiseKernel:
+    """Each tissue's first-order and total share of an element's variance, from its
+    coefficients. Every sum takes its terms one at a time in term order."""
+    uses = np.frombuffer(involved, dtype=np.bool_).reshape(-1, tissues)
+    alone = np.frombuffer(first_order, dtype=np.bool_).reshape(-1, tissues)
+    body = [
+        "float c, v = 0.0f;",
+        *(f"float f{t} = 0.0f, t{t} = 0.0f;" for t in range(tissues)),
+    ]
+    for k in range(uses.shape[0]):
+        body.append(f"c = coef[{k}LL * n + i]; v = fmaf(c, c, v);")
+        for t in np.flatnonzero(uses[k]):
+            body.append(f"t{t} = fmaf(c, c, t{t});")
+            if alone[k, t]:
+                body.append(f"f{t} = fmaf(c, c, f{t});")
+    body += [
+        # An element whose field does not vary has no shares.
+        "const float scale = v > 0.0f ? 1.0f / v : 0.0f;",
+        "const long long e = gather ? (long long)index[i] : i;",
+    ]
+    for t in range(tissues):
+        body.append(f"first[{t}LL * n_tet + e] = f{t} * scale;")
+        body.append(f"total[{t}LL * n_tet + e] = t{t} * scale;")
+    return cp.ElementwiseKernel(
+        "raw float32 coef, raw int32 index, bool gather, int64 n_tet, int64 n",
+        "raw float32 first, raw float32 total",
+        "\n".join(body),
+        "cunibs_uq_sobol_shares",
+    )
 
 
 # Column c of the block's right-hand side, b(sigma_c) = b_base + sum_t sigma_ct b_t, on the reduced
@@ -416,6 +485,7 @@ def run_conductivity_uq(
     tissues: Collection[int] | None = None,
     region: metrics.RegionSlice | None = None,
     width: int = MAX_BLOCK,
+    sobol_maps: bool = False,
 ) -> ConductivityUQResult:
     """Solve one placement at every conductivity vector of ``draws``; return |E| statistics.
 
@@ -448,6 +518,12 @@ def run_conductivity_uq(
 
     ``width`` is how many draws solve at once, a power of two up to ``MAX_BLOCK``. It sets the
     device memory a block takes and changes no result.
+
+    ``sobol_maps`` also fits a polynomial chaos expansion to ``|E|`` in every element the moments
+    cover and returns each tissue's first-order and total Sobol index there
+    (:class:`~cunibs.uq.SobolMaps`). It needs draws from a configuration, whose prior the
+    expansion is orthonormal to, and holds one float per element for every term and for each
+    of ``MAP_BLOCKS`` blocks of draws on the device.
     """
     _check_operator(ctx, recovery, False, "run_conductivity_uq")
     if draws.tags != tuple(pre.perturbed_tags):
@@ -460,6 +536,14 @@ def run_conductivity_uq(
     percentiles = check_percentiles(percentiles)
     check_output_names(record_rois)
     sigmas_host = draws.sigma
+    expansion = None
+    if sobol_maps:
+        if draws.config is None:
+            raise ValueError(
+                "Sobol maps need draws from a ConductivityUQConfig, whose tissues are "
+                "independent; these draws were supplied directly."
+            )
+        expansion = map_expansion(draws.config.prior, draws.tags, sigmas_host)
     sigmas = cp.asarray(sigmas_host)
     sig_f32 = sigmas.astype(cp.float32)
     n_draws = draws.n_samples
@@ -522,13 +606,27 @@ def run_conductivity_uq(
     e_bufs: list[cp.ndarray] = []
     magns: list[cp.ndarray] = []
     rec = None
+    # The Sobol maps stage several blocks of fields, so each block's are written there. Zeroed,
+    # since a recovery limited to some tissues leaves the other elements unwritten.
+    stage = None
+    if expansion is not None:
+        stage = cp.zeros((MAP_BLOCKS * width, n_tet), dtype=cp.float32)
     if recovery is None:
-        magns = [cp.empty(n_tet, dtype=cp.float32) for _ in range(width)]
+        magns = (
+            [cp.empty(n_tet, dtype=cp.float32) for _ in range(width)]
+            if stage is None
+            else list(stage[:width])
+        )
     else:
         if not on_potential:
             e_bufs = [cp.empty((n_tet, 3), dtype=cp.float32) for _ in range(width)]
         rec = RecoveredField.allocate(
-            recovery, n_tet, width, zeroed=tissues is not None, vectors=False
+            recovery,
+            n_tet,
+            width,
+            zeroed=tissues is not None,
+            vectors=False,
+            magnE=None if stage is None else list(stage[:width]),
         )
     # magn_stat is what every statistic below reads: binding it once is what keeps the moments
     # and the per-draw scalars describing the same field.
@@ -550,14 +648,25 @@ def run_conductivity_uq(
         n_mom = int(mom_idx.shape[0])
     sum_e = cp.zeros(n_mom, dtype=cp.float64)
     sumsq_e = cp.zeros(n_mom, dtype=cp.float64)
+    staged = 0
+    if expansion is not None and stage is not None:
+        # The constant term carries no variance, so the maps keep no coefficient for it.
+        weights = cp.asarray(expansion.weights[1:], dtype=cp.float32)
+        map_coef = cp.zeros((weights.shape[0], n_mom), dtype=cp.float32)
+        stage_weights = cp.empty((weights.shape[0], stage.shape[0]), dtype=cp.float32)
+        no_index = cp.empty(0, dtype=cp.int32)
     position = cp.full(n_tet, -1, dtype=cp.int32)
     position[gm.index] = cp.arange(int(gm.index.shape[0]), dtype=cp.int32)
     gm_pos = position if mom_idx is None else position[mom_idx]
     del position
-    wq, total_wq, scale = _fixed_point_volumes(gm.vols) if not gm.empty else (
-        cp.empty(0, dtype=cp.uint64),
-        0,
-        1.0,
+    wq, total_wq, scale = (
+        _fixed_point_volumes(gm.vols)
+        if not gm.empty
+        else (
+            cp.empty(0, dtype=cp.uint64),
+            0,
+            1.0,
+        )
     )
     stats = cp.empty((width, n_pct + 4), dtype=cp.float64)
     stats_work = cp.empty(
@@ -565,7 +674,8 @@ def run_conductivity_uq(
     )
     roi_names = list(record_rois)
     roi_ptr = cp.asarray(
-        np.cumsum([0] + [int(record_rois[r].elem_idx.shape[0]) for r in roi_names]), dtype=cp.int32
+        np.cumsum([0] + [int(record_rois[r].elem_idx.shape[0]) for r in roi_names]),
+        dtype=cp.int32,
     )
     roi_elem = cp.concatenate(
         [cp.asarray(record_rois[r].elem_idx, dtype=cp.int32) for r in roi_names]
@@ -602,6 +712,8 @@ def run_conductivity_uq(
     )
     for start in range(0, n_draws, width):
         block = schedule[start : start + width]
+        if stage is not None:
+            magn_stat[:] = [stage[staged + c] for c in range(width)]
         cols = block + [block[-1]] * (width - len(block))
         # Each column's right-hand side and initial guess are the arithmetic a lone draw gets,
         # column by column, so neither depends on which block the draw landed in.
@@ -683,6 +795,22 @@ def run_conductivity_uq(
             stream,
         )
         drawn = schedule_dev[start : start + len(block)]
+        if stage is not None:
+            stage_weights[:, staged : staged + len(block)] = weights[:, drawn]
+            staged += len(block)
+            if staged + width > stage.shape[0] or start + width >= n_draws:
+                stage_weights[:, staged:] = 0.0
+                _add_coefficients(*stage_weights.shape)(
+                    stage,
+                    stage_weights,
+                    no_index if mom_idx is None else mom_idx,
+                    mom_idx is not None,
+                    np.int64(n_tet),
+                    np.int64(n_mom),
+                    map_coef,
+                    size=n_mom,
+                )
+                staged = 0
         if not gm.empty:
             pct_s[drawn] = out[:, :n_pct]
             foc_s[drawn] = out[:, n_pct]
@@ -704,6 +832,27 @@ def run_conductivity_uq(
         moments = full
     mean, std, cov = moments
     del moments
+    maps = None
+    if expansion is not None and stage is not None:
+        del stage
+        involved, first_order = expansion.involved[1:], expansion.first_order[1:]
+        n_tissues = involved.shape[1]
+        # Elements outside the recovered tissues hold zero, as their fields did.
+        new = cp.empty if mom_idx is None else cp.zeros
+        first = new((n_tissues, n_tet), dtype=cp.float32)
+        total = new((n_tissues, n_tet), dtype=cp.float32)
+        _share_kernel(involved.tobytes(), first_order.tobytes(), n_tissues)(
+            map_coef,
+            no_index if mom_idx is None else mom_idx,
+            mom_idx is not None,
+            np.int64(n_tet),
+            np.int64(n_mom),
+            first,
+            total,
+            size=n_mom,
+        )
+        del map_coef
+        maps = SobolMaps(tuple(pre.perturbed_tags), first, total)
 
     pct_host = cp.asnumpy(pct_s)
     return ConductivityUQResult(
@@ -730,4 +879,5 @@ def run_conductivity_uq(
         focality_samples=None if gm.empty else cp.asnumpy(foc_s),
         center_of_gravity_samples=None if gm.empty else cp.asnumpy(cog_s),
         roi_samples={name: cp.asnumpy(roi_s[:, j]) for j, name in enumerate(roi_names)},
+        sobol_maps=maps,
     )

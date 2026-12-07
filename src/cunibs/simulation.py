@@ -1047,6 +1047,7 @@ class Subject:
         conductivity: ConductivityUQConfig | ConductivityDraws,
         didt: float,
         moments: bool,
+        sobol_maps: bool,
         record_rois: Mapping[str, ResolvedTarget],
         percentiles: tuple[float, ...],
         recovery: Recovery,
@@ -1065,11 +1066,11 @@ class Subject:
         pre = self._conductivity_uq_precompute(draws.tags)
         temp_pool = scratch_pool()
         with cp.cuda.using_allocator(temp_pool.malloc):
-            tissues = self._needed_tissues(moments, record_rois)
+            tissues = self._needed_tissues(moments or sobol_maps, record_rois)
         op = self._recovery_operator(recovery, tissues)
         gray_matter = self._region_slice
         provenance = self._provenance(coil, seeded=False)
-        host = self._host_metric_inputs if moments else None
+        host = self._host_metric_inputs if moments or sobol_maps else None
 
         def reduce(
             site: Placement | CoilPose, pose: CoilPose, width: int
@@ -1089,9 +1090,16 @@ class Subject:
                     tissues=tissues,
                     region=gray_matter,
                     width=width,
+                    sobol_maps=sobol_maps,
                 )
+                maps = result.sobol_maps
+                if maps is not None:
+                    maps = replace(
+                        maps, first=cp.asnumpy(maps.first), total=cp.asnumpy(maps.total)
+                    )
                 return replace(
                     result,
+                    sobol_maps=maps,
                     mean_magnE=cp.asnumpy(result.mean_magnE) if moments else None,
                     std_magnE=cp.asnumpy(result.std_magnE) if moments else None,
                     cov_magnE=cp.asnumpy(result.cov_magnE) if moments else None,
@@ -1128,6 +1136,7 @@ class Subject:
         didt: float = 1e6,
         *,
         moments: bool = False,
+        sobol_maps: bool = False,
         record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
         percentiles: Sequence[float] = (99.9,),
         recovery: Recovery = "harmonic",
@@ -1142,6 +1151,11 @@ class Subject:
 
         ``moments=True`` also keeps the per-tetrahedron ``mean``/``std``/``cov`` arrays.
         The three come as a set, since any two determine the third.
+
+        ``sobol_maps=True`` also returns each tissue's first-order and total Sobol index of
+        ``|E|`` in every tetrahedron (``result.sobol_maps``): which conductivity the field's
+        uncertainty comes from, and where. It needs draws from a configuration and at least
+        three per term of its expansion, 102 for six tissues.
 
         Every result carries, per draw, the gray-matter ``percentiles`` of ``|E|``, the focality
         volume and its centre of gravity. ``record_rois``, a ``{name: ResolvedTarget}`` mapping of
@@ -1173,7 +1187,15 @@ class Subject:
         check_output_names(record_rois)
         percentiles = check_percentiles(percentiles)
         return self._iter_uq_reduced(
-            coil, sites, conductivity, didt, moments, record_rois, percentiles, recovery
+            coil,
+            sites,
+            conductivity,
+            didt,
+            moments,
+            sobol_maps,
+            record_rois,
+            percentiles,
+            recovery,
         )
 
     def simulate_conductivity_uq(
@@ -1184,6 +1206,7 @@ class Subject:
         didt: float = 1e6,
         *,
         moments: bool = False,
+        sobol_maps: bool = False,
         record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
         percentiles: Sequence[float] = (99.9,),
         recovery: Recovery = "harmonic",
@@ -1205,6 +1228,7 @@ class Subject:
             conductivity,
             didt,
             moments=moments,
+            sobol_maps=sobol_maps,
             record_rois=record_rois,
             percentiles=percentiles,
             recovery=recovery,

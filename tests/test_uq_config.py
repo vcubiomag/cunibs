@@ -57,8 +57,6 @@ def test_distribution_moments_are_the_closed_forms():
         (lambda: uq.SATURNINO_2019.only("blood"), "does not hold"),
         (lambda: uq.ConductivityUQConfig(n_samples=0), "n_samples"),
         (lambda: uq.ConductivityUQConfig(seed=-1), "seed"),
-        (lambda: uq.ConductivityUQConfig(design="lhs"), "design"),
-        (lambda: uq.ConductivityUQConfig(n_samples=1, design="saltelli"), "n_samples >= 2"),
         (lambda: uq.ConductivityUQConfig({"gray_matter": uq.Uniform(0.1, 0.2)}), "uq.Prior"),
     ],
 )
@@ -140,24 +138,6 @@ def test_draws_are_reproducible_and_seeded():
     np.testing.assert_array_equal(a.sigma, b.sigma)
     assert not np.array_equal(a.sigma, c.sigma)
     assert a.config is not None and a.config.seed == 7
-
-
-@pytest.mark.gpu
-def test_a_saltelli_layout_swaps_one_column_per_block():
-    n = 16
-    config = uq.ConductivityUQConfig(n_samples=n, seed=1, design="saltelli")
-    draws = config.draw(MESH)
-    p = len(draws.tags)
-    assert draws.n_samples == n * (p + 2)
-    a, b = draws.sigma[:n], draws.sigma[n : 2 * n]
-    np.testing.assert_array_equal(
-        a, uq.ConductivityUQConfig(n_samples=n, seed=1).draw(MESH).sigma
-    )
-    for j in range(p):
-        ab = draws.sigma[(2 + j) * n : (3 + j) * n]
-        expected = a.copy()
-        expected[:, j] = b[:, j]
-        np.testing.assert_array_equal(ab, expected)
 
 
 @pytest.mark.gpu

@@ -489,7 +489,7 @@ def test_a_mesh_with_no_gray_matter_still_reads_rois_and_saves(
 def test_uq_on_a_mesh_with_no_gray_matter_skips_its_scalars(
     tmp_path, no_gray_matter, d70_coil, patch_placement
 ):
-    config = ConductivityUQConfig(n_samples=9, seed=0)
+    config = ConductivityUQConfig(n_samples=24, seed=0)
     with Subject(no_gray_matter) as subj:
         roi = subj.roi(_white_matter_point(no_gray_matter), 4.0, "white_matter")
         with pytest.warns(UserWarning, match=r"Skipping tissues \[2\]"):
@@ -500,7 +500,7 @@ def test_uq_on_a_mesh_with_no_gray_matter_skips_its_scalars(
     assert result.percentile_samples == {}
     assert result.focality_samples is None and result.center_of_gravity_samples is None
     assert np.isfinite(result.mean_magnE).all()
-    assert result.roi_samples["a"].shape == (9,)
+    assert result.roi_samples["a"].shape == (24,)
     assert set(result.sobol("a")) == set(result.perturbed_tags)
     with pytest.raises(ValueError, match=r"records \['a'\]"):
         result.describe("p99.9")
