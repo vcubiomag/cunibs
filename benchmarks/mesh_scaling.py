@@ -39,17 +39,15 @@ def _rung(ctx: _run.Context, rung: _data.Rung) -> dict:
                 subject, ctx.data.mesh(rung.subject), labels=("C3",), angles_deg=angles
             )
             transforms = _data.frames(subject, placements)
-            sites = _data.sites(placements)
 
             def sweep():
                 return solve_placements_block(
                     context,
                     coil.positions_m,
                     coil.moments,
-                    sites,
+                    transforms,
                     _data.DIDT,
                     recovery=operator,
-                    transforms=transforms,
                 )
 
             samples = _measure.timed(sweep, 3 if ctx.quick else 10)

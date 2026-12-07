@@ -108,12 +108,6 @@ def placements(
     return poses
 
 
-def sites(placements) -> list[tuple]:
-    """Stand-in ``(center_mm, handle_mm, distance_mm)`` triples for a solver block call that is
-    also given the poses' ``transforms``, which it solves in their place."""
-    return [(p.center_mm, p.center_mm + p.rotation[:, 1], 0.0) for p in placements]
-
-
 def solve(context, coil, placements, didt: float = DIDT, **kwargs) -> list:
     """``fem.solve_placements_block`` at the poses themselves."""
     from cunibs.fem import solve_placements_block
@@ -122,9 +116,8 @@ def solve(context, coil, placements, didt: float = DIDT, **kwargs) -> list:
         context,
         coil.positions_m,
         coil.moments,
-        sites(placements),
+        frames(None, placements),
         didt,
-        transforms=frames(None, placements),
         **kwargs,
     )
 

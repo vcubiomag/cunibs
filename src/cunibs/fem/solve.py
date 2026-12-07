@@ -18,7 +18,7 @@ from cunibs.fem.assembly import (
     conductivity_per_tet,
     gradient_operator,
 )
-from cunibs.fem.placement import coil_dadt_block, compute_coil_transforms
+from cunibs.fem.placement import coil_dadt_block, compute_coil_transform
 from cunibs.fem.recovery import (
     RecoveredField,
     Recovery,
@@ -41,7 +41,7 @@ from cunibs.solver import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection
 
     from cunibs.fem.sweep import SweepBasis
     from cunibs.simulation import Subject
@@ -916,12 +916,11 @@ def solve_placement(
     :func:`_check_operator` for why this layer will not build one. ``nodal`` additionally keeps
     the recovered field on its slots, and ``vectors``/``potential`` keep ``E`` and ``v``.
     """
-    site = (np.asarray(center_mm), np.asarray(handle_mm), float(distance_mm))
     (result,) = solve_placements_block(
         ctx,
         dip_pos_m,
         dip_moment,
-        [site],
+        compute_coil_transform(ctx, center_mm, handle_mm, distance_mm)[None],
         didt,
         recovery=recovery,
         nodal=nodal,
@@ -935,20 +934,20 @@ def solve_placements_block(
     ctx: SolverContext,
     dip_pos_m: npt.ArrayLike,
     dip_moment: npt.ArrayLike,
-    sites: Sequence[tuple[npt.ArrayLike, npt.ArrayLike, float]],
+    transforms: npt.ArrayLike,
     didt: float,
     *,
     recovery: RecoveryOperator | None = None,
     nodal: bool = False,
     tissues: Collection[int] | None = None,
-    transforms: npt.NDArray[np.float64] | None = None,
     vectors: bool = True,
     potential: bool = True,
 ) -> list[PlacementResult]:
     """Solve up to MAX_BLOCK placements with block kernels end to end.
 
-    ``sites`` are (center_mm, handle_mm, distance_mm) triples. All stages that read
-    large placement-independent arrays (scalp projection, tet connectivity, weighted
+    ``transforms`` are the placements' ``(k, 4, 4)`` coil-to-head affines in mm, on the host:
+    :attr:`~cunibs.CoilPose.matrix`, or :func:`~cunibs.fem.compute_coil_transforms` for scalp
+    points. All stages that read large placement-independent arrays (tet connectivity, weighted
     gradients, node2corner, g) run once per chunk rather than once per placement, and the
     linear solve shares every stiffness/hierarchy read across the k columns.
 
@@ -964,12 +963,13 @@ def solve_placements_block(
     ``vectors`` and ``potential`` say whether each result carries ``E`` and ``v``. ``magnE`` is
     always computed; ``E`` is otherwise neither stored nor, where the field is reconstructed per
     element and nothing else reads it, written.
-
-    ``transforms``, when given, are the sites' ``(k, 4, 4)`` coil transforms from
-    :func:`~cunibs.fem.compute_coil_transforms`, which a sweep computes for all of its sites at
-    once.
     """
-    k = len(sites)
+    transforms = np.ascontiguousarray(transforms, dtype=np.float64)
+    if transforms.ndim != 3 or transforms.shape[1:] != (4, 4):
+        raise ValueError(
+            f"solve_placements_block: transforms must be (k, 4, 4), got {transforms.shape}"
+        )
+    k = int(transforms.shape[0])
     solver = ctx.solver
     _check_operator(ctx, recovery, nodal, "solve_placements_block")
     if not 1 <= k <= MAX_BLOCK:
@@ -978,15 +978,6 @@ def solve_placements_block(
     stream = cp.cuda.get_current_stream().ptr
     n_tet = int(ctx.tet_nodes.shape[0])
 
-    if transforms is None:
-        transforms = cp.asnumpy(
-            compute_coil_transforms(
-                ctx,
-                np.asarray([s[0] for s in sites], dtype=np.float64).reshape(k, 3),
-                np.asarray([s[1] for s in sites], dtype=np.float64).reshape(k, 3),
-                np.asarray([s[2] for s in sites], dtype=np.float64),
-            )
-        )
     device_transforms = cp.asarray(transforms)
 
     # Staged interleaved, so that a node's k values are one contiguous gather for the RHS operator

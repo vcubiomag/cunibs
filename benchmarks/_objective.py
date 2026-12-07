@@ -69,16 +69,12 @@ def forward_fields(subject, coil, frames: np.ndarray):
     solver.tolerance = REFERENCE_TOLERANCE
     try:
         for lo in range(0, len(frames), MAX_BLOCK):
-            chunk = frames[lo : lo + MAX_BLOCK]
-            # The solver reads the transforms; the sites only set the block width.
-            sites = [(f[:3, 3], f[:3, 3] + f[:3, 1], 0.0) for f in chunk]
             for r in solve_placements_block(
                 subject.context,
                 coil.positions_m,
                 coil.moments,
-                sites,
+                frames[lo : lo + MAX_BLOCK],
                 _data.DIDT,
-                transforms=chunk,
             ):
                 yield r["E"]
     finally:

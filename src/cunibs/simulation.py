@@ -845,10 +845,6 @@ class Subject:
             while start < len(sites):
                 chunk = sites[start : start + width]
                 chunk_poses = poses[start : start + width]
-                # The transforms are given, so the solver reads the sites for their count only.
-                site_args = [
-                    (p.center_mm, p.center_mm + p.rotation[:, 1], 0.0) for p in chunk_poses
-                ]
                 held: list[object] = []
                 batch = None
                 try:
@@ -857,12 +853,11 @@ class Subject:
                             ctx,
                             dip_pos_m,
                             dip_moment,
-                            site_args,
+                            transforms[start : start + len(chunk)],
                             didt,
                             recovery=op,
                             nodal=retain.nodal,
                             tissues=tissues,
-                            transforms=transforms[start : start + len(chunk)],
                             vectors=retain.vectors,
                             potential=retain.potential,
                         )

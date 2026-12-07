@@ -88,10 +88,12 @@ def _sweep_objective(subject, coil, frames, roi) -> np.ndarray:
 
     out = np.empty(len(frames))
     for lo in range(0, len(frames), MAX_BLOCK):
-        chunk = frames[lo : lo + MAX_BLOCK]
-        sites = [(f[:3, 3], f[:3, 3] + f[:3, 1], 0.0) for f in chunk]
         results = solve_placements_block(
-            subject.context, coil.positions_m, coil.moments, sites, _data.DIDT, transforms=chunk
+            subject.context,
+            coil.positions_m,
+            coil.moments,
+            frames[lo : lo + MAX_BLOCK],
+            _data.DIDT,
         )
         for i, r in enumerate(results):
             mean = roi.weights @ r["E"][roi.elem_idx].astype(cp.float64)

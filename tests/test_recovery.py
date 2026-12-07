@@ -200,7 +200,7 @@ def test_tier2_rejects_a_mode_name(refined_cube_mesh):
     ctx = build_context(refined_cube_mesh)
     with pytest.raises(TypeError, match="ensure_recovery"):
         solve_placements_block(
-            ctx, [[0.0, 0.0, 0.5]], [[0.0, 0.0, 1.0]], [], 1e6, recovery="harmonic"
+            ctx, [[0.0, 0.0, 0.5]], [[0.0, 0.0, 1.0]], np.eye(4)[None], 1e6, recovery="harmonic"
         )
 
 

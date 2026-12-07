@@ -13,7 +13,11 @@ import numpy as np
 import pytest
 
 from cunibs.fem import solve_grounded, solve_placements_block
-from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
+from cunibs.fem.placement import (
+    coil_dadt_at_nodes,
+    compute_coil_transform,
+    compute_coil_transforms,
+)
 from cunibs.fem.solve import MAX_BLOCK, _assemble_rhs, _dadt_node_to_elm
 from cunibs.solver import reconstruct_e
 
@@ -113,7 +117,9 @@ def serial(ctx, coil, sites):
 
 
 def block(ctx, coil, sites):
-    return solve_placements_block(ctx, coil.positions_m, coil.moments, sites, DIDT)
+    centers, handles, distances = (np.array(a) for a in zip(*sites, strict=True))
+    transforms = compute_coil_transforms(ctx, centers, handles, distances).get()
+    return solve_placements_block(ctx, coil.positions_m, coil.moments, transforms, DIDT)
 
 
 def test_block_k1_matches_serial(cube_subject, synthetic_coil):
@@ -400,11 +406,11 @@ def test_a_chunk_that_runs_out_of_memory_is_retried_narrower(
     real = simulation.solve_placements_block
     widths = []
 
-    def short_of_memory(ctx, pos, moment, sites, didt, **kwargs):
-        widths.append(len(sites))
-        if len(sites) > 2:
+    def short_of_memory(ctx, pos, moment, transforms, didt, **kwargs):
+        widths.append(len(transforms))
+        if len(transforms) > 2:
             raise MemoryError("out of memory")
-        return real(ctx, pos, moment, sites, didt, **kwargs)
+        return real(ctx, pos, moment, transforms, didt, **kwargs)
 
     monkeypatch.setattr(simulation, "solve_placements_block", short_of_memory)
     narrowed = list(cube_subject.iter_simulate(synthetic_coil, placements, **flags))

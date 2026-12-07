@@ -26,7 +26,7 @@ import numpy as np
 from benchmarks import _data, _fields, _measure, _run
 
 
-def _rung(rung: _data.Rung, placements, frames: np.ndarray, centers: np.ndarray) -> dict:
+def _rung(rung: _data.Rung, frames: np.ndarray, centers: np.ndarray) -> dict:
     import cupy as cp
 
     from cunibs import Coil, Subject
@@ -40,15 +40,14 @@ def _rung(rung: _data.Rung, placements, frames: np.ndarray, centers: np.ndarray)
         w = _fields.tet_volumes(mesh.nodes_mm, mesh.tet_nodes)
         roi_means = []
         # One placement per solve: the finest rung that fits holds one field and no more.
-        for placement, frame, center in zip(placements, frames, centers, strict=True):
+        for frame, center in zip(frames, centers, strict=True):
             (result,) = solve_placements_block(
                 subject.context,
                 coil.positions_m,
                 coil.moments,
-                _data.sites([placement]),
+                frame[None],
                 _data.DIDT,
                 recovery=recovery,
-                transforms=frame[None],
                 vectors=False,
                 potential=False,
             )
@@ -89,7 +88,7 @@ def _mesh_resolution(ctx: _run.Context) -> dict | None:
     finest, skipped = None, []
     for rung in reversed(ladder):
         try:
-            finest = _rung(rung, placements, frames, centers)
+            finest = _rung(rung, frames, centers)
         except MemoryError:
             skipped.append(rung.scale)
         _measure.free_pools()
@@ -97,7 +96,7 @@ def _mesh_resolution(ctx: _run.Context) -> dict | None:
             break
     if finest is None:
         return None
-    base = _rung(standard, placements, frames, centers)
+    base = _rung(standard, frames, centers)
     _measure.free_pools()
     return {
         "targets": list(labels),
