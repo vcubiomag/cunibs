@@ -1147,7 +1147,7 @@ NB_MODULE(_solver_ext, m) {
             const std::size_t n = a.shape(0);
             const std::size_t p = a.shape(1);
             const std::size_t k = s.shape(0);
-            require(s.shape(1) == p && extent(out) == n && extent(out, 1) == k,
+            require(s.shape(1) == p && out.shape(0) == n && out.shape(1) == k,
                     "row_dot_f32: a must be (n, p), s (k, p) and out (n, k)");
             launch_row_dot_f32(a.data(), s.data(), out.data(), narrow(n), narrow(p), narrow(k),
                                stream);
