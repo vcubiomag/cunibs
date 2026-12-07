@@ -305,6 +305,20 @@ def test_casing_contacts_report_crossing_and_far_triangles(cp, sphere):
     assert np.isinf(out[1, 0])
 
 
+def _map_heights(cp, cmap, xy):
+    """Bilinear contact-map heights at map-frame points ``(N, 2)``."""
+    x0, y0, step = cmap.geom
+    h = cmap.height.reshape(cmap.shape)
+    f = (xy - cp.asarray([x0, y0])) / step
+    i = cp.clip(cp.floor(f).astype(cp.int64), 0, cp.asarray(cmap.shape) - 2)
+    t = f - i
+    a = h[i[:, 0], i[:, 1]] + t[:, 1] * (h[i[:, 0], i[:, 1] + 1] - h[i[:, 0], i[:, 1]])
+    b = h[i[:, 0] + 1, i[:, 1]] + t[:, 1] * (
+        h[i[:, 0] + 1, i[:, 1] + 1] - h[i[:, 0] + 1, i[:, 1]]
+    )
+    return a + t[:, 0] * (b - a)
+
+
 @pytest.mark.gpu
 def test_seats_match_the_highest_contact_point(cp, sphere):
     """The seat is the maximum over every contact point, whatever clusters the bounds skip."""
@@ -337,5 +351,5 @@ def test_seats_match_the_highest_contact_point(cp, sphere):
         pts = clusters.points[:, :3].astype(cp.float64)
         for k in range(n):
             w = pts @ (basis.T @ frames[k, :3, :3]).T
-            h = cmap.lookup(w[:, :2] + cp.asarray(params[k, :2])) - w[:, 2]
+            h = _map_heights(cp, cmap, w[:, :2] + cp.asarray(params[k, :2])) - w[:, 2]
             assert abs(float(cp.nanmax(h)) - float(seat[k])) < 1e-3

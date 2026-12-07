@@ -48,6 +48,7 @@ class CoilPose:
     clearance_mm: float | None
     tilt_deg: float | None
     site: Placement | None
+    _coil: weakref.ref[Coil] | None
 
     def __init__(self, matrix_mm: npt.ArrayLike) -> None:
         m = np.array(matrix_mm, dtype=np.float64)

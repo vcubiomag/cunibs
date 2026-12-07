@@ -80,8 +80,7 @@ def _seats(cmap: ContactMap, clusters: ContactClusters, theta: float, ab: cp.nda
     params = cp.zeros((int(ab.shape[0]), 5), dtype=cp.float64)
     params[:, 2] = theta
     params[:, 3:] = ab
-    frames, seat, flags = contact_frames(cmap, clusters, params)
-    return frames, seat, flags
+    return contact_frames(cmap, clusters, params)
 
 
 def rest_tilt(
@@ -273,26 +272,28 @@ def place_sites(
             f"(flags {int(host[bad, 2])})."
         )
     seated = cp.stack([r[2] for r in rests])
+    seated_host = cp.asnumpy(seated)
     casing = casing_triangles(coil)
-    poses: list[CoilPose | None] = [None] * len(sites)
-    out_rests: list[SiteRest | None] = [None] * len(sites)
+    placed: dict[int, CoilPose] = {}
     # Sites sharing a clearance are certified together.
     for clearance in sorted({s.clearance_mm for s in sites}):
         idx = [i for i, s in enumerate(sites) if s.clearance_mm == clearance]
         certified, clear = certify_frames(ctx, casing, clearance, seated[cp.asarray(idx)])
         certified = cp.asnumpy(certified)
         for j, i in enumerate(idx):
-            a, b = host[i, :2]
-            poses[i] = CoilPose._placed(
+            placed[i] = CoilPose._placed(
                 certified[j],
                 float(clear[j]),
-                math.degrees(math.hypot(a, b)),
+                math.degrees(math.hypot(*host[i, :2])),
                 sites[i],
                 coil=coil,
             )
-            out_rests[i] = SiteRest(
-                press=frames[i],
-                params=np.array([0.0, 0.0, rests[i][0], a, b]),
-                frame=cp.asnumpy(seated[i]),
-            )
-    return poses, out_rests
+    out_rests = [
+        SiteRest(
+            press=frames[i],
+            params=np.array([0.0, 0.0, rests[i][0], *host[i, :2]]),
+            frame=seated_host[i],
+        )
+        for i in range(len(sites))
+    ]
+    return [placed[i] for i in range(len(sites))], out_rests

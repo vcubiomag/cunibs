@@ -168,11 +168,6 @@ class PressFrame:
     def rows(self) -> list[float]:
         return [*self.origin, *self.t1, *self.t2, *self.n0]
 
-    def to_map(self, points_mm: cp.ndarray) -> cp.ndarray:
-        """World points ``(..., 3)`` in the map frame."""
-        basis = cp.asarray(np.stack([self.t1, self.t2, self.n0], axis=1))
-        return (cp.asarray(points_mm) - cp.asarray(self.origin)) @ basis
-
 
 @dataclass(frozen=True, eq=False)
 class _SkinGeometry:
@@ -425,22 +420,6 @@ class ContactMap:
     # (nnx * nny * 3,) float32, unnormalised; zero at a node no scalp lies under.
     normals: cp.ndarray
 
-    def lookup(self, xy: cp.ndarray) -> cp.ndarray:
-        """Bilinear map heights at map-frame points ``(N, 2)``; for tests and diagnostics."""
-        x0, y0, step = self.geom
-        nx, ny = self.shape
-        h = self.height.reshape(nx, ny)
-        f = (xy - cp.asarray([x0, y0])) / step
-        i = cp.clip(cp.floor(f).astype(cp.int64), 0, cp.asarray([nx - 2, ny - 2]))
-        t = f - i
-        h00 = h[i[:, 0], i[:, 1]]
-        h01 = h[i[:, 0], i[:, 1] + 1]
-        h10 = h[i[:, 0] + 1, i[:, 1]]
-        h11 = h[i[:, 0] + 1, i[:, 1] + 1]
-        a = h00 + t[:, 1] * (h01 - h00)
-        b = h10 + t[:, 1] * (h11 - h10)
-        return a + t[:, 0] * (b - a)
-
 
 def _tiles(
     height: cp.ndarray, geom: tuple[float, float, float], n: int, clusters: ContactClusters
@@ -476,71 +455,24 @@ def _tiles(
     return planes, tops, tile_geom, tuple(m for m, *_ in sizes for _ in range(2))
 
 
-def build_contact_map(
+def _local_normals_lattice(
     ctx: SolverContext,
-    frame: PressFrame,
+    rows: cp.ndarray,
+    height: cp.ndarray,
+    geom: tuple[float, float, float],
+    n: int,
+    window_mm: float,
     clearance_mm: float,
-    half_width_mm: float,
-    window_mm: float | None,
-    clusters: ContactClusters,
-) -> ContactMap:
-    """The contact map over ``half_width_mm`` about the frame origin, with local normals over
-    ``window_mm``, and its bounds for ``clusters``' boxes. With ``window_mm`` None the press axis
-    is the normal everywhere, so a pose's tilt is measured from the axis itself."""
-    if not (math.isfinite(clearance_mm) and clearance_mm >= 0.0):
-        raise ValueError(f"clearance_mm must be non-negative and finite, got {clearance_mm!r}.")
-    stream = cp.cuda.get_current_stream().ptr
-    rows = cp.asarray(frame.rows)
-    verts = cp.empty(ctx.skin_verts.shape, dtype=cp.float32)
-    _into_frame(ctx.skin_verts, rows, verts)
-    normals = cp.empty(ctx.skin_tri_normals.shape, dtype=cp.float32)
-    _into_frame(ctx.skin_tri_normals, cp.concatenate([cp.zeros(3), rows[3:]]), normals)
-    step = MAP_STEP_MM
-    # An odd count puts a node on the press axis, so the lattice does not move with the width.
-    n = 2 * math.ceil(half_width_mm / step) + 1
-    x0 = y0 = -0.5 * (n - 1) * step
-    bits = cp.empty(n * n, dtype=cp.uint32)
-    height = cp.empty(n * n, dtype=cp.float32)
-    contact_map(verts, normals, x0, y0, step, n, n, float(clearance_mm), bits, height, stream)
-    del bits
-
-    planes, tops, tile_geom, tile_shape = _tiles(height, (x0, y0, step), n, clusters)
-    if window_mm is None:
-        return ContactMap(
-            frame=frame,
-            clearance_mm=float(clearance_mm),
-            geom=(x0, y0, step),
-            shape=(n, n),
-            height=height,
-            planes=planes,
-            tops=tops,
-            tile_geom=tile_geom,
-            tile_shape=tile_shape,
-            normal_geom=(-1.0, -1.0, 2.0),
-            normal_shape=(2, 2),
-            normals=cp.tile(cp.asarray([0.0, 0.0, 1.0], dtype=cp.float32), 4),
-        )
-    # Local normals: each lattice node's own scalp point is the node at its map height less the
-    # clearance, close enough for a 20 mm average. A node with no scalp under it, past the head's
-    # outline or over a hole in the scalp surface such as an ear canal, has none and holds zero:
-    # a pose centred in a cell of four such nodes cannot rest (OFF_SCALP).
+) -> tuple[tuple[float, float, float], tuple[int, int], cp.ndarray]:
+    """The lattice of local normals over ``window_mm`` about the press axis: its geometry, its
+    shape and the unnormalised normals. Each node's own scalp point is the node at its map height
+    less the clearance, close enough for a 20 mm average. A node with no scalp under it, past the
+    head's outline or over a hole in the scalp surface such as an ear canal, has none and holds
+    zero: a pose centred in a cell of four such nodes cannot rest (OFF_SCALP)."""
+    x0, _, step = geom
     nstep = NORMAL_STEP_MM
     nn = math.ceil(2.0 * window_mm / nstep) + 1
     nx0 = -0.5 * (nn - 1) * nstep
-    cmap = ContactMap(
-        frame=frame,
-        clearance_mm=float(clearance_mm),
-        geom=(x0, y0, step),
-        shape=(n, n),
-        height=height,
-        planes=planes,
-        tops=tops,
-        tile_geom=tile_geom,
-        tile_shape=tile_shape,
-        normal_geom=(nx0, nx0, nstep),
-        normal_shape=(nn, nn),
-        normals=cp.empty(0, dtype=cp.float32),
-    )
     at = cp.empty((nn * nn, 3), dtype=cp.float32)
     _normal_nodes(
         height,
@@ -585,8 +517,60 @@ def build_contact_map(
             nmap,
         ),
     )
-    object.__setattr__(cmap, "normals", cp.ascontiguousarray(nmap.ravel()))
-    return cmap
+    return (nx0, nx0, nstep), (nn, nn), nmap.ravel()
+
+
+def build_contact_map(
+    ctx: SolverContext,
+    frame: PressFrame,
+    clearance_mm: float,
+    half_width_mm: float,
+    window_mm: float | None,
+    clusters: ContactClusters,
+) -> ContactMap:
+    """The contact map over ``half_width_mm`` about the frame origin, with local normals over
+    ``window_mm``, and its bounds for ``clusters``' boxes. With ``window_mm`` None the press axis
+    is the normal everywhere, so a pose's tilt is measured from the axis itself."""
+    if not (math.isfinite(clearance_mm) and clearance_mm >= 0.0):
+        raise ValueError(f"clearance_mm must be non-negative and finite, got {clearance_mm!r}.")
+    stream = cp.cuda.get_current_stream().ptr
+    rows = cp.asarray(frame.rows)
+    verts = cp.empty(ctx.skin_verts.shape, dtype=cp.float32)
+    _into_frame(ctx.skin_verts, rows, verts)
+    normals = cp.empty(ctx.skin_tri_normals.shape, dtype=cp.float32)
+    _into_frame(ctx.skin_tri_normals, cp.concatenate([cp.zeros(3), rows[3:]]), normals)
+    step = MAP_STEP_MM
+    # An odd count puts a node on the press axis, so the lattice does not move with the width.
+    n = 2 * math.ceil(half_width_mm / step) + 1
+    x0 = y0 = -0.5 * (n - 1) * step
+    geom = (x0, y0, step)
+    bits = cp.empty(n * n, dtype=cp.uint32)
+    height = cp.empty(n * n, dtype=cp.float32)
+    contact_map(verts, normals, x0, y0, step, n, n, float(clearance_mm), bits, height, stream)
+    del bits
+
+    planes, tops, tile_geom, tile_shape = _tiles(height, geom, n, clusters)
+    if window_mm is None:
+        normal_geom, normal_shape = (-1.0, -1.0, 2.0), (2, 2)
+        local = cp.tile(cp.asarray([0.0, 0.0, 1.0], dtype=cp.float32), 4)
+    else:
+        normal_geom, normal_shape, local = _local_normals_lattice(
+            ctx, rows, height, geom, n, window_mm, clearance_mm
+        )
+    return ContactMap(
+        frame=frame,
+        clearance_mm=float(clearance_mm),
+        geom=geom,
+        shape=(n, n),
+        height=height,
+        planes=planes,
+        tops=tops,
+        tile_geom=tile_geom,
+        tile_shape=tile_shape,
+        normal_geom=normal_geom,
+        normal_shape=normal_shape,
+        normals=local,
+    )
 
 
 def seat_arrays(cmap: ContactMap, clusters: ContactClusters) -> tuple:
