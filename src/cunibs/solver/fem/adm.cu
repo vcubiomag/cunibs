@@ -157,7 +157,7 @@ __device__ __forceinline__ void report_fault(int* fault, AdmFault kind, int cand
 }
 
 // out += g W x d for every moment set, g = |d|^-3. Coordinates are grid index units, so the
-// caller scales by kMu0Over4Pi / spacing^2. d = target - source is formed directly, since a node a
+// caller scales by q_scale. d = target - source is formed directly, since a node a
 // fraction of a millimetre from the target leaves no digits in |r|^2 + |s|^2 - 2 r.s.
 template <int D>
 __device__ __forceinline__ void add_source(float (&out)[D * 3], float dx, float dy, float dz,
@@ -571,6 +571,9 @@ __global__ void __launch_bounds__(kSampleBlock)
     }
 }
 
+// What turns a sum add_source formed in grid index units into the field per unit dI/dt.
+double q_scale(const GridGeom& g) { return kMu0Over4Pi / (g.spacing[0] * g.spacing[0]); }
+
 }  // namespace
 
 void launch_node_gather(const double* corner, const int* ptr, const int* idx, double* out,
@@ -593,7 +596,7 @@ void launch_adm_evaluate(const double* frames, int n_frames, const float* coil_p
                          const unsigned char* cell_ok, const int* cell_slot, const float* q_near,
                          const int* list_ptr, const float* entries, const GridGeom& g, int n_dir,
                          double didt, double* out, int* fault, cudaStream_t stream) {
-    const auto near_scale = static_cast<float>(kMu0Over4Pi / (g.spacing[0] * g.spacing[0]));
+    const auto near_scale = static_cast<float>(q_scale(g));
     dispatch<kDirections>(n_dir, "adm_evaluate: directions must be 1 or 3", [&]<int D>() {
         launch_threads(std::int64_t{n_frames} * kWarp, adm_evaluate_kernel<D>, stream, frames,
                        n_frames, coil_pos, coil_mom, n_dip, q, cell_ok, cell_slot, q_near, list_ptr,
@@ -604,7 +607,7 @@ void launch_adm_evaluate(const double* frames, int n_frames, const float* coil_p
 void launch_adm_slot_corners(const std::int64_t* slot_cells, int first_slot, int n_slots,
                              const int* list_ptr, const float* entries, int n_dir, const float* q,
                              const GridGeom& g, float* q_near, cudaStream_t stream) {
-    const auto scale = static_cast<float>(kMu0Over4Pi / (g.spacing[0] * g.spacing[0]));
+    const auto scale = static_cast<float>(q_scale(g));
     dispatch<kDirections>(n_dir, "adm_slot_corners: directions must be 1 or 3", [&]<int D>() {
         launch_threads(std::int64_t{n_slots - first_slot} * 8, adm_slot_corners_kernel<D>, stream,
                        slot_cells, first_slot, n_slots, list_ptr, entries, q, g, scale, q_near);
@@ -622,7 +625,7 @@ int adm_entry_floats(int n_dir) {
 void launch_adm_sample(const float* src, const float* src_w, int n_src, int n_dir,
                        const int* tile_box, const std::int64_t* points, int n_points,
                        const GridGeom& g, float* q, cudaStream_t stream) {
-    const double scale = kMu0Over4Pi / (g.spacing[0] * g.spacing[0]);
+    const double scale = q_scale(g);
     dispatch<kDirections>(n_dir, "adm_sample: directions must be 1 or 3", [&]<int D>() {
         launch_threads<kSampleBlock>(cuda::ceil_div(n_points, kSamplePoints), adm_sample_kernel<D>,
                                      stream, src, src_w, n_src, tile_box, points, n_points, g,

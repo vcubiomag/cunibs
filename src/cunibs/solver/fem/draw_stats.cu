@@ -40,7 +40,7 @@ constexpr int kPassAThreads = 1024;
 constexpr int kStatsGrid = 512;
 constexpr int kCogSums = 4;
 
-using Fields = cuda::std::array<const float*, kMaxStageBlock>;
+using Fields = ConstPtrPack;
 
 struct Fractions {
     double x[kMaxSelectTargets];
@@ -438,35 +438,39 @@ __global__ void __launch_bounds__(kBlock)
     if (threadIdx.x == 0) out[static_cast<std::int64_t>(c) * n_roi + r] = s;
 }
 
-struct Layout {
-    std::size_t hist1, marks, count, list, hist, targets, volume, part, threshold, total;
+struct Workspace {
+    u64* hist1;
+    unsigned* marks;
+    unsigned* count;
+    u64* list;
+    u64* hist;
+    Target* targets;
+    u64* volume;
+    double* part;
+    float* threshold;
 };
 
-Layout layout(int k, int nt, int n) {
-    Layout l{};
-    std::size_t at = 0;
-    const auto take = [&](std::size_t bytes) {
-        const std::size_t here = at;
-        at += (bytes + 255) / 256 * 256;
-        return here;
+Workspace lay_out(Bump& bump, int k, int nt, int n) {
+    const auto ks = static_cast<std::size_t>(k);
+    return {
+        .hist1 = bump.take<u64>(ks * kL1Buckets),
+        .marks = bump.take<unsigned>(ks * kL1Words),
+        .count = bump.take<unsigned>(ks),
+        .list = bump.take<u64>(ks * n),
+        .hist = bump.take<u64>(ks * nt * kLBuckets),
+        .targets = bump.take<Target>(ks * nt),
+        .volume = bump.take<u64>(ks),
+        .part = bump.take<double>(ks * kCogSums * kStatsGrid),
+        .threshold = bump.take<float>(ks),
     };
-    l.hist1 = take(sizeof(u64) * k * kL1Buckets);
-    l.marks = take(sizeof(unsigned) * k * kL1Words);
-    l.count = take(sizeof(unsigned) * k);
-    l.list = take(sizeof(u64) * k * static_cast<std::size_t>(n));
-    l.hist = take(sizeof(u64) * k * nt * kLBuckets);
-    l.targets = take(sizeof(Target) * k * nt);
-    l.volume = take(sizeof(u64) * k);
-    l.part = take(sizeof(double) * k * kCogSums * kStatsGrid);
-    l.threshold = take(sizeof(float) * k);
-    l.total = at;
-    return l;
 }
 
 }  // namespace
 
 std::size_t draw_stats_work_size(int k, int n_targets, int n) {
-    return layout(k, n_targets, n).total;
+    Bump sizing(nullptr);
+    lay_out(sizing, k, n_targets, n);
+    return sizing.bytes();
 }
 
 void launch_draw_stats(const float* const* fields, int k, int n_mom, const int* mom_idx,
@@ -482,26 +486,18 @@ void launch_draw_stats(const float* const* fields, int k, int n_mom, const int* 
                                     std::to_string(kMaxSelectTargets) +
                                     " quantiles, counting the anchor");
     }
-    const Layout l = layout(k, region ? nt : 0, n);
-    if (work_bytes < l.total) throw std::invalid_argument("draw_stats: workspace too small");
-    auto* base = static_cast<std::byte*>(work);
-    auto* hist1 = reinterpret_cast<u64*>(base + l.hist1);
-    auto* marks = reinterpret_cast<unsigned*>(base + l.marks);
-    auto* count = reinterpret_cast<unsigned*>(base + l.count);
-    auto* list = reinterpret_cast<u64*>(base + l.list);
-    auto* hist = reinterpret_cast<u64*>(base + l.hist);
-    auto* targets = reinterpret_cast<Target*>(base + l.targets);
-    auto* volume = reinterpret_cast<u64*>(base + l.volume);
-    auto* part = reinterpret_cast<double*>(base + l.part);
-    auto* threshold = reinterpret_cast<float*>(base + l.threshold);
+    Bump bump(static_cast<std::byte*>(work));
+    const Workspace ws = lay_out(bump, k, region ? nt : 0, n);
+    if (work_bytes < bump.bytes()) throw std::invalid_argument("draw_stats: workspace too small");
+    const auto [hist1, marks, count, list, hist, targets, volume, part, threshold] = ws;
     const auto* wq_u = reinterpret_cast<const u64*>(wq);
-    Fields f{};
-    for (int c = 0; c < k; ++c) f[c] = fields[c];
+    const Fields f = ptr_pack(fields, k);
 
     const std::size_t smem = region ? sizeof(u64) * k * kL1Buckets : 0;
     if (region) {
         // hist1 through count are laid out back to back, so one memset clears them.
-        check_cuda(cudaMemsetAsync(hist1, 0, l.list - l.hist1, stream), "draw_stats", "zero");
+        check_cuda(cudaMemsetAsync(hist1, 0, sizeof(u64) * (list - hist1), stream), "draw_stats",
+                   "zero");
         check_cuda(cudaMemsetAsync(volume, 0, sizeof(u64) * k, stream), "draw_stats", "zero");
         launch_threads(k * nt, stats_init_kernel, stream, targets, k * nt);
         check_cuda(cudaFuncSetAttribute(stats_pass_a_kernel,
@@ -542,7 +538,6 @@ void launch_roi_means(const float* const* fields, int k, const int* roi_ptr, con
                       const double* weight, int n_roi, double* out, cudaStream_t stream) {
     if (k < 1 || k > kMaxStageBlock) throw std::invalid_argument("roi_means: bad k");
     if (n_roi < 1) return;
-    Fields f{};
-    for (int c = 0; c < k; ++c) f[c] = fields[c];
+    const Fields f = ptr_pack(fields, k);
     roi_means_kernel<<<dim3(n_roi, k), kBlock, 0, stream>>>(f, roi_ptr, elem, weight, n_roi, out);
 }

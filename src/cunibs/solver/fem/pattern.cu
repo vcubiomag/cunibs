@@ -36,8 +36,6 @@
 
 namespace {
 
-void check_cuda(cudaError_t err, const char* what) { ::check_cuda(err, "pattern", what); }
-
 constexpr int kSortWarps = 4;
 // Static shared memory a block may claim without opting in to the dynamic limit.
 constexpr std::size_t kMaxSharedBytes = 48 * 1024;
@@ -445,10 +443,10 @@ void launch_wide(Gather g, const int* out_ptr, int* out_idx, int* counts, const 
                                                   plan.n_cand, n_wide, off, off + 1, stream);
     };
     std::size_t bytes = 0;
-    check_cuda(sort(nullptr, bytes), "size(wide segmented sort)");
+    check_cuda(sort(nullptr, bytes), "pattern", "size(wide segmented sort)");
     const ScratchBuffer<std::byte> temp =
         scratch_alloc<std::byte>(bytes, stream, "pattern", "wide sort");
-    check_cuda(sort(temp.get(), bytes), "wide segmented sort");
+    check_cuda(sort(temp.get(), bytes), "pattern", "wide segmented sort");
 
     launch_threads<kWarp * kSortWarps>(threads, dedupe_wide_kernel<Fill>, stream, sorted.get(), off,
                                        seg_ids, out_ptr, out_idx, counts, n_wide);
