@@ -787,16 +787,6 @@ def test_reconstruct_rejects_gradients_for_too_few_tets(cp):
         reconstruct_e_nodal_block(v, tets, short_g, dadt, [e], [magn], stream)
 
 
-def test_solve_mixed_rejects_a_wrong_row_count(cp, cube_subject):
-    solver = cube_subject.context.solver
-    n = solver.pcg.n
-    stream = cp.cuda.get_current_stream().ptr
-    b = cp.zeros(n - 1, dtype=cp.float64)
-    x = cp.empty(n - 1, dtype=cp.float64)
-    with pytest.raises(ValueError, match="one entry per row"):
-        solver.pcg.solve_mixed(solver.precond, b, x, 1e-6, 10, stream)
-
-
 def test_solve_mixed_block_rejects_mismatched_operands(cp, cube_subject):
     """``k`` is taken from ``B``, so an ``X`` of a different width has to be rejected."""
     solver = cube_subject.context.solver
@@ -1041,10 +1031,10 @@ def test_tet_lowest_node_matches_a_numpy_gather(cp):
 def test_solve_mixed_rejects_a_tolerance_it_cannot_stop_on(cp, cube_subject, tolerance):
     solver = cube_subject.context.solver
     n = solver.pcg.n
-    b = cp.zeros(n, dtype=cp.float64)
-    x = cp.empty(n, dtype=cp.float64)
+    b = cp.zeros((n, 1), dtype=cp.float64)
+    x = cp.empty((n, 1), dtype=cp.float64)
     with pytest.raises(ValueError, match="tolerance must be"):
-        solver.pcg.solve_mixed(
+        solver.pcg.solve_mixed_block(
             solver.precond, b, x, tolerance, 10, cp.cuda.get_current_stream().ptr
         )
 

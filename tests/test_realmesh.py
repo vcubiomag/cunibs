@@ -165,7 +165,7 @@ def test_patch_solve_converged(patch_subject, patch_top_mm, d70_coil):
 def test_patch_multilevel_solve_true_residual(cp, patch_subject, patch_placement, d70_coil):
     """A multi-level V-cycle solve, checked against a freshly computed ``b - Ax``.
 
-    ``solve_mixed`` iterates in float32 and confirms convergence on the float64 residual itself;
+    The solver iterates in float32 and confirms convergence on the float64 residual itself;
     this recomputes that residual independently, so the check cannot vouch for itself. The cube
     fixture in ``test_solver.py`` already compares against a dense solve, but it is small
     enough that the hierarchy has no coarse levels at all; this is the same guarantee at a

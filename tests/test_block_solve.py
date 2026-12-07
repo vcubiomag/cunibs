@@ -141,31 +141,6 @@ def test_block_k1_matches_serial(cube_subject, synthetic_coil):
         assert got[key] == ref[key], key
 
 
-@pytest.mark.realmesh
-def test_single_and_block_solvers_share_one_order(cp, fresh_subject, patch_mesh):
-    """``solve_mixed`` and ``solve_mixed_block`` at k=1 must agree bit for bit.
-
-    Both are reachable for the same placement: the block path solves it, and the retry path
-    re-solves a column that missed tolerance through the single-RHS one. If the two reduced in
-    different orders, a placement's field would depend on whether it converged first time.
-    """
-    solver = fresh_subject(patch_mesh).context.solver
-    n = int(solver.idx.shape[0])
-    b = cp.sin(cp.arange(n, dtype=cp.float64) * 0.5) + 2.0
-    stream = cp.cuda.get_current_stream().ptr
-
-    x_single = cp.empty(n, dtype=cp.float64)
-    solver.pcg.solve_mixed(
-        solver.precond, b, x_single, solver.tolerance, solver.max_iters, stream
-    )
-    b_block = cp.ascontiguousarray(b.reshape(n, 1))
-    x_block = cp.empty_like(b_block)
-    solver.pcg.solve_mixed_block(
-        solver.precond, b_block, x_block, solver.tolerance, solver.max_iters, stream
-    )
-    np.testing.assert_array_equal(cp.asnumpy(x_block[:, 0]), cp.asnumpy(x_single))
-
-
 def test_a_zero_column_solves_to_zero_beside_a_live_one(cube_subject):
     """A zero right-hand side has the exact solution zero, and its column changes no other."""
     import cupy as cp
@@ -473,107 +448,49 @@ def test_a_native_allocation_failure_is_a_memory_error(
     assert subject.simulate(synthetic_coil, _site(*cube_sites(1)[0])).peak_magnE() > 0
 
 
-def _force_fallback(ctx) -> None:
-    """Make the mixed PCG miss unconditionally.
+@pytest.mark.realmesh
+def test_unreachable_tolerance_raises(fresh_subject, patch_mesh, d70_coil, patch_sites):
+    """Reporting a converged solve that did not converge is the one outcome worse than raising.
 
     A merely tiny tolerance is not enough: the mixed solver reaches ~5e-17 relative residual on
     this system. Only a target of exactly zero is unreachable.
     """
+    from cunibs.fem import SolverConvergenceError
+
+    ctx = fresh_subject(patch_mesh).context
+    sites = patch_sites[:4]
+    block(ctx, d70_coil, sites)
     ctx.solver.tolerance = 0.0
     ctx.solver.max_iters = 25
 
-
-@pytest.mark.realmesh
-def test_unreachable_tolerance_rebuilds_then_raises_block(
-    fresh_subject, patch_mesh, d70_coil, patch_sites
-):
-    """An unreachable tolerance must rebuild the preconditioner once, then fail loudly.
-
-    Reporting a converged solve that did not converge is the one outcome worse than raising.
-    """
-    from cunibs.fem import SolverConvergenceError
-
-    subj = fresh_subject(patch_mesh)
-    ctx = subj.context
-    sites = patch_sites[:4]
-    block(ctx, d70_coil, sites)
-
-    _force_fallback(ctx)
-    before = ctx.solver.precond
     with pytest.raises(SolverConvergenceError) as excinfo:
         block(ctx, d70_coil, sites)
-
-    assert ctx.solver.precond is not before, "the preconditioner was not rebuilt"
     assert excinfo.value.relative_residual > 0.0
     assert excinfo.value.tolerance == 0.0
     assert excinfo.value.column in range(len(sites)), "the failing column must be attributable"
 
-
-@pytest.mark.realmesh
-def test_unreachable_tolerance_rebuilds_then_raises_serial(
-    fresh_subject, patch_mesh, d70_coil, patch_sites
-):
-    """The same retry-then-raise on the single-RHS path in ``solve_grounded``."""
-    from cunibs.fem import SolverConvergenceError
-
-    subj = fresh_subject(patch_mesh)
-    ctx = subj.context
-    site = patch_sites[0]
-    serial(ctx, d70_coil, [site])
-
-    _force_fallback(ctx)
-    before = ctx.solver.precond
     with pytest.raises(SolverConvergenceError) as excinfo:
-        serial(ctx, d70_coil, [site])
-    assert ctx.solver.precond is not before, "the preconditioner was not rebuilt"
+        serial(ctx, d70_coil, sites[:1])
     assert excinfo.value.column is None, "there is no block to be a column of"
 
 
 @pytest.mark.realmesh
-def test_a_rebuild_recovers_from_a_preconditioner_that_gave_nan(
+def test_another_hierarchy_reaches_the_same_field(
     cp, fresh_subject, patch_mesh, d70_coil, patch_sites
 ):
-    """The rebuilt V-cycle is the whole remedy, so a NaN iterate must not reach the retry."""
-    from cunibs.fem.solve import build_native_vcycle
-
-    ctx = fresh_subject(patch_mesh).context
-    sites = patch_sites[:2]
-    a = ctx.solver.matrix()
-    poison = cp.full(a.data.shape, cp.nan, dtype=cp.float32)
-
-    ctx.solver.precond = build_native_vcycle(a.indptr, a.indices, poison)
-    for r in serial(ctx, d70_coil, sites[:1]):
-        assert r["relative_residual"] <= ctx.solver.tolerance
-
-    ctx.solver.precond = build_native_vcycle(a.indptr, a.indices, poison)
-    for r in block(ctx, d70_coil, sites):
-        assert r["relative_residual"] <= ctx.solver.tolerance
-
-
-@pytest.mark.realmesh
-def test_rebuild_preconditioner_restores_the_full_hierarchy(
-    cp, fresh_subject, patch_mesh, d70_coil, patch_sites
-):
-    """Swapping the hierarchy changes only the rate; rebuilding restores the original exactly.
-
-    The preconditioner cannot move the fixed point, so a retry can only be faster, not more
-    accurate.
+    """The preconditioner cannot move the fixed point: swapping the hierarchy changes the rate.
 
     The substitute is a hierarchy built from single pairwise passes rather than the composed
     pairs production uses, so on the patch it coarsens 9280 -> 2108 -> 519 where production goes
     straight to 505. Two coarsening levels against one over the same matrix: a different rate
-    reaching the same answer, which is the property under test. dense_rows=0 keeps the
-    substitute coarsening past 2108. It also covers the
-    multi-level recursion, which the patch's own hierarchy does not reach.
+    reaching the same answer. dense_rows=0 keeps the substitute coarsening past 2108. It also
+    covers the multi-level recursion, which the patch's own hierarchy does not reach.
     """
     from cunibs.fem.solve import AggregationParams, build_native_vcycle
 
-    subj = fresh_subject(patch_mesh)
-    ctx = subj.context
+    ctx = fresh_subject(patch_mesh).context
     site = patch_sites[0]
     reference = serial(ctx, d70_coil, [site])[0]
-    good_levels = ctx.solver.precond.n_levels()
-    assert good_levels >= 1
 
     a = ctx.solver.matrix()
     other = build_native_vcycle(
@@ -582,24 +499,12 @@ def test_rebuild_preconditioner_restores_the_full_hierarchy(
         a.data.astype(cp.float32),
         AggregationParams(rounds=1, dense_rows=0),
     )
-    assert other.n_levels() > good_levels, "the substitute must be a different hierarchy"
+    assert other.n_levels() > ctx.solver.precond.n_levels() >= 1
     ctx.solver.precond = other
 
     swapped = serial(ctx, d70_coil, [site])[0]
-    assert ctx.solver.precond is other, "the substitute should converge unaided"
     assert swapped["relative_residual"] <= ctx.solver.tolerance
     assert rel_l2(swapped["magnE"], reference["magnE"]) <= PARITY
-
-    ctx.solver.rebuild_preconditioner()
-    assert ctx.solver.precond.n_levels() == good_levels
-    rebuilt = serial(ctx, d70_coil, [site])[0]
-    # Rebuilt from the same values by the same deterministic selector, so the hierarchy is
-    # identical and the solve must repeat exactly.
-    assert rebuilt["iterations"] == reference["iterations"]
-    for key in ("magnE", "E", "v"):
-        np.testing.assert_array_equal(
-            cp.asnumpy(rebuilt[key]), cp.asnumpy(reference[key]), err_msg=key
-        )
 
 
 @pytest.mark.realmesh

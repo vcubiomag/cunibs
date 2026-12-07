@@ -811,11 +811,13 @@ def test_affine_block_solves_each_draw_against_its_own_matrix(cp, two_tissue_sub
     pattern = pre.solver.matrix(values=False)
     for c in range(4):
         assembled = PcgAmgSolver(pattern.indptr, pattern.indices, pre.values(sigmas[c]), stream)
-        ref = cp.empty(n_red, dtype=cp.float64)
-        assembled.solve_mixed(
-            precond, cp.ascontiguousarray(b[:, c]), ref, 1e-12, pre.max_iters, stream
+        ref = cp.empty((n_red, 1), dtype=cp.float64)
+        assembled.solve_mixed_block(
+            precond, cp.ascontiguousarray(b[:, c : c + 1]), ref, 1e-12, pre.max_iters, stream
         )
-        np.testing.assert_allclose(cp.asnumpy(x[:, c]), cp.asnumpy(ref), rtol=1e-7, atol=1e-12)
+        np.testing.assert_allclose(
+            cp.asnumpy(x[:, c]), cp.asnumpy(ref[:, 0]), rtol=1e-7, atol=1e-12
+        )
 
         alone = cp.empty((n_red, 1), dtype=cp.float64)
         pcg.solve_affine_block(

@@ -36,8 +36,6 @@ void drop_empty_diagonals(int n, const int* ptr, const std::int16_t* cols, const
 // fp32 [column][term].
 void launch_affine_diff_block(int n, int k, const AffineSlots& op, const float* vals,
                               const float* sigma, const float* x, float* y, cudaStream_t stream);
-void launch_bcg_dot(int n, int k, const float* x, const float* y, double* partials, double* out,
-                    cudaStream_t stream);
 void launch_bcg_norm2(int n, int k, const double* x, double* partials, double* out,
                       cudaStream_t stream);
 // Deflation of the constant vector (see block_cg.cu). The state a solve reads: the rows of the
@@ -64,13 +62,13 @@ void launch_bcg_defl_affine(int n_s, int n_terms, const double* aw_t, const doub
 // x <- x + Q r and r <- r - A Q r for the starting pair; also writes the new sum(r).
 void launch_bcg_deflate_start(int n, int k, Deflation defl, double* x, float* r,
                               double* partials, double* rsum, cudaStream_t stream);
-// converged is a k-wide 0/1 device mask the caller initialises and mark_converged rewrites each
-// iteration. A frozen column gets alpha = beta = 0, which leaves its x and r exactly where they
+// converged is a k-wide 0/1 device mask the caller initialises and launch_bcg_update_r_norm
+// rewrites each iteration. A frozen column gets alpha = beta = 0, which leaves its x and r exactly where they
 // were.
 //
-// pap = p . Ap per column, then alpha = rz / pap and its negation.
+// alpha = rz / (p . Ap) per column, and its negation.
 void launch_bcg_dot_alpha(int n, int k, const float* p, const float* ap, const double* rz,
-                          const double* converged, double* partials, double* pap, double* alpha,
+                          const double* converged, double* partials, double* alpha,
                           double* neg_alpha, cudaStream_t stream);
 // r -= alpha Ap. norms_sums is 2k wide: |r|^2 per column, then sum(r); converged is then marked
 // for the columns whose |r| is within tolerance of ref_sq's.

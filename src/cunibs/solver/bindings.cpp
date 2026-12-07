@@ -406,21 +406,6 @@ NB_MODULE(_solver_ext, m) {
             native_call, dev("row_ptr"), dev("col_idx"), dev("values"), nb::arg("stream"),
             "Write the matrix's entry CSR into caller arrays; col_idx or values may be None.")
         .def(
-            "solve_mixed",
-            [](PcgAmgSolver& self, NativeVCycle& preconditioner, const In<f64_1d>& b,
-               const f64_1d& x, double tolerance, int max_iters, Stream stream,
-               const std::optional<In<f64_1d>>& x0) {
-                require_tolerance(tolerance);
-                const std::size_t n = self.n();
-                require(b.shape(0) == n && x.shape(0) == n && (!x0 || x0->shape(0) == n),
-                        "b, x and x0 must have one entry per row");
-                const PcgResult r = self.solve_mixed(preconditioner, b.data(), x.data(), tolerance,
-                                                     max_iters, stream, data_or_null(x0));
-                return std::make_tuple(r.iterations, r.relative_residual);
-            },
-            native_call, nb::arg("preconditioner"), dev("b"), dev("x"), nb::arg("tolerance"),
-            nb::arg("max_iters"), nb::arg("stream"), dev("x0") = nb::none())
-        .def(
             "solve_mixed_block",
             [](PcgAmgSolver& self, NativeVCycle& preconditioner, const In<f64_2d>& B,
                const f64_2d& X, double tolerance, int max_iters, Stream stream,

@@ -26,9 +26,8 @@ from cunibs.fem.placement import compute_coil_transforms
 from cunibs.fem.solve import (
     DEFAULT_TOLERANCE,
     SolverContext,
-    _pad_block,
-    _solve_grounded_block_mat,
     context_of,
+    solve_reduced,
 )
 from cunibs.solver import (
     adm_entry_floats,
@@ -198,12 +197,10 @@ def adjoint_potentials(
     roi, roi_order = _sorted_roi(target)
     reduced = _adjoint_rhs(ctx, target, roi, roi_order)[solver.idx]
     # A direction the target cannot see has a zero right-hand side and solves to zero.
-    x, _ = _solve_grounded_block_mat(
-        solver, _pad_block(reduced, n_dir), n_dir, tolerance=tolerance, max_iters=max_iters
-    )
+    x, _ = solve_reduced(solver, reduced, tolerance=tolerance, max_iters=max_iters)
     del reduced
     lams = cp.zeros((n_dir, ctx.n_nodes), dtype=cp.float64)
-    lams[:, solver.idx] = x[:, :n_dir].T
+    lams[:, solver.idx] = x.T
     return lams, roi, roi_order
 
 

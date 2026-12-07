@@ -194,7 +194,7 @@ void PcgAmgSolver::ensure_block_buffers(int k) {
     zf_blk_ = alloc<float>(nk, "ZF_blk");
     x_int_blk_ = alloc<double>(nk, "X_int_blk");
     ap64_blk_ = alloc<double>(nk, "AP64_blk");
-    scalars_blk_ = alloc<double>(static_cast<size_t>(12) * k + 1, "scalars_blk");
+    scalars_blk_ = alloc<double>(static_cast<size_t>(11) * k + 1, "scalars_blk");
     partials_blk_ =
         alloc<double>(static_cast<size_t>(2) * k * bcg_partials_blocks(n_), "partials_blk");
     h_norms_blk_ = pinned_alloc<double>(static_cast<size_t>(3) * k, "solver", "norms_blk");
@@ -207,7 +207,7 @@ PcgBlockResult PcgAmgSolver::solve_mixed_block(NativeVCycle& preconditioner, con
                                                int max_iters, cudaStream_t stream,
                                                const double* X0) {
     const std::scoped_lock lock(mutex_, preconditioner.mutex());
-    return solve_block(preconditioner, B, X, k, tolerance, max_iters, stream, X0, false);
+    return solve_block(preconditioner, B, X, k, tolerance, max_iters, stream, X0);
 }
 
 PcgBlockResult PcgAmgSolver::solve_affine_block(NativeVCycle& preconditioner, AffineTerms& terms,
@@ -236,12 +236,12 @@ PcgBlockResult PcgAmgSolver::solve_affine_block(NativeVCycle& preconditioner, Af
     launch_bcg_defl_affine(defl_n_, t, terms.aw_t_.get(), terms.sigma_.get(), defl_aw_.get(),
                            defl_inv_e_.get(), stream);
     defl_affine_ = true;
-    return solve_block(preconditioner, B, X, k, tolerance, max_iters, stream, X0, false, &terms);
+    return solve_block(preconditioner, B, X, k, tolerance, max_iters, stream, X0, &terms);
 }
 
 PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const double* B,
                                          double* X, int k, double tolerance, int max_iters,
-                                         cudaStream_t stream, const double* X0, bool single,
+                                         cudaStream_t stream, const double* X0,
                                          AffineTerms* terms) {
     if (max_iters <= 0) throw std::invalid_argument("solve_mixed_block: max_iters must be > 0");
     if (!is_block_width(k)) {
@@ -256,18 +256,17 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
     const size_t nk = static_cast<size_t>(n_) * k;
     double* const scalars = scalars_blk_.get();
     double* const d_rz = scalars + 0 * k;
-    double* const d_pap = scalars + 1 * k;
-    double* const d_alpha = scalars + 2 * k;
-    double* const d_neg_alpha = scalars + 3 * k;
-    double* const d_norm = scalars + 4 * k;
-    double* const d_rsum = scalars + 5 * k;
-    double* const d_beta = scalars + 6 * k;
-    double* const d_shift = scalars + 7 * k;
-    double* const d_ref_sq = scalars + 8 * k;
-    double* const d_converged = scalars + 9 * k;
-    double* const d_true_sq = scalars + 10 * k;
-    double* const d_write = scalars + 11 * k;
-    double* const d_tolerance = scalars + 12 * k;
+    double* const d_alpha = scalars + 1 * k;
+    double* const d_neg_alpha = scalars + 2 * k;
+    double* const d_norm = scalars + 3 * k;
+    double* const d_rsum = scalars + 4 * k;
+    double* const d_beta = scalars + 5 * k;
+    double* const d_shift = scalars + 6 * k;
+    double* const d_ref_sq = scalars + 7 * k;
+    double* const d_converged = scalars + 8 * k;
+    double* const d_true_sq = scalars + 9 * k;
+    double* const d_write = scalars + 10 * k;
+    double* const d_tolerance = scalars + 11 * k;
     const Deflation defl{defl_n_, defl_rows_.get(), defl_aw_.get(), defl_inv_e_.get()};
     double* const h_norm = h_norms_blk_.get();
     double* const h_ref = h_norms_blk_.get() + k;
@@ -321,14 +320,6 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
         launch_bcg_residual(n_, k, B, AP64, nullptr, R, partials, d_true_sq, s);
         copy(h_true, d_true_sq, k, s, "copy(norm r0)");
         sync(s, "sync(norm r0)");
-        if (single) {
-            const double rel0 = std::sqrt(*h_true) / norm_ref[0];
-            if (rel0 <= tolerance) {
-                copy(X, X_int, nk, s, "copy(x_int,x)");
-                sync(s, "sync(x_out)");
-                return {0, {rel0}, {0}};
-            }
-        }
         // A column X0 solves exactly has no residual to step along: its first alpha would be 0/0.
         bool exact = false;
         for (int c = 0; c < k; ++c) {
@@ -348,8 +339,7 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
 
     auto run_body = [&]() {
         apply_operator(k, terms, P, AP, s);
-        launch_bcg_dot_alpha(n_, k, P, AP, d_rz, d_converged, partials, d_pap, d_alpha,
-                             d_neg_alpha, s);
+        launch_bcg_dot_alpha(n_, k, P, AP, d_rz, d_converged, partials, d_alpha, d_neg_alpha, s);
         launch_bcg_update_r_norm(n_, k, d_neg_alpha, AP, R, partials, d_norm, d_ref_sq,
                                  d_tolerance, d_converged, s);
         copy(h_norm, d_norm, k, s, "block:copy(norms)");
@@ -359,7 +349,7 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
         launch_bcg_update_p(n_, k, d_alpha, d_beta, d_shift, ZF, P, X_int, s);
     };
 
-    GraphCache& graph = terms ? terms->graph_ : single ? single_graph_ : block_graph_;
+    GraphCache& graph = terms ? terms->graph_ : block_graph_;
     const GraphCache::Key key{preconditioner.generation(), k, block_buffers_};
     std::vector<double> rel(k, 0.0);
     // max_iters for a column that never reaches tolerance.
@@ -474,11 +464,3 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
     return {result_iters, std::move(rel), std::move(col_iters)};
 }
 
-PcgResult PcgAmgSolver::solve_mixed(NativeVCycle& preconditioner, const double* b,
-                                    double* x, double tolerance, int max_iters,
-                                    cudaStream_t stream, const double* x0) {
-    const std::scoped_lock lock(mutex_, preconditioner.mutex());
-    const PcgBlockResult r =
-        solve_block(preconditioner, b, x, 1, tolerance, max_iters, stream, x0, true);
-    return {r.iterations, r.relative_residual[0]};
-}

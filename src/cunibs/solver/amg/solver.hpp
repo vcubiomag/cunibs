@@ -11,11 +11,6 @@
 // Only ever held by reference or pointer here; solver.cpp includes vcycle.hpp for the calls.
 class NativeVCycle;
 
-struct PcgResult {
-    int iterations = 0;
-    double relative_residual = 0.0;
-};
-
 struct PcgBlockResult {
     int iterations = 0;                     // iterations the block ran, i.e. its slowest column
     // Per-column final relative residual, of the fp64 operator.
@@ -159,11 +154,6 @@ public:
     int n() const { return n_; }
     int nnz() const { return nnz_; }
 
-    // The block solve at k = 1, bit for bit, except that an x0 already within tolerance is returned
-    // as it is.
-    PcgResult solve_mixed(NativeVCycle& preconditioner, const double* b, double* x,
-                          double tolerance, int max_iters, cudaStream_t stream,
-                          const double* x0 = nullptr);
     // Block solve: k independent CG chains in lockstep over row-major (n, k) operands, sharing
     // every stiffness-matrix read (block SpMV + block V-cycle). The block runs until its worst
     // column reaches tolerance, but each column freezes at its own, so a column's answer does
@@ -196,10 +186,9 @@ private:
                         cudaStream_t stream);
     void apply_operator(int k, const AffineTerms* terms, const float* x, float* y,
                         cudaStream_t stream);
-    // `single` is solve_mixed's path: its own graph, and an X0 within tolerance returned as it is.
     PcgBlockResult solve_block(NativeVCycle& preconditioner, const double* B, double* X, int k,
                                double tolerance, int max_iters, cudaStream_t stream,
-                               const double* X0, bool single, AffineTerms* terms = nullptr);
+                               const double* X0, AffineTerms* terms = nullptr);
 
     // Serialises every call that touches the solver's buffers, since the bindings release the GIL.
     std::mutex mutex_;
@@ -228,9 +217,6 @@ private:
     // is reused across solves as long as its key holds.
     CudaStream solve_stream_;
     CudaEvent join_event_;
-    // The single path keeps its own graph, so a k = 1 retry between wider block solves does not
-    // evict theirs.
-    GraphCache single_graph_;
     // Block-solve state: (n, k) row-major work buffers, lazily sized to the largest k seen.
     // block_buffers_ counts their allocations and is part of every graph's key.
     int block_k_ = 0;
@@ -242,8 +228,9 @@ private:
     DeviceBuffer<double> x_int_blk_;
     // A X in fp64, for the residuals convergence is decided on.
     DeviceBuffer<double> ap64_blk_;
-    // Layout: [rz | pap | alpha | neg_alpha | norm | rsum | beta | shift | ref_sq | converged |
-    // true_sq | write], each k wide, then the solve's tolerance.
+    // Layout: [rz | alpha | neg_alpha | norm | rsum | beta | shift | ref_sq | converged | true_sq |
+    // write], each k wide, then the solve's tolerance. norm and rsum are adjacent because the
+    // residual update writes them as one 2k-wide run.
     DeviceBuffer<double> scalars_blk_;
     DeviceBuffer<double> partials_blk_;
     // pinned: k recurrence norms, k reference norms, k true-residual norms

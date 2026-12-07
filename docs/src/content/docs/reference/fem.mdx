@@ -17,7 +17,7 @@ Use `cunibs.fem` when you need direct CuPy arrays or control over the finite-ele
 
 The placement solvers return the raw field unless you provide a prebuilt recovery operator. They compute field magnitude and, by default, also return field vectors and potential. They accept `vectors=False` or `potential=False` to omit those arrays. The block solver also accepts a recovery tissue restriction. When restricting recovery, only read field values in the requested tissues.
 
-`ColumnTelemetry` describes the iteration count and relative residual for an individual right-hand side. If a solve still misses tolerance after retrying, the solver raises `SolverConvergenceError`.
+`ColumnTelemetry` describes the iteration count and relative residual for an individual right-hand side. If a solve misses tolerance within its iteration budget, the solver raises `SolverConvergenceError`.
 
 ## Coil transforms and source field
 

@@ -41,7 +41,7 @@ from cunibs.solver import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Callable, Collection
 
     from cunibs.fem.sweep import SweepBasis
     from cunibs.simulation import Subject
@@ -380,7 +380,7 @@ def reduce_matrix(a: csp.csr_matrix, idx: cp.ndarray) -> csp.csr_matrix:
 
 
 class SolverConvergenceError(RuntimeError):
-    """The mixed PCG missed tolerance even after rebuilding the preconditioner.
+    """The mixed PCG missed tolerance within its iteration budget.
 
     ``column`` is the offending column of the block, or ``None`` for a single-RHS solve. Blocks
     are contiguous slices of the sweep, so the placement is the block's first index plus it.
@@ -403,8 +403,7 @@ class SolverConvergenceError(RuntimeError):
         )
         super().__init__(
             f"PCG did not converge{where}: {iterations} iterations, relative residual "
-            f"{relative_residual:.3e} > tolerance {tolerance:.3e}, after rebuilding the "
-            f"preconditioner at the current matrix values{cause}"
+            f"{relative_residual:.3e} > tolerance {tolerance:.3e}{cause}"
         )
         self.iterations = iterations
         self.relative_residual = relative_residual
@@ -416,7 +415,7 @@ class ColumnTelemetry(NamedTuple):
     """How the linear solve went for one right-hand side.
 
     ``iterations`` is that column's own count, the iteration at which its residual first met
-    tolerance and it froze, not the block's. A retried column is charged both passes.
+    tolerance and it froze, not the block's.
     """
 
     iterations: int
@@ -437,8 +436,7 @@ class GroundedSolver:
 
     n: int
     idx: cp.ndarray
-    # The fp32 apply inside solve_mixed. Mutable: a solve that misses tolerance rebuilds it
-    # from the current values (see rebuild_preconditioner).
+    # The fp32 apply inside the mixed-precision solve.
     precond: NativeVCycle
     pcg: PcgAmgSolver
     tolerance: float
@@ -456,19 +454,6 @@ class GroundedSolver:
         data = cp.empty(pcg.nnz, dtype=cp.float64)
         pcg.export_csr(indptr, indices, data if values else None, stream)
         return csp.csr_matrix((data, indices, indptr), shape=(pcg.n, pcg.n))
-
-    def rebuild_preconditioner(self) -> None:
-        """Rebuild the fp32 V-cycle from the solver's current fp64 values.
-
-        Only reached when the mixed PCG misses tolerance, which in practice means the
-        hierarchy no longer matches the matrix. A preconditioner cannot change where fp64 PCG
-        converges, only how fast, so rebuilding it is the whole remedy: there is no more
-        accurate solver to fall back to. Installing a new NativeVCycle bumps its generation
-        and so invalidates PcgAmgSolver's captured CG graph.
-        """
-        with build_arena():
-            a = self.matrix()
-            self.precond = build_native_vcycle(a.indptr, a.indices, a.data.astype(cp.float32))
 
 
 def prepare_grounded_solver(
@@ -498,25 +483,44 @@ def prepare_grounded_solver(
     )
 
 
-def _retry_column(
+def solve_reduced(
     solver: GroundedSolver,
-    b: cp.ndarray,
-    x: cp.ndarray,
-    tolerance: float,
-    max_iters: int,
-    stream: int,
-    column: int | None = None,
-) -> tuple[int, float]:
-    """Solve one column again on a rebuilt preconditioner, in place from its failed iterate ``x``.
+    B: cp.ndarray,
+    seed: Callable[[cp.ndarray], cp.ndarray] | None = None,
+    *,
+    tolerance: float | None = None,
+    max_iters: int | None = None,
+) -> tuple[cp.ndarray, list[ColumnTelemetry]]:
+    """Solve the reduced system for the ``k`` columns of ``B`` ``(n_red, k)``; returns ``X`` and
+    each column's telemetry.
 
-    A NaN iterate would keep every later residual NaN whatever the preconditioner, so it restarts
-    from zero.
+    Each of the k chains is numerically independent: per-column reductions, and a column that
+    reaches tolerance freezes rather than being carried along to the block's slowest one, so it
+    stops exactly where it would have solved alone. They share only the stiffness and hierarchy
+    reads. ``seed`` maps the right-hand sides to a starting guess. ``tolerance`` and ``max_iters``
+    default to the solver's.
     """
-    x0 = x if bool(cp.isfinite(x).all()) else None
-    iters, rel = solver.pcg.solve_mixed(solver.precond, b, x, tolerance, max_iters, stream, x0)
-    if not float(rel) <= tolerance:
-        raise SolverConvergenceError(int(iters), float(rel), tolerance, column=column)
-    return int(iters), float(rel)
+    tolerance = solver.tolerance if tolerance is None else tolerance
+    max_iters = solver.max_iters if max_iters is None else max_iters
+    k = int(B.shape[1])
+    B = _pad_block(B, k)
+    X = cp.empty_like(B)
+    _, rels, iters = solver.pcg.solve_mixed_block(
+        solver.precond,
+        B,
+        X,
+        tolerance,
+        max_iters,
+        cp.cuda.get_current_stream().ptr,
+        None if seed is None else seed(B),
+    )
+    for c in range(k):
+        # Written so that a NaN residual, from a field too small or large for fp32, is a miss.
+        if not rels[c] <= tolerance:
+            raise SolverConvergenceError(
+                iters[c], rels[c], tolerance, column=c if k > 1 else None
+            )
+    return X[:, :k], [ColumnTelemetry(iters[c], rels[c]) for c in range(k)]
 
 
 def solve_grounded(
@@ -529,72 +533,21 @@ def solve_grounded(
     """Solve one RHS on the prepared hierarchy; returns ``v`` and how the solve went.
 
     ``b`` has one entry per mesh node. ``tolerance`` and ``max_iters`` default to the solver's.
-
-    A miss rebuilds the preconditioner and restarts from the failed iterate, so the second
-    attempt runs against a single fixed operator and CG's short recurrence stays valid.
     """
     if b.shape != (solver.n,):
         raise ValueError(f"b must be ({solver.n},), one entry per mesh node, got {b.shape}.")
-    tolerance = solver.tolerance if tolerance is None else tolerance
-    max_iters = solver.max_iters if max_iters is None else max_iters
-    b_red = cp.ascontiguousarray(b[solver.idx], dtype=cp.float64)
-    x_red = cp.empty(int(solver.idx.shape[0]), dtype=cp.float64)
-    stream = cp.cuda.get_current_stream().ptr
-    iters, rel = solver.pcg.solve_mixed(
-        solver.precond, b_red, x_red, tolerance, max_iters, stream
+    x, (telemetry,) = solve_reduced(
+        solver,
+        b[solver.idx, None].astype(cp.float64),
+        tolerance=tolerance,
+        max_iters=max_iters,
     )
-    if not float(rel) <= tolerance:
-        solver.rebuild_preconditioner()
-        retry_iters, rel = _retry_column(solver, b_red, x_red, tolerance, max_iters, stream)
-        iters += retry_iters
     v = cp.zeros(solver.n, dtype=cp.float64)
-    v[solver.idx] = x_red
-    return v, ColumnTelemetry(int(iters), float(rel))
+    v[solver.idx] = x[:, 0]
+    return v, telemetry
 
 
 MAX_BLOCK = BLOCK_SIZES[-1]
-
-
-def _solve_grounded_block_mat(
-    solver: GroundedSolver,
-    B: cp.ndarray,
-    k: int,
-    X0: cp.ndarray | None = None,
-    *,
-    tolerance: float | None = None,
-    max_iters: int | None = None,
-) -> tuple[cp.ndarray, list[ColumnTelemetry]]:
-    """Block-solve a padded (n_red, k_pad) RHS matrix; returns X and the k columns' telemetry.
-
-    Each of the k chains is numerically independent: per-column reductions, and a column that
-    reaches tolerance freezes rather than being carried along to the block's slowest one, so it
-    stops exactly where it would have solved alone. They share only the stiffness and hierarchy
-    reads. If any column misses tolerance the preconditioner is rebuilt once, then only the
-    offending columns are re-solved singly. ``tolerance`` and ``max_iters`` default to the
-    solver's.
-    """
-    tolerance = solver.tolerance if tolerance is None else tolerance
-    max_iters = solver.max_iters if max_iters is None else max_iters
-    X = cp.empty_like(B)
-    stream = cp.cuda.get_current_stream().ptr
-    _, rels, col_iters = solver.pcg.solve_mixed_block(
-        solver.precond, B, X, tolerance, max_iters, stream, X0
-    )
-    telemetry = [ColumnTelemetry(int(col_iters[c]), float(rels[c])) for c in range(k)]
-
-    # Written so that a NaN residual, from a field too small or large for fp32, counts as missed.
-    missed = [c for c in range(k) if not rels[c] <= tolerance]
-    if missed:
-        solver.rebuild_preconditioner()
-        for c in missed:
-            b_red = cp.ascontiguousarray(B[:, c])
-            x_red = cp.ascontiguousarray(X[:, c])
-            retry_iters, rel = _retry_column(
-                solver, b_red, x_red, tolerance, max_iters, stream, c
-            )
-            X[:, c] = x_red
-            telemetry[c] = ColumnTelemetry(telemetry[c].iterations + retry_iters, rel)
-    return X, telemetry
 
 
 def _pad_block(B: cp.ndarray, k: int) -> cp.ndarray:
@@ -985,14 +938,15 @@ def solve_placements_block(
     dadt_block = coil_dadt_block(dip_pos_m, dip_moment, device_transforms, didt, ctx.nodes_mm)
 
     b_block = _assemble_rhs(ctx, dadt_block)
-    B_pad = _pad_block(b_block[solver.idx, :].astype(cp.float64), k)
+    X, telemetry = solve_reduced(
+        solver,
+        b_block[solver.idx, :].astype(cp.float64),
+        None if ctx.sweep_basis is None else ctx.sweep_basis.seed,
+    )
     del b_block
-    X0 = None if ctx.sweep_basis is None else ctx.sweep_basis.seed(B_pad)
-    X, telemetry = _solve_grounded_block_mat(solver, B_pad, k, X0)
-    del B_pad, X0
 
     v_block = cp.zeros((solver.n, k), dtype=cp.float64)
-    v_block[solver.idx, :] = X[:, :k]
+    v_block[solver.idx, :] = X
     del X
 
     # The potential path never reads the raw field, so it neither reconstructs nor allocates one.

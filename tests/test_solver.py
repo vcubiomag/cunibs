@@ -236,16 +236,16 @@ def test_smoother_degree_changes_the_rate_not_the_answer(cp, two_region_mesh):
         )
         # With no level the V-cycle is the dense coarse inverse and no smoother ever runs.
         assert precond.n_levels() >= 1
-        x = cp.empty(n, dtype=cp.float64)
-        iters, _ = solver.pcg.solve_mixed(
+        x = cp.empty((n, 1), dtype=cp.float64)
+        iters, _, _ = solver.pcg.solve_mixed_block(
             precond,
-            cp.ascontiguousarray(cp.asarray(b[:, 0])),
+            cp.ascontiguousarray(cp.asarray(b[:, :1])),
             x,
             tolerance,
             solver.max_iters,
             stream,
         )
-        assert rel_error(cp.asnumpy(x), 0) <= 1e-8, f"degree={degree}"
+        assert rel_error(cp.asnumpy(x[:, 0]), 0) <= 1e-8, f"degree={degree}"
         iterations.append(int(iters))
 
         # Every compiled block width, not just the scalar path. The aliasing between a step's

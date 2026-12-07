@@ -24,7 +24,7 @@ import numpy as np
 from cunibs._memory import build_arena
 from cunibs.fem.assembly import csr_matmul
 from cunibs.fem.placement import coil_dadt_block, compute_coil_transforms
-from cunibs.fem.solve import MAX_BLOCK, _assemble_rhs, _pad_block, _solve_grounded_block_mat
+from cunibs.fem.solve import MAX_BLOCK, _assemble_rhs, solve_reduced
 from cunibs.solver import sweep_seed, sweep_seed_work_size
 
 if TYPE_CHECKING:
@@ -118,11 +118,10 @@ def build_sweep_basis(ctx: SolverContext, coil: Coil, size: int = 128) -> SweepB
             dadt = coil_dadt_block(
                 coil.positions_m, coil.moments, transforms[start : start + k], 1.0, ctx.nodes_mm
             )
-            b = _pad_block(_assemble_rhs(ctx, dadt)[solver.idx, :].astype(cp.float64), k)
+            b = _assemble_rhs(ctx, dadt)[solver.idx, :].astype(cp.float64)
             del dadt
-            x0 = SweepBasis(q).seed(b) if q.shape[1] else None
-            x, _ = _solve_grounded_block_mat(solver, b, k, x0)
-            x = x[:, :k].astype(cp.float32)
+            x, _ = solve_reduced(solver, b, SweepBasis(q).seed if q.shape[1] else None)
+            x = x.astype(cp.float32)
             spanned = 0.0
             if q.shape[1]:
                 c = q.T @ csr_matmul(a, x)

@@ -343,18 +343,10 @@ __device__ __forceinline__ void bcg_block_reduce_cols(cuda::std::array<double, K
 // What a column-wise reduction folds each entry into.
 enum class Fold { kDot, kNorm, kSum };
 
-// A thread's fold over the rows it carries: fp64 for fp64 operands, and fp32 for the fp32 CG
-// vectors, whose products and kRowsPerThread-term sums are then widened once for the fp64 tree.
-// Converting every element instead would put two conversions and an fp64 add per element on the
-// 1:64 fp64 pipe, as many as the loads can feed.
-template <typename T>
-__device__ __forceinline__ T fold_mul_add(T a, T b, T acc) {
-    if constexpr (cuda::std::is_same_v<T, float>) {
-        return __fmaf_rn(a, b, acc);
-    } else {
-        return __fma_rn(a, b, acc);
-    }
-}
+// A thread folds the rows it carries in its operands' precision: fp64 for fp64 operands, and fp32
+// for the fp32 CG vectors, whose products and kRowsPerThread-term sums are then widened once for
+// the fp64 tree. Converting every element instead would put two conversions and an fp64 add per
+// element on the 1:64 fp64 pipe, as many as the loads can feed.
 
 template <int K, typename T>
 __device__ __forceinline__ cuda::std::array<double, K> widen(const cuda::std::array<T, K>& v) {
@@ -411,9 +403,9 @@ __global__ void bcg_partials_kernel(int n, const T* __restrict__ x, const T* __r
             for (int c = 0; c < K; ++c) {
                 const T xc = xb[t][c];
                 if constexpr (F == Fold::kDot) {
-                    local[c] = fold_mul_add(xc, yb[t][c], local[c]);
+                    local[c] = mul_add(xc, yb[t][c], local[c]);
                 } else if constexpr (F == Fold::kNorm) {
-                    local[c] = fold_mul_add(xc, xc, local[c]);
+                    local[c] = mul_add(xc, xc, local[c]);
                 } else {
                     local[c] += xc;
                 }
@@ -461,12 +453,11 @@ __device__ __forceinline__ bool frozen(const double* __restrict__ converged, int
 __global__ void bcg_reduce_alpha_kernel(const double* __restrict__ partials, int n_blocks,
                                         const double* __restrict__ rz,
                                         const double* __restrict__ converged,
-                                        double* __restrict__ pap, double* __restrict__ alpha,
+                                        double* __restrict__ alpha,
                                         double* __restrict__ neg_alpha) {
     const int c = blockIdx.x;
     const double total = bcg_reduce_column(partials, n_blocks, c);
     if (threadIdx.x == 0) {
-        pap[c] = total;
         const double a =
             frozen(converged, c) ? 0.0 : static_cast<double>(static_cast<float>(rz[c] / total));
         alpha[c] = a;
@@ -680,7 +671,7 @@ __global__ void bcg_update_r_kernel(int n, const double* __restrict__ neg_alpha,
 #pragma unroll
             for (int c = 0; c < K; ++c) {
                 rv[t][c] = __fmaf_rn(na[c], apv[t][c], rv[t][c]);
-                rloc[c] = fold_mul_add(rv[t][c], rv[t][c], rloc[c]);
+                rloc[c] = mul_add(rv[t][c], rv[t][c], rloc[c]);
                 rloc[K + c] += rv[t][c];
             }
             store_row<K>(&rrows(i, 0), rv[t]);
@@ -950,13 +941,6 @@ void launch_init_p(int n, int k, const double* shift, const float* zf, const dou
 
 }  // namespace
 
-void launch_bcg_dot(int n, int k, const float* x, const float* y, double* partials, double* out,
-                    cudaStream_t stream) {
-    const int n_blocks = bcg_partials_blocks(n);
-    launch_partials<Fold::kDot>(n, k, x, y, partials, n_blocks, stream);
-    bcg_reduce_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, out);
-}
-
 void launch_bcg_norm2(int n, int k, const double* x, double* partials, double* out,
                       cudaStream_t stream) {
     const int n_blocks = bcg_partials_blocks(n);
@@ -1011,12 +995,12 @@ void launch_bcg_deflate_start(int n, int k, Deflation defl, double* x, float* r,
 }
 
 void launch_bcg_dot_alpha(int n, int k, const float* p, const float* ap, const double* rz,
-                          const double* converged, double* partials, double* pap, double* alpha,
+                          const double* converged, double* partials, double* alpha,
                           double* neg_alpha, cudaStream_t stream) {
     const int n_blocks = bcg_partials_blocks(n);
     launch_partials<Fold::kDot>(n, k, p, ap, partials, n_blocks, stream);
-    bcg_reduce_alpha_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, rz, converged, pap,
-                                                      alpha, neg_alpha);
+    bcg_reduce_alpha_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, rz, converged, alpha,
+                                                      neg_alpha);
 }
 
 void launch_bcg_update_r_norm(int n, int k, const double* neg_alpha, const float* ap, float* r,
