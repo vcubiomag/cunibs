@@ -753,7 +753,7 @@ class Subject:
                     recovery=recovery,
                     iterations=int(out["iterations"]),
                     relative_residual=float(out["relative_residual"]),
-                    provenance=provenance,
+                    provenance=dict(provenance),
                     n_nodes=int(ctx.n_nodes) if retain.nodal else None,
                     E_slots=to_host(out["E_slots"]) if retain.nodal else None,
                     slot_node=slot_node,
@@ -1021,7 +1021,7 @@ class Subject:
                     vols=host[0] if host else None,
                     tet_tags=host[1] if host else None,
                     barycenters_mm=host[2] if host else None,
-                    provenance=provenance,
+                    provenance=dict(provenance),
                 ).to_numpy()
 
         # Draws solve as wide as the block kernels go, and the width halves when the device runs

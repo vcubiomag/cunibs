@@ -316,6 +316,14 @@ def test_uq_mean_field_from_loaded_result(tmp_path):
 
 
 @pytest.mark.realmesh
+def test_each_result_of_a_sweep_owns_its_provenance(cube_subject, synthetic_coil, cube_pose):
+    """A note added to one result must not appear in the others' files."""
+    poses = [cube_pose([50.0, 50.0, 100.0], [50.0, 100.0, 100.0], d) for d in (4.0, 5.0)]
+    a, b = cube_subject.iter_simulate(synthetic_coil, poses)
+    a.provenance["note"] = "first"
+    assert "note" not in b.provenance
+
+
 def test_provenance_ties_a_saved_result_to_its_inputs(
     patch_subject, patch_mesh, d70_coil, patch_placement, tmp_path
 ):
