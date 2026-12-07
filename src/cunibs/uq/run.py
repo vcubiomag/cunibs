@@ -465,7 +465,7 @@ def check_percentiles(percentiles: Sequence[float]) -> tuple[float, ...]:
         raise ValueError(
             f"A run records at most {_MAX_PERCENTILES} percentiles, got {len(out)}."
         )
-    metrics._check_percentiles(out)
+    metrics.check_percentiles(out)
     return out
 
 
@@ -635,7 +635,7 @@ def run_conductivity_uq(
     gm = region or metrics.region_slice(
         ctx.vols, ctx.tet_barycenters_mm, ctx.tet_tags, "gray_matter"
     )
-    qs, anchor = metrics._probe_quantiles(percentiles)
+    qs, anchor = metrics.probe_quantiles(percentiles)
     n_pct = len(percentiles)
     # The moments cover the elements the recovery writes, which always include the region.
     if tissues is None:

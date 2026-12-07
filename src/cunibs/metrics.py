@@ -146,7 +146,7 @@ def weighted_quantiles(
     return np.interp(np.asarray(qs, dtype=np.float64), pos, v)
 
 
-def _check_percentiles(percentiles: Sequence[float]) -> None:
+def check_percentiles(percentiles: Sequence[float]) -> None:
     for percentile in percentiles:
         if not 0.0 <= percentile <= 100.0:
             raise ValueError(f"percentile must be in [0, 100], got {percentile!r}.")
@@ -158,40 +158,15 @@ def _check_fractions(fractions: Sequence[float]) -> None:
             raise ValueError(f"focality fraction must be finite and >= 0, got {frac!r}.")
 
 
-def _percentile(m: npt.NDArray, w: npt.NDArray, percentile: float) -> float:
-    return float(weighted_quantiles(m, w, [percentile / 100.0])[0])
-
-
-def _stimulated(m: npt.NDArray, w: npt.NDArray, threshold: float) -> float:
-    return float(w[m >= threshold].sum())
-
-
-def _center_of_gravity_mm(
-    m: npt.NDArray, w: npt.NDArray, bary: npt.NDArray, threshold: float
-) -> npt.NDArray[np.float64]:
-    keep = m >= threshold
-    ww = w[keep] * m[keep]
-    return (ww[:, None] * bary[keep]).sum(0) / ww.sum()
-
-
-def _distribution(
-    m: npt.NDArray, w: npt.NDArray, percentiles: tuple[float, ...]
-) -> dict[str, float]:
-    wsum = w.sum()
-    mean = float((w * m).sum() / wsum)
-    var = float((w * (m.astype(np.float64) - mean) ** 2).sum() / wsum)
-    pvals = weighted_quantiles(m, w, [p / 100.0 for p in percentiles])
-    out = {"mean": mean, "std": float(np.sqrt(var))}
-    out.update({f"p{p:g}": float(val) for p, val in zip(percentiles, pvals, strict=True)})
-    return out
-
-
 def percentile_magnitude(
     magnE: npt.NDArray, vols: npt.NDArray, mask: npt.NDArray, percentile: float
 ) -> float:
     """Volume-weighted percentile of a host |E| in the region."""
-    _check_percentiles((percentile,))
-    return _percentile(magnE[mask], vols[mask].astype(np.float64), percentile)
+    check_percentiles((percentile,))
+    quantile = weighted_quantiles(
+        magnE[mask], vols[mask].astype(np.float64), [percentile / 100.0]
+    )
+    return float(quantile[0])
 
 
 def stimulated_volume(
@@ -271,32 +246,34 @@ class RegionSlice:
                 [magnE], focality_fracs=focality_fracs, percentiles=percentiles
             )
             return summary
-        _check_percentiles(percentiles)
+        qs, anchor_at = probe_quantiles(percentiles)
         _check_fractions(focality_fracs)
         self._check_lengths([magnE])
         m = magnE[self.index]
         w = self.vols
-        dist = _distribution(m, w, percentiles)
-        # Reuse the percentile the distribution already sorted for, and share the one anchor
-        # across every fraction.
-        anchor_key = f"p{FOCALITY_ANCHOR_PERCENTILE:g}"
-        anchor = (
-            dist[anchor_key]
-            if anchor_key in dist
-            else _percentile(m, w, FOCALITY_ANCHOR_PERCENTILE)
-        )
+        quantiles = weighted_quantiles(m, w, qs)
+        anchor = float(quantiles[anchor_at])
+        mean = float((w * m).sum() / self.volume_m3)
+        var = float((w * (m.astype(np.float64) - mean) ** 2).sum() / self.volume_m3)
+        above = m >= CENTER_OF_GRAVITY_FRACTION * anchor
+        moment = w[above] * m[above]
         return {
             "region": self.region,
             "peak_magnE": float(m.max()),
             "peak_location_mm": np.asarray(self.barycenters_mm[np.argmax(m)]),
-            "center_of_gravity_mm": _center_of_gravity_mm(
-                m, w, self.barycenters_mm, CENTER_OF_GRAVITY_FRACTION * anchor
+            "center_of_gravity_mm": (
+                (moment[:, None] * self.barycenters_mm[above]).sum(0) / moment.sum()
             ),
             "region_volume_m3": self.volume_m3,
             "focality_m3": {
-                f"{frac:g}": _stimulated(m, w, frac * anchor) for frac in focality_fracs
+                f"{frac:g}": float(w[m >= frac * anchor].sum()) for frac in focality_fracs
             },
-            "distribution": dist,
+            "distribution": {
+                "mean": mean,
+                "std": float(np.sqrt(var)),
+                # The anchor's quantile follows the ones asked for.
+                **{f"p{p:g}": float(q) for p, q in zip(percentiles, quantiles, strict=False)},
+            },
         }
 
     def summarize_block(
@@ -310,7 +287,7 @@ class RegionSlice:
 
         Each field's metrics are the same whatever else is summarised with it.
         """
-        qs, anchor = _probe_quantiles(percentiles)
+        qs, anchor = probe_quantiles(percentiles)
         out = cp.asnumpy(self.summary_table(fields, qs, anchor, focality_fracs))
         return [
             {
@@ -380,9 +357,9 @@ class RegionSlice:
         return rows[0] if len(rows) == 1 else cp.concatenate(rows)
 
 
-def _probe_quantiles(percentiles: tuple[float, ...]) -> tuple[list[float], int]:
+def probe_quantiles(percentiles: tuple[float, ...]) -> tuple[list[float], int]:
     """The quantiles a summary probes, and which one anchors focality."""
-    _check_percentiles(percentiles)
+    check_percentiles(percentiles)
     qs = [p / 100.0 for p in percentiles]
     if FOCALITY_ANCHOR_PERCENTILE in percentiles:
         return qs, percentiles.index(FOCALITY_ANCHOR_PERCENTILE)

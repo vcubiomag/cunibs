@@ -498,7 +498,7 @@ class ConductivityUQResult:
                 placement=read_request(h5f),
                 coil_name=str(h5f.attrs["coil_name"]),
                 didt=float(h5f.attrs["didt"]),
-                recovery=cast("Recovery", str(h5f.attrs.get("recovery", "raw"))),
+                recovery=cast("Recovery", str(h5f.attrs["recovery"])),
                 provenance=read_provenance(h5f),
                 percentile_samples=percentile_samples,
                 focality_samples=opt_array(h5f, "focality_samples"),

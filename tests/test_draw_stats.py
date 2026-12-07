@@ -23,7 +23,7 @@ def _draw_stats(cp, fields, gm, percentiles, mom_idx=None):
     from cunibs.solver import draw_stats, draw_stats_work_size
     from cunibs.uq.run import _fixed_point_volumes
 
-    qs, anchor = metrics._probe_quantiles(percentiles)
+    qs, anchor = metrics.probe_quantiles(percentiles)
     wq, total, scale = _fixed_point_volumes(gm.vols)
     n_tet = int(fields[0].shape[0])
     position = cp.full(n_tet, -1, dtype=cp.int32)
@@ -46,7 +46,7 @@ def _draw_stats(cp, fields, gm, percentiles, mom_idx=None):
 def _sorted_summary(cp, fields, gm, percentiles):
     from cunibs import metrics
 
-    qs, anchor = metrics._probe_quantiles(percentiles)
+    qs, anchor = metrics.probe_quantiles(percentiles)
     table = cp.asnumpy(gm.summary_table(fields, qs, anchor, [0.5]))
     _, _, cog, _, _, q0 = metrics.SUMMARY_LAYOUT
     n = len(percentiles)

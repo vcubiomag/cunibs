@@ -20,8 +20,8 @@ if TYPE_CHECKING:
     from cunibs import metrics
     from cunibs.adm.target import ResolvedTarget
 
-# Root attributes that describe the run rather than the result, read back as a unit. Additive, so
-# a file written before they existed still loads and reports None.
+# Root attributes that describe the run rather than the result, read back as a unit. A file holds
+# the ones its result carried.
 PROVENANCE_KEYS = (
     "software",
     "softwareVersion",
