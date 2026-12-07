@@ -32,9 +32,10 @@ Search for the pose resting on the scalp that maximizes the target score.
 - `target` takes a `Target`, a `ResolvedTarget`, or a point in mm. A point scores the field magnitude at the nearest gray matter element.
 - The search covers coil positions whose hotspot lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal. The window grows when the best pose lies on its edge.
 - Every pose rests on the scalp with its casing `clearance_mm` away, so none intersects the head.
-- `search_options` go to `cunibs.placement.search.search_contact`: `max_radius_mm`, `scan_step_mm`, `scan_angle_deg`, `scan_tilt_deg`, and `n_starts`.
+- The search is CMA-ES: several runs start from evenly spaced handle headings and each scores a population of poses per generation on the GPU. A pose that only one run reached is searched for again from other headings. The runs' best poses are then scored exactly at the coil's own dipoles.
+- `search_options` go to `cunibs.placement.search.search_contact`: `max_radius_mm`, `n_headings` (default 8), and `population` (default 128).
 
-`TargetedPlacement` contains `pose`, the best `CoilPose` with its `clearance_mm` and `tilt_deg`; `objective`, the score in V/m; `E`, the target field components at that pose; `target`, the `ResolvedTarget`; `didt`; and `search`, the raw `ContactSearch` with the other refined starts and stage timings. Pass `pose` to `Subject.simulate` for the full field.
+`TargetedPlacement` contains `pose`, the best `CoilPose` with its `clearance_mm` and `tilt_deg`; `objective`, the score in V/m; `E`, the target field components at that pose; `target`, the `ResolvedTarget`; `didt`; and `search`, the raw `ContactSearch` with every run's best pose, `n_agree` (how many runs reached the returned score), and the stage timings. Pass `pose` to `Subject.simulate` for the full field.
 
 ## `adm.optimize`
 

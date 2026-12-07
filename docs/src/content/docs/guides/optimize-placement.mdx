@@ -13,7 +13,7 @@ Both searches use reciprocity. They solve once for a directional target, or thre
 
 ## How it compares with the auxiliary dipole method
 
-The auxiliary dipole method (ADM) of Gomez et al., which SimNIBS uses for its fast placement search, relies on the same reciprocity principle. To make every orientation cheap, it replaces the coil with a fixed grid of auxiliary dipoles and scores that stand-in instead of the coil. cuNIBS keeps the coil's own dipoles and tabulates the target's field around the head instead, so each score is the score of the real coil.
+The auxiliary dipole method (ADM) of Gomez et al., which SimNIBS uses for its fast placement search, relies on the same reciprocity principle. To make every orientation cheap, it replaces the coil with a fixed grid of auxiliary dipoles and scores that stand-in instead of the coil. cuNIBS tabulates the target's field around the head instead and reports scores at the coil's own dipoles, so a reported score is the score of the real coil.
 
 <StudyFigure name="coil-models" alt="Two views of the MagVenture C-B70 coil from above. Left: the 1596 dipoles of its model, forming two wings coloured by the direction of their moment. Right: the same outline faded, with a regular 17 by 17 grid of auxiliary points over it.">
   The MagVenture C-B70 as cuNIBS scores it, and the auxiliary grid the ADM scores instead (schematic position).
@@ -29,7 +29,7 @@ How well the auxiliary grid stands in for a coil depends on the coil. Gomez et a
 - With the MagVenture C-B70, they were off by a median of 16%, and the pose the ADM chose produced 9.1% less field at the target than the best pose.
 - The cuNIBS estimates were within 0.01% for both coils, and it chose the best pose for both. Over 8 subjects and 4 targets, it chose the same pose as forward simulations every time.
 
-Replacing the coil in cuNIBS with the auxiliary grid reproduced the ADM's errors, so the difference comes from the coil approximation and not from the head model or the solver. Because cuNIBS does not approximate the coil, its accuracy does not depend on which coil you use, and there is no stand-in to verify for each coil. It also optimizes the handle angle continuously instead of choosing from a fixed set of angles. The search on that head took 0.45 s on a consumer GPU, against 463 s for SimNIBS on a 64-core server.
+Replacing the coil in cuNIBS with the auxiliary grid reproduced the ADM's errors, so the difference comes from the coil approximation and not from the head model or the solver. Because cuNIBS reports scores at the coil's own dipoles, its accuracy does not depend on which coil you use. While `subject.target` searches, it ranks poses with 64 dipoles fitted to each coil's field in the head, then scores the best poses with the coil's own dipoles, so there is no stand-in for you to verify. It also optimizes the handle angle continuously instead of choosing from a fixed set of angles. The search on that head took 0.45 s on a consumer GPU, against 463 s for SimNIBS on a 64-core server.
 
 ## Target a cortical point
 
@@ -66,9 +66,9 @@ with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
 For Ernie the script prints:
 
 ```
-Estimated target score: 1.348 V/m
-CoilPose(center_mm=[-65.42,  10.25,  69.48], clearance_mm=4.001, tilt_deg=2.50)
-Forward estimate of the same objective: 1.348 V/m
+Estimated target score: 1.349 V/m
+CoilPose(center_mm=[-64.9 ,  14.83,  69.13], clearance_mm=4.001, tilt_deg=1.44)
+Forward estimate of the same objective: 1.349 V/m
 ```
 
 The search considers coil positions whose hotspot, the point of strongest field under the coil, lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal. `radius_mm` is 25 mm by default, and the window widens when the best pose lies on its edge. Every pose it considers rests on the scalp at `clearance_mm`, so the result never intersects the head. `best.pose` carries its clearance and tilt, and `best.E` holds the target field components at that pose. Pass `best.pose` to `simulate` for the full field. See [`Subject.target`](../../reference/optimization/#subjecttarget) for the options.
@@ -127,7 +127,7 @@ Best handle point (mm): [-55.80076491  63.09161308  63.31629852]
 Forward estimate of the same objective: 1.300 V/m
 ```
 
-The forward simulation confirms the estimated score. `search.best_pose` is a `CoilPose` in the grid's frame. The grid's frames do not tilt and keep the coil origin, not the casing, 4 mm from the scalp, so its best score here, 1.300 V/m, differs from the 1.348 V/m that `subject.target` finds.
+The forward simulation confirms the estimated score. `search.best_pose` is a `CoilPose` in the grid's frame. The grid's frames do not tilt and keep the coil origin, not the casing, 4 mm from the scalp, so its best score here, 1.300 V/m, differs from the 1.349 V/m that `subject.target` finds.
 
 ## Check the estimate on your head
 
