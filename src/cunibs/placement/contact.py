@@ -195,57 +195,106 @@ def _skin_geometry(ctx: SolverContext) -> _SkinGeometry:
     )
 
 
-# A triangle's weighted normal where its centroid lies within r of p and it faces along f, else 0.
+# Each scalp triangle's area-weighted normal when its closest point lies within the radius of p and
+# it faces along f, else zero; the sum is the disc's mean normal. The closest point, not the
+# centroid, decides, so a mesh coarser than the disc still has the triangle under p in it.
 _disc_terms = cp.ElementwiseKernel(
-    "raw float64 c, raw float64 w, raw float64 p, raw float64 f, float64 r",
-    "float64 ox, float64 oy, float64 oz",
+    "raw float64 verts, raw float64 normals, float64 px, float64 py, float64 pz, "
+    "float64 fx, float64 fy, float64 fz, float64 r2",
+    "float64 wx, float64 wy, float64 wz",
     """
-    const double dx = c[3 * i] - p[0], dy = c[3 * i + 1] - p[1], dz = c[3 * i + 2] - p[2];
-    const double wx = w[3 * i], wy = w[3 * i + 1], wz = w[3 * i + 2];
-    const bool in = sqrt(dx * dx + dy * dy + dz * dz) <= r && wx * f[0] + wy * f[1] + wz * f[2] > 0.0;
-    ox = in ? wx : 0.0;
-    oy = in ? wy : 0.0;
-    oz = in ? wz : 0.0;
+    const double* v = &verts[9 * i];
+    const double* n = &normals[3 * i];
+    wx = 0.0;
+    wy = 0.0;
+    wz = 0.0;
+    if (n[0] * fx + n[1] * fy + n[2] * fz <= 0.0) return;
+    const double ab[3] = {v[3] - v[0], v[4] - v[1], v[5] - v[2]};
+    const double ac[3] = {v[6] - v[0], v[7] - v[1], v[8] - v[2]};
+    const double ap[3] = {px - v[0], py - v[1], pz - v[2]};
+    const double d1 = ab[0] * ap[0] + ab[1] * ap[1] + ab[2] * ap[2];
+    const double d2 = ac[0] * ap[0] + ac[1] * ap[1] + ac[2] * ap[2];
+    const double bp[3] = {px - v[3], py - v[4], pz - v[5]};
+    const double d3 = ab[0] * bp[0] + ab[1] * bp[1] + ab[2] * bp[2];
+    const double d4 = ac[0] * bp[0] + ac[1] * bp[1] + ac[2] * bp[2];
+    const double cq[3] = {px - v[6], py - v[7], pz - v[8]};
+    const double d5 = ab[0] * cq[0] + ab[1] * cq[1] + ab[2] * cq[2];
+    const double d6 = ac[0] * cq[0] + ac[1] * cq[1] + ac[2] * cq[2];
+    const double va = d3 * d6 - d5 * d4, vb = d5 * d2 - d1 * d6, vc = d1 * d4 - d3 * d2;
+    double s = 0.0, t = 0.0;
+    if (d1 <= 0.0 && d2 <= 0.0) {
+    } else if (d3 >= 0.0 && d4 <= d3) {
+        s = 1.0;
+    } else if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        s = d1 / (d1 - d3);
+    } else if (d6 >= 0.0 && d5 <= d6) {
+        t = 1.0;
+    } else if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        t = d2 / (d2 - d6);
+    } else if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        s = 1.0 - t;
+    } else {
+        const double den = 1.0 / (va + vb + vc);
+        s = vb * den;
+        t = vc * den;
+    }
+    const double qx = v[0] + s * ab[0] + t * ac[0] - px;
+    const double qy = v[1] + s * ab[1] + t * ac[1] - py;
+    const double qz = v[2] + s * ab[2] + t * ac[2] - pz;
+    if (qx * qx + qy * qy + qz * qz > r2) return;
+    const double cx = ab[1] * ac[2] - ab[2] * ac[1];
+    const double cy = ab[2] * ac[0] - ab[0] * ac[2];
+    const double cz = ab[0] * ac[1] - ab[1] * ac[0];
+    const double area2 = sqrt(cx * cx + cy * cy + cz * cz);
+    wx = n[0] * area2;
+    wy = n[1] * area2;
+    wz = n[2] * area2;
     """,
     "cunibs_disc_terms",
 )
 
 
-def disc_normal(
-    ctx: SolverContext, point_mm: npt.ArrayLike, facing: npt.ArrayLike
-) -> np.ndarray:
-    """The area-weighted outward normal of the scalp within :data:`NORMAL_RADIUS_MM` of a point
-    on it, over the triangles that face the same way as ``facing``."""
-    skin = _skin_geometry(ctx)
-    terms = cp.empty_like(skin.weighted)
-    _disc_terms(
-        skin.centroid,
-        skin.weighted,
-        cp.asarray(point_mm, dtype=cp.float64),
-        cp.asarray(facing, dtype=cp.float64),
-        float(NORMAL_RADIUS_MM),
-        terms[:, 0],
-        terms[:, 1],
-        terms[:, 2],
-    )
-    n = cp.asnumpy(terms.sum(axis=0))
-    return n / np.linalg.norm(n)
-
-
-def press_frame(ctx: SolverContext, point_mm: npt.ArrayLike) -> PressFrame:
-    """The map frame at the scalp point nearest ``point_mm``.
-
-    Its press axis is the scalp's mean normal under a coil there. ``t1`` is the world axis least
-    aligned with it, made perpendicular, so the frame is a function of the point alone.
-    """
-    proj, inward = _project_to_scalp(ctx, point_mm)
-    origin = cp.asnumpy(proj[0])
-    n0 = disc_normal(ctx, origin, -cp.asnumpy(inward[0]))
-    ref = np.eye(3)[int(np.argmin(np.abs(n0)))]
-    t1 = np.cross(n0, ref)
-    t1 /= np.linalg.norm(t1)
-    t2 = np.cross(n0, t1)
-    return PressFrame(origin=origin, t1=t1, t2=t2, n0=n0)
+def press_frames(ctx: SolverContext, points_mm: npt.ArrayLike) -> list[PressFrame]:
+    """The map frame at the scalp point nearest each point ``(P, 3)``: its origin there, and its
+    press axis the area-weighted outward normal of the scalp within :data:`NORMAL_RADIUS_MM` of
+    it, over the triangles facing the same way as the triangle under it. ``t1`` is the world axis
+    least aligned with that axis, made perpendicular, so a frame is a function of its point alone."""
+    proj, inward = _project_to_scalp(ctx, points_mm)
+    terms = cp.empty((int(ctx.skin_verts.shape[0]), 3), dtype=cp.float64)
+    sums = cp.empty((len(proj), 6), dtype=cp.float64)
+    sums[:, 3:] = proj
+    for k in range(len(proj)):
+        p, f = proj[k], -inward[k]
+        _disc_terms(
+            ctx.skin_verts,
+            ctx.skin_tri_normals,
+            p[0],
+            p[1],
+            p[2],
+            f[0],
+            f[1],
+            f[2],
+            NORMAL_RADIUS_MM**2,
+            terms[:, 0],
+            terms[:, 1],
+            terms[:, 2],
+        )
+        sums[k, :3] = terms.sum(axis=0)
+    sums = cp.asnumpy(sums)
+    frames = []
+    for row in sums:
+        n0, origin = row[:3], row[3:]
+        length = float(np.linalg.norm(n0))
+        if not (math.isfinite(length) and length > 0.0):
+            raise ValueError(
+                f"The scalp near {np.array2string(origin, precision=2)} mm has no normal."
+            )
+        n0 = n0 / length
+        t1 = np.cross(n0, np.eye(3)[int(np.argmin(np.abs(n0)))])
+        t1 /= np.linalg.norm(t1)
+        frames.append(PressFrame(origin=origin, t1=t1, t2=np.cross(n0, t1), n0=n0))
+    return frames
 
 
 # Each lattice node's unnormalised local normal: area-weighted outward normals of the scalp within

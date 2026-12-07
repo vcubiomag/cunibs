@@ -40,7 +40,7 @@ from cunibs.placement.contact import (
     certify_frames,
     contact_clusters,
     contact_frames,
-    press_frame,
+    press_frames,
 )
 from cunibs.placement.equivalent import vector_potential
 from cunibs.placement.field import (
@@ -410,7 +410,7 @@ def search_contact(
 
     ctx = context_of(subject)
     roi = resolve_target(ctx, target)
-    frame = press_frame(ctx, cp.asnumpy(roi.barycenter_mm))
+    frame = press_frames(ctx, roi.barycenter_mm)[0]
     hotspot = coil_hotspot_mm(coil)[:2]
     lever = coil_lever_mm(coil)
     offset = float(np.hypot(*hotspot))

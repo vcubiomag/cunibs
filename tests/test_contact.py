@@ -205,12 +205,12 @@ def test_seated_poses_rest_at_the_clearance(cp, sphere):
         certify_frames,
         contact_clusters,
         contact_frames,
-        press_frame,
+        press_frames,
     )
 
     coil = Coil.load("MagStim_D70")
     clusters = contact_clusters(coil)
-    frame = press_frame(sphere, np.array([0.0, 0.0, R_MM]))
+    frame = press_frames(sphere, np.array([0.0, 0.0, R_MM]))[0]
     cmap = build_contact_map(
         sphere,
         frame,
@@ -313,12 +313,12 @@ def test_seats_match_the_highest_contact_point(cp, sphere):
         build_contact_map,
         contact_clusters,
         contact_frames,
-        press_frame,
+        press_frames,
     )
 
     for name in ("MagStim_D70", "MagStim_DCC"):
         clusters = contact_clusters(Coil.load(name))
-        frame = press_frame(sphere, np.array([0.0, 0.0, R_MM]))
+        frame = press_frames(sphere, np.array([0.0, 0.0, R_MM]))[0]
         cmap = build_contact_map(
             sphere, frame, CLEARANCE_MM, 25.0 + clusters.margin_mm, 30.0, clusters
         )

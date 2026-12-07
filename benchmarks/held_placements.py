@@ -65,7 +65,8 @@ def run(ctx: _run.Context) -> dict:
     from cunibs import Coil, CoilPose, Placement, Subject
     from cunibs.adm import Target, resolve_target
     from cunibs.head import project_to_scalp
-    from cunibs.placement.rest import handle_axis, site_frames
+    from cunibs.placement.contact import press_frames
+    from cunibs.placement.rest import handle_axis
 
     root = _root()
     subject = Subject.from_mesh(root / MESH)
@@ -79,7 +80,7 @@ def run(ctx: _run.Context) -> dict:
     held[:, :3, :3] = u @ vt
     held = held[:: STRIDE * (10 if ctx.quick else 1)]
 
-    sites = site_frames(subject.context, held[:, :3, 3])
+    sites = press_frames(subject.context, held[:, :3, 3])
     placements, untilted = [], []
     for pose, site in zip(held, sites, strict=True):
         handle = pose[:3, 1] - (pose[:3, 1] @ site.n0) * site.n0

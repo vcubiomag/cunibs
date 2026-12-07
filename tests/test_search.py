@@ -23,7 +23,7 @@ class _Problem:
     def __init__(self, sphere, cp, n_directions: int = 3, window_mm: float = WINDOW_MM) -> None:
         from cunibs import Coil
         from cunibs.adm.qtree import tree_field
-        from cunibs.placement.contact import build_contact_map, contact_clusters, press_frame
+        from cunibs.placement.contact import build_contact_map, contact_clusters, press_frames
         from cunibs.placement.field import coil_arrays, graded_field
         from cunibs.placement.search import coil_hotspot_mm, coil_lever_mm
 
@@ -43,7 +43,7 @@ class _Problem:
         self.clusters = contact_clusters(self.coil)
         self.dipoles = coil_arrays(self.coil)
         offset = float(np.hypot(*self.hotspot))
-        frame = press_frame(sphere, np.array([0.0, 0.0, radius]))
+        frame = press_frames(sphere, np.array([0.0, 0.0, radius]))[0]
         cmap = build_contact_map(
             sphere,
             frame,

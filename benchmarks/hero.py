@@ -42,7 +42,7 @@ def _sweep_frames(subject, coil, roi, radius_mm: float, angle_deg: float):
         build_contact_map,
         contact_clusters,
         contact_frames,
-        press_frame,
+        press_frames,
     )
     from cunibs.placement.search import coil_hotspot_mm
 
@@ -50,7 +50,7 @@ def _sweep_frames(subject, coil, roi, radius_mm: float, angle_deg: float):
     hotspot = coil_hotspot_mm(coil)[:2]
     offset = float(np.hypot(*hotspot))
     clusters = contact_clusters(coil)
-    press = press_frame(ctx, cp.asnumpy(roi.barycenter_mm))
+    press = press_frames(ctx, roi.barycenter_mm)[0]
     cmap = build_contact_map(
         ctx,
         press,

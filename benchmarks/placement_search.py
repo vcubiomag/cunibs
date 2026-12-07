@@ -70,13 +70,12 @@ def _repeats(subject, coil, roi) -> list[float]:
 
 def _grid(subject, coil, roi, clearance_mm: float):
     """The untilted resting poses of the candidate grid, as world frames ``(C, 4, 4)``."""
-    import cupy as cp
 
     from cunibs.placement.contact import (
         build_contact_map,
         contact_clusters,
         contact_frames,
-        press_frame,
+        press_frames,
     )
     from cunibs.placement.search import coil_hotspot_mm
 
@@ -86,7 +85,7 @@ def _grid(subject, coil, roi, clearance_mm: float):
     clusters = contact_clusters(coil)
     cmap = build_contact_map(
         ctx,
-        press_frame(ctx, cp.asnumpy(roi.barycenter_mm)),
+        press_frames(ctx, roi.barycenter_mm)[0],
         clearance_mm,
         GRID_RADIUS_MM + offset + clusters.margin_mm,
         GRID_RADIUS_MM + offset + 5.0,
