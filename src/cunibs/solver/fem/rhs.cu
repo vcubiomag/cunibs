@@ -12,35 +12,15 @@
 
 namespace {
 
-// dadt_elm[e] . g[c], the term corner c of element e adds, in the one order both kernels use.
+// dadt_elm[e] . g[c], the term corner c of element e adds.
 __device__ __forceinline__ float corner_dot(Vec3View<const float> dadt, Vec3View<const float> gv,
                                             int e, int c) {
     return __fmaf_rn(dadt(e, 2), gv(c, 2), __fmaf_rn(dadt(e, 1), gv(c, 1), dadt(e, 0) * gv(c, 0)));
 }
 
-__global__ void rhs_kernel(const float* __restrict__ dadt_elm, const float* __restrict__ g,
-                           const float* __restrict__ neg_vc, const int* __restrict__ ptr,
-                           const int* __restrict__ idx, float* __restrict__ b, int n_nodes) {
-    const int node = blockIdx.x * blockDim.x + threadIdx.x;
-    if (node >= n_nodes) return;
-
-    const auto dadt = unsized<Vec3View<const float>>(dadt_elm);
-    const auto gv = unsized<Vec3View<const float>>(g);
-
-    const int begin = ptr[node];
-    const int end = ptr[node + 1];
-    float acc = 0.f;
-    for (int p = begin; p < end; ++p) {
-        const int c = idx[p];
-        const int e = c >> 2;
-        acc = __fmaf_rn(neg_vc[e], corner_dot(dadt, gv, e, c), acc);
-    }
-    b[node] = acc;
-}
-
 // The right-hand sides of every part of the conductivity-UQ operator in one pass. part[e] names the
 // part element e belongs to and neg_vc[e] its -volume x conductivity, with conductivity one in a
-// varying tissue. b[q] takes, corner by corner in rhs_kernel's order, the contributions of the
+// varying tissue. b[q] takes, corner by corner in the node's CSR order, the contributions of the
 // elements of part q only. The part is matched by an unrolled compare so the accumulators stay in
 // registers.
 __global__ void rhs_parts_kernel(const float* __restrict__ dadt_elm, const float* __restrict__ g,
@@ -155,11 +135,6 @@ __global__ void __launch_bounds__(kBlock)
 }
 
 }  // namespace
-
-void launch_rhs(const float* dadt_elm, const float* g, const float* neg_vc, const int* ptr,
-                const int* idx, float* b, int n_nodes, cudaStream_t stream) {
-    launch_threads(n_nodes, rhs_kernel, stream, dadt_elm, g, neg_vc, ptr, idx, b, n_nodes);
-}
 
 void launch_rhs_parts(const float* dadt_elm, const float* g, const float* neg_vc,
                       const std::int8_t* part, const int* ptr, const int* idx, float* b,

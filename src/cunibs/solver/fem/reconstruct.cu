@@ -52,26 +52,6 @@ __device__ __forceinline__ float tet_field(const TetGeometry& t, const double (&
 // A dA/dt source answers at<K>(e, nodes) with what element e needs, whose (c, out) writes
 // placement c's dA/dt on that element.
 
-// dA/dt already averaged onto the elements, one (n_tet, 3) array, for a single placement.
-struct ElementDadt {
-    const float* __restrict__ elm;
-    int n_tet;
-
-    struct At {
-        const float* __restrict__ row;
-        __device__ __forceinline__ void operator()(int, float (&out)[3]) const {
-#pragma unroll
-            for (int d = 0; d < 3; ++d) out[d] = row[d];
-        }
-    };
-
-    template <int K>
-    __device__ __forceinline__ At at(int e, const cuda::std::array<int, 4>&) const {
-        static_assert(K == 1, "an element field holds one placement");
-        return {&Vec3View<const float>(elm, n_tet)(e, 0)};
-    }
-};
-
 // Nodal dA/dt interleaved (n_nodes, K, 3), averaged onto the element one placement at a time.
 // Holding all K placements' corners at once costs more registers than the wider loads save.
 struct NodalDadt {
@@ -177,13 +157,4 @@ void launch_reconstruct_nodal_block(const double* v_block, const int* tet_nodes,
         launch_reconstruct_with(v_block, tet_nodes, g, NodalDadt{dadt_nodes}, e_out, magn_out,
                                 n_tet, k, stream);
     }
-}
-
-void launch_reconstruct(const double* v, const int* tet_nodes, const float* g,
-                        const float* dadt_elm, float* e_out, float* magn_out, int n_tet,
-                        cudaStream_t stream) {
-    const PtrPack eo = ptr_pack(&e_out, 1);
-    const PtrPack mo = ptr_pack(&magn_out, 1);
-    launch_threads(n_tet, reconstruct_block_kernel<1, ElementDadt>, stream, v, tet_nodes, g,
-                   ElementDadt{dadt_elm, n_tet}, eo, mo, n_tet);
 }

@@ -36,8 +36,6 @@ inline constexpr int kMaxRhsParts = 12;
 void launch_rhs_parts(const float* dadt_elm, const float* g, const float* neg_vc,
                       const std::int8_t* part, const int* ptr, const int* idx, float* b,
                       int n_parts, int n_nodes, cudaStream_t stream);
-void launch_rhs(const float* dadt_elm, const float* g, const float* neg_vc, const int* ptr,
-                const int* idx, float* b, int n_nodes, cudaStream_t stream);
 
 // The forward path's RHS as an assembled operator on the nodal dA/dt (see rhs.cu). op is
 // (nnz, 4) float32 over the stiffness pattern indptr/indices, one packed (Bx, By, Bz, column)
@@ -83,16 +81,11 @@ void launch_stiffness_rows(const double* g, const double* scale, const int* tet_
                            const int* ptr, const int* idx, const int* indptr, const int* indices,
                            double* data, int n_rows, cudaStream_t stream);
 
-// g must be P1 basis gradients, whose four corners sum to zero: the kernels difference the
-// potential against corner 0 and never read g[e, 0].
-void launch_reconstruct(const double* v, const int* tet_nodes, const float* g,
-                        const float* dadt_elm, float* e_out, float* magn_out, int n_tet,
-                        cudaStream_t stream);
-
-// The same for k placements from nodal dA/dt, averaged onto each element in the kernel. v_block
-// is row-major (n_nodes, k) float64, and dadt_nodes is interleaved (n_nodes, k, 3), or one
-// (n_nodes, 3) field every placement shares when `shared`. A null e_out[c] or magn_out[c] is not
-// written.
+// E and |E| of k placements from their potentials and nodal dA/dt, averaged onto each element in
+// the kernel. g must be P1 basis gradients, whose four corners sum to zero: the kernel
+// differences the potential against corner 0 and never reads g[e, 0]. v_block is row-major
+// (n_nodes, k) float64, and dadt_nodes is interleaved (n_nodes, k, 3), or one (n_nodes, 3) field
+// every placement shares when `shared`. A null e_out[c] or magn_out[c] is not written.
 void launch_reconstruct_nodal_block(const double* v_block, const int* tet_nodes, const float* g,
                                     const float* dadt_nodes, bool shared, float* const* e_out,
                                     float* const* magn_out, int n_tet, int k,

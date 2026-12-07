@@ -49,6 +49,7 @@ def mesh_arrays():
         "neg_vc": (-rng.random(N_TET) - 0.1).astype(np.float32),
         "dadt_elm": rng.standard_normal((N_TET, 3)).astype(np.float32),
         "v": rng.standard_normal(N_NODES),
+        "dadt_nodes": rng.standard_normal((N_NODES, 3)).astype(np.float32),
     }
 
 
@@ -98,13 +99,28 @@ def rhs_reference(mesh_arrays, wg=None):
     return b
 
 
-def test_rhs_assemble_matches_numpy(cp, dev, mesh_arrays, stream):
-    """The per-element assembly the UQ draws use, which folds neg_vc in itself."""
-    from cunibs.solver import rhs_assemble
+def _rhs_assemble(cp, dev, dadt_elm, stream, part=None, n_parts=1):
+    """The per-element assembly the UQ draws use: one right-hand side per part of the mesh."""
+    from cunibs.solver import rhs_assemble_parts
 
-    b = cp.empty(N_NODES, dtype=cp.float32)
-    rhs_assemble(dev["dadt_elm"], dev["g"], dev["neg_vc"], dev["ptr"], dev["idx"], b, stream)
-    np.testing.assert_allclose(cp.asnumpy(b), rhs_reference(mesh_arrays), rtol=1e-4)
+    b = cp.empty((n_parts, N_NODES), dtype=cp.float32)
+    part = cp.zeros(N_TET, dtype=cp.int8) if part is None else part
+    rhs_assemble_parts(
+        dadt_elm, dev["g"], dev["neg_vc"], part, dev["ptr"], dev["idx"], b, stream
+    )
+    return b
+
+
+def test_rhs_assemble_parts_matches_numpy(cp, dev, mesh_arrays, stream):
+    """Each part's right-hand side is the assembly over that part's elements alone."""
+    part = np.random.default_rng(2).integers(0, 3, N_TET).astype(np.int8)
+    b = cp.asnumpy(_rhs_assemble(cp, dev, dev["dadt_elm"], stream, cp.asarray(part), 3))
+    wg = mesh_arrays["g"] * mesh_arrays["neg_vc"][:, None, None]
+    for q in range(3):
+        ref = rhs_reference(mesh_arrays, wg * (part == q)[:, None, None])
+        np.testing.assert_allclose(b[q], ref, rtol=1e-4, atol=1e-6)
+    whole = cp.asnumpy(_rhs_assemble(cp, dev, dev["dadt_elm"], stream))[0]
+    np.testing.assert_allclose(whole, rhs_reference(mesh_arrays), rtol=1e-4)
 
 
 def _rhs_operator(cp, dev, mesh_arrays):
@@ -126,7 +142,7 @@ def _rhs_operator(cp, dev, mesh_arrays):
 
 def test_rhs_operator_matches_the_element_assembly(cp, dev, mesh_arrays, stream):
     """B a must equal the per-element assembly fed the element average of the same nodal field."""
-    from cunibs.solver import dadt_node_to_element, rhs_assemble, rhs_operator_apply
+    from cunibs.solver import dadt_node_to_element, rhs_operator_apply
 
     indptr, op = _rhs_operator(cp, dev, mesh_arrays)
     rng = np.random.default_rng(4)
@@ -137,8 +153,7 @@ def test_rhs_operator_matches_the_element_assembly(cp, dev, mesh_arrays, stream)
 
     elm = cp.empty((N_TET, 3), dtype=cp.float32)
     dadt_node_to_element(nodal, dev["tet_nodes"], elm, stream)
-    by_element = cp.empty(N_NODES, dtype=cp.float32)
-    rhs_assemble(elm, dev["g"], dev["neg_vc"], dev["ptr"], dev["idx"], by_element, stream)
+    by_element = _rhs_assemble(cp, dev, elm, stream)[0]
     np.testing.assert_allclose(
         cp.asnumpy(b[:, 0]), cp.asnumpy(by_element), rtol=1e-5, atol=1e-6
     )
@@ -165,53 +180,45 @@ def test_rhs_operator_block_matches_single(cp, dev, mesh_arrays, stream, k):
 
 def test_rhs_assembly_is_bit_reproducible(cp, dev, stream):
     """Node-centric, atomic-free, fixed summation order, so repeated calls must be identical."""
-    from cunibs.solver import rhs_assemble
-
-    runs = []
-    for _ in range(3):
-        b = cp.empty(N_NODES, dtype=cp.float32)
-        rhs_assemble(
-            dev["dadt_elm"], dev["g"], dev["neg_vc"], dev["ptr"], dev["idx"], b, stream
-        )
-        runs.append(cp.asnumpy(b))
+    runs = [cp.asnumpy(_rhs_assemble(cp, dev, dev["dadt_elm"], stream)) for _ in range(3)]
     np.testing.assert_array_equal(runs[0], runs[1])
     np.testing.assert_array_equal(runs[0], runs[2])
 
 
-def reconstruct_reference(mesh_arrays, v=None, dadt_elm=None):
-    """E[e] = −Σᵢ v[tet_nodes[e,i]]·g[e,i] − dadt_elm[e]."""
-    v = mesh_arrays["v"] if v is None else v
-    dadt_elm = mesh_arrays["dadt_elm"] if dadt_elm is None else dadt_elm
-    grad_v = np.einsum(
-        "ei,eik->ek", v[mesh_arrays["tet_nodes"]], mesh_arrays["g"].astype(float)
+def _reconstruct(cp, dev, v, nodal, stream):
+    """E and |E| of one potential and one nodal dA/dt ``(N_NODES, 3)``."""
+    from cunibs.solver import reconstruct_e_nodal_block
+
+    e = cp.empty((N_TET, 3), dtype=cp.float32)
+    magn = cp.empty(N_TET, dtype=cp.float32)
+    reconstruct_e_nodal_block(
+        cp.ascontiguousarray(v.reshape(N_NODES, 1)),
+        dev["tet_nodes"],
+        dev["g"],
+        cp.ascontiguousarray(nodal.reshape(N_NODES, 1, 3)),
+        [e],
+        [magn],
+        stream,
     )
-    e = -grad_v - dadt_elm.astype(np.float64)
-    return e, np.linalg.norm(e, axis=1)
+    return e, magn
 
 
 def test_reconstruct_e_matches_numpy(cp, dev, mesh_arrays, stream):
-    from cunibs.solver import reconstruct_e
+    """E[e] = −Σᵢ v[tet_nodes[e,i]]·g[e,i] − the mean of dA/dt over the element's corners."""
+    e_out, magn_out = _reconstruct(cp, dev, dev["v"], dev["dadt_nodes"], stream)
 
-    e_out = cp.empty((N_TET, 3), dtype=cp.float32)
-    magn_out = cp.empty(N_TET, dtype=cp.float32)
-    reconstruct_e(
-        dev["v"], dev["tet_nodes"], dev["g"], dev["dadt_elm"], e_out, magn_out, stream
+    tet_nodes = mesh_arrays["tet_nodes"]
+    grad_v = np.einsum(
+        "ei,eik->ek", mesh_arrays["v"][tet_nodes], mesh_arrays["g"].astype(float)
     )
-
-    e_ref, magn_ref = reconstruct_reference(mesh_arrays)
-    np.testing.assert_allclose(cp.asnumpy(e_out), e_ref, rtol=1e-5)
-    np.testing.assert_allclose(cp.asnumpy(magn_out), magn_ref, rtol=1e-5)
+    e_ref = -grad_v - mesh_arrays["dadt_nodes"].astype(np.float64)[tet_nodes].mean(axis=1)
+    np.testing.assert_allclose(cp.asnumpy(e_out), e_ref, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(cp.asnumpy(magn_out), np.linalg.norm(e_ref, axis=1), rtol=1e-5)
 
 
 def test_reconstruct_e_magnitude_is_the_norm_of_e(cp, dev, stream):
     """magn_out must be ‖e_out‖ computed from the same fp64 accumulation, not a re-norm."""
-    from cunibs.solver import reconstruct_e
-
-    e_out = cp.empty((N_TET, 3), dtype=cp.float32)
-    magn_out = cp.empty(N_TET, dtype=cp.float32)
-    reconstruct_e(
-        dev["v"], dev["tet_nodes"], dev["g"], dev["dadt_elm"], e_out, magn_out, stream
-    )
+    e_out, magn_out = _reconstruct(cp, dev, dev["v"], dev["dadt_nodes"], stream)
     np.testing.assert_allclose(
         cp.asnumpy(magn_out),
         np.linalg.norm(cp.asnumpy(e_out).astype(np.float64), axis=1),
@@ -219,24 +226,22 @@ def test_reconstruct_e_magnitude_is_the_norm_of_e(cp, dev, stream):
     )
 
 
-def test_reconstruct_e_zero_potential_is_minus_dadt(cp, dev, mesh_arrays, stream):
-    """With v ≡ 0 the field reduces to −dA/dt exactly."""
-    from cunibs.solver import reconstruct_e
+def test_reconstruct_e_zero_potential_is_minus_dadt(cp, dev, stream):
+    """With v ≡ 0 the field is minus the element average of dA/dt, to the bit."""
+    from cunibs.solver import dadt_node_to_element
 
-    e_out = cp.empty((N_TET, 3), dtype=cp.float32)
-    magn_out = cp.empty(N_TET, dtype=cp.float32)
-    reconstruct_e(
-        cp.zeros(N_NODES), dev["tet_nodes"], dev["g"], dev["dadt_elm"], e_out, magn_out, stream
-    )
-    np.testing.assert_array_equal(cp.asnumpy(e_out), -mesh_arrays["dadt_elm"])
+    e_out, _ = _reconstruct(cp, dev, cp.zeros(N_NODES), dev["dadt_nodes"], stream)
+    dadt_elm = cp.empty((N_TET, 3), dtype=cp.float32)
+    dadt_node_to_element(dev["dadt_nodes"], dev["tet_nodes"], dadt_elm, stream)
+    np.testing.assert_array_equal(cp.asnumpy(e_out), -cp.asnumpy(dadt_elm))
 
 
-@pytest.mark.parametrize("k", [1, 2, 3, 8])
+@pytest.mark.parametrize("k", [2, 3, 8])
 @pytest.mark.parametrize("shared", [False, True])
-def test_reconstruct_e_nodal_block_matches_averaging_first(cp, dev, stream, k, shared):
-    """Averaging the nodal dA/dt in the kernel gives the bits of averaging it onto the elements
-    first, column by column, for an interleaved block and for one field every column shares."""
-    from cunibs.solver import dadt_node_to_element, reconstruct_e, reconstruct_e_nodal_block
+def test_reconstruct_e_nodal_block_columns_match_width_one(cp, dev, stream, k, shared):
+    """A column of a block has the bits it has alone, for an interleaved block and for one field
+    every column shares."""
+    from cunibs.solver import reconstruct_e_nodal_block
 
     rng = np.random.default_rng(3)
     v_block = cp.ascontiguousarray(cp.asarray(rng.standard_normal((N_NODES, k))))
@@ -247,19 +252,8 @@ def test_reconstruct_e_nodal_block_matches_averaging_first(cp, dev, stream, k, s
     reconstruct_e_nodal_block(v_block, dev["tet_nodes"], dev["g"], nodal, es, magns, stream)
 
     for c in range(k):
-        dadt_elm = cp.empty((N_TET, 3), dtype=cp.float32)
-        column = cp.ascontiguousarray(nodal[:, 0 if shared else c, :])
-        dadt_node_to_element(column, dev["tet_nodes"], dadt_elm, stream)
-        e_ref = cp.empty((N_TET, 3), dtype=cp.float32)
-        magn_ref = cp.empty(N_TET, dtype=cp.float32)
-        reconstruct_e(
-            cp.ascontiguousarray(v_block[:, c]),
-            dev["tet_nodes"],
-            dev["g"],
-            dadt_elm,
-            e_ref,
-            magn_ref,
-            stream,
+        e_ref, magn_ref = _reconstruct(
+            cp, dev, v_block[:, c], nodal[:, 0 if shared else c, :], stream
         )
         np.testing.assert_array_equal(cp.asnumpy(es[c]), cp.asnumpy(e_ref), err_msg=f"col {c}")
         np.testing.assert_array_equal(
@@ -780,16 +774,13 @@ def test_dadt_block_rejects_a_column_that_overflows_int(cp):
 
 def test_reconstruct_rejects_gradients_for_too_few_tets(cp):
     """The kernels would otherwise read a short ``g`` past its end and return plausible fields."""
-    from cunibs.solver import reconstruct_e, reconstruct_e_nodal_block
+    from cunibs.solver import reconstruct_e_nodal_block
 
     stream = cp.cuda.get_current_stream().ptr
     tets = cp.zeros((8, 4), dtype=cp.int32)
     short_g = cp.zeros((7, 4, 3), dtype=cp.float32)
     e = cp.empty((8, 3), dtype=cp.float32)
     magn = cp.empty(8, dtype=cp.float32)
-    with pytest.raises(ValueError, match="one row per tet"):
-        v = cp.zeros(4, dtype=cp.float64)
-        reconstruct_e(v, tets, short_g, cp.zeros((8, 3), dtype=cp.float32), e, magn, stream)
     with pytest.raises(ValueError, match="one row per tet"):
         v = cp.zeros((4, 1), dtype=cp.float64)
         dadt = cp.zeros((4, 1, 3), dtype=cp.float32)
@@ -1058,20 +1049,21 @@ def test_solve_mixed_rejects_a_tolerance_it_cannot_stop_on(cp, cube_subject, tol
         )
 
 
-def test_rhs_assemble_rejects_gradients_for_too_few_tets(cp, cube_subject):
+def test_rhs_assemble_parts_rejects_gradients_for_too_few_tets(cp, cube_subject):
     """The kernel would otherwise read a short ``g`` past its end."""
-    from cunibs.solver import rhs_assemble
+    from cunibs.solver import rhs_assemble_parts
 
     ctx = cube_subject.context
     n_tet = int(ctx.tet_nodes.shape[0])
     with pytest.raises(ValueError, match="per tetrahedron"):
-        rhs_assemble(
+        rhs_assemble_parts(
             cp.zeros((n_tet, 3), dtype=cp.float32),
             ctx.g[:-1].astype(cp.float32),
             ctx.neg_vc,
+            cp.zeros(n_tet, dtype=cp.int8),
             ctx.node2corner_ptr,
             ctx.node2corner_idx,
-            cp.empty(ctx.n_nodes, dtype=cp.float32),
+            cp.empty((1, ctx.n_nodes), dtype=cp.float32),
             cp.cuda.get_current_stream().ptr,
         )
 

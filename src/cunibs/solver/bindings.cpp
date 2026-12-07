@@ -576,20 +576,6 @@ NB_MODULE(_solver_ext, m) {
         "Average nodal dA/dt onto tetrahedra; writes into caller-allocated out.");
 
     m.def(
-        "rhs_assemble",
-        [](const In<Rows3f>& dadt_elm, const In<TetGradf>& g, const In<f32_1d>& neg_vc,
-           const In<i32_1d>& ptr, const In<i32_1d>& idx, const f32_1d& b, Stream stream) {
-            require(ptr.shape(0) == b.shape(0) + 1, "rhs_assemble: ptr must be n_nodes + 1");
-            require(dadt_elm.shape(0) == g.shape(0) && neg_vc.shape(0) == g.shape(0),
-                    "rhs_assemble: dadt_elm, g and neg_vc must be per tetrahedron");
-            launch_rhs(dadt_elm.data(), g.data(), neg_vc.data(), ptr.data(), idx.data(), b.data(),
-                       extent(b), stream);
-        },
-        native_call, dev("dadt_elm"), dev("g"), dev("neg_vc"), dev("ptr"), dev("idx"), dev("b"),
-        nb::arg("stream"),
-        "Deterministic node-centric RHS assembly; writes into caller-allocated b.");
-
-    m.def(
         "rhs_assemble_parts",
         [](const In<Rows3f>& dadt_elm, const In<TetGradf>& g, const In<f32_1d>& neg_vc,
            const In<i8_1d>& part, const In<i32_1d>& ptr, const In<i32_1d>& idx, const f32_2d& b,
@@ -728,21 +714,6 @@ NB_MODULE(_solver_ext, m) {
         "E and its magnitude per tetrahedron from k potentials and nodal dA/dt, averaged onto each "
         "element in the kernel. An empty e_out or magn_out is not written. dadt_nodes is "
         "interleaved (n_nodes, k, 3), or (n_nodes, 1, 3) for one field every placement shares.");
-
-    m.def(
-        "reconstruct_e",
-        [](const In<f64_1d>& v, const In<Tets>& tet_nodes, const In<TetGradf>& g,
-           const In<Rows3f>& dadt_elm, const Rows3f& e_out, const f32_1d& magn_out, Stream stream) {
-            const std::size_t n_tet = tet_nodes.shape(0);
-            require(g.shape(0) == n_tet && dadt_elm.shape(0) == n_tet && e_out.shape(0) == n_tet &&
-                        magn_out.shape(0) == n_tet,
-                    "reconstruct_e: g, dadt_elm, e_out and magn_out must have one row per tet");
-            launch_reconstruct(v.data(), tet_nodes.data(), g.data(), dadt_elm.data(), e_out.data(),
-                               magn_out.data(), narrow(n_tet), stream);
-        },
-        native_call, dev("v"), dev("tet_nodes"), dev("g"), dev("dadt_elm"), dev("e_out"),
-        dev("magn_out"), nb::arg("stream"),
-        "Element-centric E/magnE reconstruction; writes into caller-allocated e_out/magn_out.");
 
     m.def(
         "mark_outer_boundary",

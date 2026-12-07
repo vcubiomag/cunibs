@@ -18,8 +18,8 @@ from cunibs.fem.placement import (
     compute_coil_transform,
     compute_coil_transforms,
 )
-from cunibs.fem.solve import MAX_BLOCK, _assemble_rhs, _dadt_node_to_elm
-from cunibs.solver import reconstruct_e
+from cunibs.fem.solve import MAX_BLOCK, _assemble_rhs
+from cunibs.solver import reconstruct_e_nodal_block
 
 pytestmark = pytest.mark.gpu
 
@@ -84,7 +84,7 @@ def patch_sites(patch_mesh):
 
 
 def serial(ctx, coil, sites):
-    """Each site alone through the single-RHS solve and the per-element reconstruction."""
+    """Each site alone through the single-RHS solve and a one-column reconstruction."""
     out = []
     for c, h, d in sites:
         tf = compute_coil_transform(ctx, c, h, d)
@@ -94,13 +94,13 @@ def serial(ctx, coil, sites):
         n_tet = int(ctx.tet_nodes.shape[0])
         e = cp.empty((n_tet, 3), dtype=cp.float32)
         magn = cp.empty(n_tet, dtype=cp.float32)
-        reconstruct_e(
-            v,
+        reconstruct_e_nodal_block(
+            cp.ascontiguousarray(v.reshape(-1, 1)),
             ctx.tet_nodes,
             ctx.g,
-            _dadt_node_to_elm(dadt, ctx.tet_nodes),
-            e,
-            magn,
+            dadt.reshape(ctx.n_nodes, 1, 3),
+            [e],
+            [magn],
             cp.cuda.get_current_stream().ptr,
         )
         out.append(

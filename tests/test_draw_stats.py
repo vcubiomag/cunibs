@@ -174,8 +174,8 @@ def test_gram_matches_a_matrix_product(cp):
 
 
 def test_rhs_parts_are_the_masked_single_part_passes(cp, two_tissue_subject):
-    """Every part's RHS from one pass, bit for bit what a pass masked to that part gives."""
-    from cunibs.solver import rhs_assemble, rhs_assemble_parts
+    """Every part's RHS from one pass is what a one-part pass masked to that part gives."""
+    from cunibs.solver import rhs_assemble_parts
 
     ctx = two_tissue_subject.context
     rng = np.random.default_rng(1)
@@ -188,10 +188,13 @@ def test_rhs_parts_are_the_masked_single_part_passes(cp, two_tissue_subject):
     rhs_assemble_parts(
         dadt, ctx.g, neg_vc, part, ctx.node2corner_ptr, ctx.node2corner_idx, out, stream
     )
+    whole = cp.zeros(n_tet, dtype=cp.int8)
     for q in range(3):
-        alone = cp.empty(ctx.n_nodes, dtype=cp.float32)
+        alone = cp.empty((1, ctx.n_nodes), dtype=cp.float32)
         masked = cp.where(part == q, neg_vc, cp.float32(0.0))
-        rhs_assemble(
-            dadt, ctx.g, masked, ctx.node2corner_ptr, ctx.node2corner_idx, alone, stream
+        rhs_assemble_parts(
+            dadt, ctx.g, masked, whole, ctx.node2corner_ptr, ctx.node2corner_idx, alone, stream
         )
-        np.testing.assert_allclose(cp.asnumpy(out[q]), cp.asnumpy(alone), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            cp.asnumpy(out[q]), cp.asnumpy(alone[0]), rtol=1e-6, atol=1e-6
+        )
