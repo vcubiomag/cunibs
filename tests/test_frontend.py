@@ -62,25 +62,23 @@ def test_simulate_single_with_fields_returns_field_result(cube_subject, syntheti
     assert res.peak_magnE() > 0
 
 
-def test_iter_simulate_yields_in_submission_order(cube_subject, synthetic_coil):
+def test_iter_simulate_yields_in_submission_order(cube_subject, synthetic_coil, block_width):
     """Order must hold across the chunk boundary, so use more placements than a chunk holds."""
-    from cunibs.simulation import _block_width
-
     sites = _fan(5)
     expected = [cube_subject.simulate(synthetic_coil, s).peak_magnE() for s in sites]
     assert len(set(expected)) == len(sites), "the placements must be told apart by their field"
     for width in (1, 2, 8):
-        with _block_width(width):
+        with block_width(width):
             got = [r.peak_magnE() for r in cube_subject.iter_simulate(synthetic_coil, sites)]
         assert got == expected, f"width={width}"
 
 
-def test_retained_results_are_independent_of_the_stream(cube_subject, synthetic_coil):
+def test_retained_results_are_independent_of_the_stream(
+    cube_subject, synthetic_coil, block_width
+):
     """Each yield owns fresh arrays, so keeping one is safe."""
-    from cunibs.simulation import _block_width
-
     sites = _fan(4)
-    with _block_width(2):
+    with block_width(2):
         stream = cube_subject.iter_simulate(synthetic_coil, sites, magnitude=True)
         first = next(stream)
         kept = first.magnE.copy()
@@ -91,12 +89,10 @@ def test_retained_results_are_independent_of_the_stream(cube_subject, synthetic_
     np.testing.assert_array_equal(first.magnE, kept)
 
 
-def test_iter_simulate_survives_early_break(cube_subject, synthetic_coil):
-    from cunibs.simulation import _block_width
-
+def test_iter_simulate_survives_early_break(cube_subject, synthetic_coil, block_width):
     sites = _fan(6)
     want = cube_subject.simulate(synthetic_coil, sites[0], magnitude=True).magnE
-    with _block_width(2):
+    with block_width(2):
         stream = cube_subject.iter_simulate(synthetic_coil, sites, magnitude=True)
         for i, r in enumerate(stream):
             assert r.peak_magnE() > 0

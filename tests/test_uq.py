@@ -931,14 +931,12 @@ def _uq_arrays(result):
 @pytest.mark.realmesh
 @pytest.mark.parametrize("recovery", ["raw", "harmonic"])
 def test_uq_does_not_depend_on_the_block_width(
-    fresh_subject, patch_mesh, d70_coil, patch_placement, recovery
+    fresh_subject, patch_mesh, d70_coil, patch_placement, recovery, block_width
 ):
-    from cunibs.simulation import _block_width
-
     config = _config(19, seed=3)
     results = []
     for width in (8, 4, 2, 1):
-        with _block_width(width):
+        with block_width(width):
             results.append(
                 _uq_arrays(
                     fresh_subject(patch_mesh).simulate_conductivity_uq(
@@ -951,14 +949,12 @@ def test_uq_does_not_depend_on_the_block_width(
 
 @pytest.mark.realmesh
 def test_sobol_maps_do_not_depend_on_the_block_width(
-    fresh_subject, patch_mesh, d70_coil, patch_placement
+    fresh_subject, patch_mesh, d70_coil, patch_placement, block_width
 ):
-    from cunibs.simulation import _block_width
-
     config = _config(27, seed=3)
     results = []
     for width in (8, 2):
-        with _block_width(width):
+        with block_width(width):
             maps = (
                 fresh_subject(patch_mesh)
                 .simulate_conductivity_uq(

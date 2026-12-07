@@ -217,11 +217,6 @@ int adm_sample_tile();
 void launch_adm_sample(const float* src, const float* src_w, int n_src, int n_dir,
                        const int* tile_box, const std::int64_t* points, int n_points,
                        const GridGeom& g, float* q, cudaStream_t stream);
-// out (n_points, n_dir, 3) = scale * sum over every source of W x (p - s) / |p - s|^3, with src
-// (n_src, 3), src_w (n_dir, n_src, 3) and points (n_points, 3) in one frame and unit.
-void launch_adm_q_points(const float* src, const float* src_w, int n_src, int n_dir,
-                         const float* points, int n_points, double scale, float* out,
-                         cudaStream_t stream);
 // Fills q_near for slots first_slot .. n_slots - 1, whose flat cell indices are slot_cells, from
 // q and each slot's entries. The slots' corners must already be sampled.
 void launch_adm_slot_corners(const std::int64_t* slot_cells, int first_slot, int n_slots,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache
@@ -78,26 +78,6 @@ if TYPE_CHECKING:
     )
 
 _FORMAT_VERSION = 1
-
-# The widest chunk a sweep starts at. Only _block_width changes it.
-_widest_block = MAX_BLOCK
-
-
-@contextmanager
-def _block_width(k: int) -> Iterator[None]:
-    """Cap the chunk width of sweeps started inside the block, for checks that it moves nothing.
-
-    Process-wide and not thread-safe; it exists for tests and benchmarks, not for callers.
-    """
-    global _widest_block
-    if not 1 <= k <= MAX_BLOCK:
-        raise ValueError(f"block width must be in [1, {MAX_BLOCK}], got {k}")
-    previous, _widest_block = _widest_block, k
-    try:
-        yield
-    finally:
-        _widest_block = previous
-
 
 # Per-tetrahedron metric inputs on the host, shared by reference across every FieldResult.
 type _HostMetricInputs = tuple[
@@ -833,7 +813,7 @@ class Subject:
         # reads the matrix and hierarchy once for all of it. A chunk starts as wide as the block
         # kernels go and halves when the device runs out of memory for it, which never moves a
         # result: every placement's arithmetic is the same at any width.
-        width = _widest_block
+        width = MAX_BLOCK
         # With arrays to keep and more than one chunk, a chunk's copies to the host run while the
         # next chunk computes, so its results are yielded one chunk late. The pending chunk's
         # device outputs are held until its copies land.
@@ -1107,7 +1087,7 @@ class Subject:
         # Draws solve as wide as the block kernels go, and the width halves when the device runs
         # out of memory for it. A draw's arithmetic is the same at any width and does not depend on
         # anything a failed attempt left behind, so the rerun gives the same result.
-        width = _widest_block
+        width = MAX_BLOCK
         poses = self._poses(coil, sites)
         for site, pose in zip(sites, poses, strict=True):
             reduced = None

@@ -8,17 +8,16 @@ import cupy as cp
 import numpy as np
 
 from cunibs._common import check_didt
-from cunibs.adm.grid import Grid, build_grid
-from cunibs.fem.placement import MU0_OVER_4PI
 from cunibs.placement.pose import CoilPose
-from cunibs.solver import adm_evaluate, adm_mark, adm_q_points
+from cunibs.solver import adm_evaluate, adm_mark
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     import numpy.typing as npt
 
-    from cunibs.adm.reciprocity import AdjointField, ReciprocityField
+    from cunibs.adm.grid import Grid
+    from cunibs.adm.reciprocity import ReciprocityField
     from cunibs.coil import Coil
 
 
@@ -41,22 +40,6 @@ def place_coil_dipoles_batch(
     s = (cp.einsum("nj,pij->pni", pos, rot) + trans[:, None, :]) * 1e-3
     m = cp.einsum("nj,pij->pni", mom, rot)
     return s, m
-
-
-def _placed_dipoles(coil: Coil, poses: Sequence[CoilPose]) -> tuple[cp.ndarray, cp.ndarray]:
-    """Stack placed dipole positions ``(P,N,3)`` (m) and moments ``(P,N,3)`` for all poses."""
-    return place_coil_dipoles_batch(_pose_frames(poses), coil.positions_m, coil.moments)
-
-
-def grid_for_poses(
-    coil: Coil,
-    poses: Sequence[CoilPose],
-    spacing_mm: float = 3.0,
-    margin_mm: float = 8.0,
-) -> Grid:
-    """Build a Q-sampling grid covering every coil dipole across ``poses``."""
-    s, _ = _placed_dipoles(coil, list(poses))
-    return build_grid(s.reshape(-1, 3), spacing_mm=spacing_mm, margin_mm=margin_mm)
 
 
 # Slack on the fractional index bounds. At a 3 mm spacing this is 3 nm (noise). The kernel's is
@@ -186,44 +169,3 @@ def evaluate_frames(
     return cp.asnumpy(
         _evaluate_native(recip, coil, cp.asarray(transforms, dtype=cp.float64), didt)
     )
-
-
-def evaluate_exact(
-    adjoint: AdjointField,
-    coil: Coil,
-    poses: CoilPose | Sequence[CoilPose],
-    didt: float = 1e6,
-) -> cp.ndarray:
-    """Same functional as :func:`evaluate` but with ``Q`` evaluated exactly at each dipole (no grid).
-
-    Isolates the grid-interpolation error: this is the auxiliary-dipole method *without* the
-    auxiliary grid, so it must agree with the exact reciprocity functional to float32 precision.
-    ``Q(s_j)`` sums every mesh node at the placed dipole, with coordinates centred on the dipoles
-    so the short distances keep their digits.
-
-    ``didt`` is the coil current's rate of change in A/s; the field is linear in it.
-    """
-    single = isinstance(poses, CoilPose)
-    pls = [poses] if single else list(poses)
-    ctx = adjoint.ctx
-    s, m = _placed_dipoles(coil, pls)  # (P,N,3)
-    p, n, _ = s.shape
-
-    center = s.reshape(-1, 3).mean(axis=0)
-    src = cp.ascontiguousarray(
-        ((cp.asarray(ctx.nodes_mm) * 1e-3) - center[None, :]).astype(cp.float32)
-    )
-    tgt = cp.ascontiguousarray((s.reshape(-1, 3) - center[None, :]).astype(cp.float32))
-    n_dir = int(adjoint.node_weights.shape[0])
-    out = cp.empty((p * n, n_dir, 3), dtype=cp.float32)
-    adm_q_points(
-        src,
-        cp.ascontiguousarray(adjoint.node_weights.astype(cp.float32)),
-        tgt,
-        MU0_OVER_4PI,
-        out.reshape(p * n, -1),
-        cp.cuda.get_current_stream().ptr,
-    )
-    dipole_q = out.transpose(1, 0, 2).astype(cp.float64).reshape(n_dir, p, n, 3)
-    e = didt * cp.einsum("dpnk,pnk->pd", dipole_q, m)
-    return e[0] if single else e

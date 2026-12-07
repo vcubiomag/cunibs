@@ -30,6 +30,42 @@ def _pose(subject, center, handle, distance=DIST):
     return scalp_normal_poses(subject, [center], [handle], distance)[0]
 
 
+def _functional(node_weights, dadt_nodes) -> np.ndarray:
+    """The reciprocity functional ``J_d = sum_n W_dn . dA/dt_n`` of a nodal ``dA/dt``."""
+    return np.einsum("dnk,nk->d", node_weights.get(), dadt_nodes.get().astype(np.float64))
+
+
+def _exact(adjoint, coil, frame) -> np.ndarray:
+    """The target E-vector of ``coil`` at the affine ``frame`` with no grid: the functional of
+    its ``dA/dt`` on the nodes."""
+    from cunibs.fem.placement import coil_dadt_at_nodes
+
+    dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, frame, DIDT, adjoint.ctx.nodes_mm)
+    return _functional(adjoint.node_weights, dadt)
+
+
+def _pose_grid(coil, pose, spacing_mm, margin_mm):
+    """A grid covering the coil's dipoles at ``pose``."""
+    import cupy as cp
+
+    from cunibs.adm.evaluate import place_coil_dipoles_batch
+    from cunibs.adm.grid import build_grid
+
+    s, _ = place_coil_dipoles_batch(
+        cp.asarray(pose.matrix[None]), coil.positions_m, coil.moments
+    )
+    return build_grid(s[0], spacing_mm=spacing_mm, margin_mm=margin_mm)
+
+
+def _sampled(adjoint, grid):
+    """The reciprocity field of ``adjoint`` on ``grid``, sampled wherever its coverage reaches."""
+    from cunibs.adm.reciprocity import _binned_sources, _reach_points, _sampled_field
+
+    return _sampled_field(
+        adjoint.ctx, adjoint.target, grid, _binned_sources(adjoint, grid), _reach_points(grid)
+    )
+
+
 def _setup(cube_mesh, coil):
     from cunibs.fem import build_context, solve_placement
     from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
@@ -43,7 +79,7 @@ def _setup(cube_mesh, coil):
 
 def test_reciprocity_matches_forward_directional(cp, cube_mesh, coil):
     """Step 2: exact reciprocity functional equals ê·E from the forward solve."""
-    from cunibs.adm.reciprocity import exact_functional, solve_adjoint
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.adm.target import Target, resolve_target
 
     ctx, res, dadt_nodes = _setup(cube_mesh, coil)
@@ -54,7 +90,7 @@ def test_reciprocity_matches_forward_directional(cp, cube_mesh, coil):
         rt = resolve_target(ctx, Target(tgt_pt, direction, region="gray_matter"))
         assert int(rt.elem_idx[0]) == tgt_elm
         adj = solve_adjoint(ctx, rt)
-        j = float(exact_functional(adj.node_weights, dadt_nodes)[0])
+        j = float(_functional(adj.node_weights, dadt_nodes)[0])
         ehat = np.asarray(direction, float)
         ehat /= np.linalg.norm(ehat)
         fwd = float(cp.asnumpy(res["E"][tgt_elm]) @ ehat)
@@ -63,7 +99,7 @@ def test_reciprocity_matches_forward_directional(cp, cube_mesh, coil):
 
 def test_reciprocity_magnitude(cp, cube_mesh, coil):
     """Magnitude mode: three adjoint solves reconstruct the full target E-vector."""
-    from cunibs.adm.reciprocity import exact_functional, solve_adjoint
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.adm.target import Target, resolve_target
 
     ctx, res, dadt_nodes = _setup(cube_mesh, coil)
@@ -73,32 +109,26 @@ def test_reciprocity_magnitude(cp, cube_mesh, coil):
     rt = resolve_target(ctx, Target(tgt_pt, region="gray_matter"))  # direction=None
     assert rt.magnitude and rt.directions.shape[0] == 3
     adj = solve_adjoint(ctx, rt)
-    j = cp.asnumpy(exact_functional(adj.node_weights, dadt_nodes))
+    j = _functional(adj.node_weights, dadt_nodes)
     np.testing.assert_allclose(j, cp.asnumpy(res["E"][tgt_elm]), rtol=1e-3, atol=1e-3)
 
 
-def test_qfield_reformulation_and_grid_interp(cp, cube_mesh, coil):
-    """Steps 3-4: the Q reformulation (exact) and its grid interpolation agree with the functional."""
-    from cunibs.adm.evaluate import evaluate, evaluate_exact, grid_for_poses
-    from cunibs.adm.reciprocity import exact_functional, sample_qfield, solve_adjoint
+def test_grid_evaluation_matches_the_functional(cp, cube_mesh, coil):
+    """The Q-field reformulation, interpolated on a grid, agrees with the functional on the
+    nodes."""
+    from cunibs.adm.evaluate import evaluate
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.adm.target import Target, resolve_target
 
     ctx, res, dadt_nodes = _setup(cube_mesh, coil)
     tgt_elm = int(cp.argmax(res["magnE"]))
     tgt_pt = cp.asnumpy(ctx.tet_barycenters_mm[tgt_elm])
-    rt = resolve_target(ctx, Target(tgt_pt, region="gray_matter"))
-    adj = solve_adjoint(ctx, rt)
+    adj = solve_adjoint(ctx, resolve_target(ctx, Target(tgt_pt, region="gray_matter")))
+    j = _functional(adj.node_weights, dadt_nodes)
 
-    j = cp.asnumpy(exact_functional(adj.node_weights, dadt_nodes))  # step 2 reference
     pl = _pose(ctx, CENTER, HANDLE)
-
-    grid = grid_for_poses(coil, [pl], spacing_mm=2.0, margin_mm=8.0)
-    e_exact = cp.asnumpy(evaluate_exact(adj, coil, pl, DIDT))
-    np.testing.assert_allclose(e_exact, j, rtol=1e-3, atol=1e-3)
-
-    recip = sample_qfield(adj, grid)
-    e_grid = cp.asnumpy(evaluate(recip, coil, pl, DIDT))
-    np.testing.assert_allclose(e_grid, j, rtol=5e-3, atol=5e-3)
+    recip = _sampled(adj, _pose_grid(coil, pl, spacing_mm=2.0, margin_mm=8.0))
+    np.testing.assert_allclose(evaluate(recip, coil, pl, DIDT), j, rtol=5e-3, atol=5e-3)
 
 
 def test_optimize_consistent_with_forward(cp, cube_mesh, coil):
@@ -443,12 +473,11 @@ def test_evaluate_reports_the_offending_sample_in_a_batch(cube_reciprocity, coil
         evaluate(cube_reciprocity, coil, [good, good, far], DIDT)
 
 
-def test_evaluate_answers_a_dipole_on_each_grid_corner(cp, cube_reciprocity):
+def test_evaluate_answers_a_dipole_on_each_grid_corner(cube_reciprocity):
     """The bounds check admits the last sample, and what it reads there is the real field."""
     from cunibs.adm import evaluate_frames
-    from cunibs.adm.reciprocity import exact_functional, solve_adjoint
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.coil import Coil
-    from cunibs.fem.placement import coil_dadt_at_nodes
 
     grid = cube_reciprocity.grid
     dipole = Coil(np.zeros((1, 3)), np.array([[0.0, 0.0, 1.0]]))
@@ -458,17 +487,9 @@ def test_evaluate_answers_a_dipole_on_each_grid_corner(cp, cube_reciprocity):
 
     got = evaluate_frames(cube_reciprocity, dipole, frames, DIDT)
 
-    ctx = cube_reciprocity.ctx
-    weights = solve_adjoint(ctx, cube_reciprocity.target).node_weights
+    adjoint = solve_adjoint(cube_reciprocity.ctx, cube_reciprocity.target)
     for frame, value in zip(frames, got, strict=True):
-        exact = cp.asnumpy(
-            exact_functional(
-                weights,
-                coil_dadt_at_nodes(
-                    dipole.positions_m, dipole.moments, frame, DIDT, ctx.nodes_mm
-                ),
-            )
-        )
+        exact = _exact(adjoint, dipole, frame)
         np.testing.assert_allclose(value, exact, rtol=2e-3, atol=2e-3 * np.linalg.norm(exact))
 
     frames[1, 0, 3] += 1.0
@@ -546,10 +567,9 @@ def test_reciprocity_matches_forward_on_patch(
     The σ-weighted adjoint node weights only really matter once conductivity varies between
     elements, which the single-tissue cube cannot express.
     """
-    from cunibs.adm.reciprocity import exact_functional, solve_adjoint
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.adm.target import Target, resolve_target
     from cunibs.fem import solve_placement
-    from cunibs.fem.placement import coil_dadt_at_nodes
 
     ctx = patch_subject.context
     res = solve_placement(
@@ -561,15 +581,10 @@ def test_reciprocity_matches_forward_on_patch(
         DIST,
         DIDT,
     )
-    tf = patch_placement.matrix
-    dadt_nodes = coil_dadt_at_nodes(
-        d70_coil.positions_m, d70_coil.moments, tf, DIDT, ctx.nodes_mm
-    )
-
     rt = resolve_target(ctx, Target(patch_target, region="gray_matter"))
     elem = int(cp.asnumpy(rt.elem_idx)[0])
     adj = solve_adjoint(ctx, rt)
-    got = cp.asnumpy(exact_functional(adj.node_weights, dadt_nodes))
+    got = _exact(adj, d70_coil, patch_placement.matrix)
     expected = cp.asnumpy(res["E"][elem]).astype(np.float64)
 
     assert np.linalg.norm(got - expected) / np.linalg.norm(expected) <= 1e-2
@@ -577,22 +592,22 @@ def test_reciprocity_matches_forward_on_patch(
 
 @pytest.mark.realmesh
 def test_grid_interpolation_error_converges(
-    cp, patch_subject, d70_coil, patch_target, patch_placement
+    patch_subject, d70_coil, patch_target, patch_placement
 ):
     """Refining the Q-grid must monotonically reduce the interpolation error. Self-validating."""
-    from cunibs.adm.evaluate import evaluate, evaluate_exact, grid_for_poses
-    from cunibs.adm.reciprocity import sample_qfield, solve_adjoint
+    from cunibs.adm.evaluate import evaluate
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.adm.target import Target, resolve_target
 
     ctx = patch_subject.context
     rt = resolve_target(ctx, Target(patch_target, region="gray_matter"))
     adj = solve_adjoint(ctx, rt)
+    exact = _exact(adj, d70_coil, patch_placement.matrix)
 
     errors = []
     for spacing in (4.0, 2.0, 1.0):
-        grid = grid_for_poses(d70_coil, [patch_placement], spacing_mm=spacing, margin_mm=8.0)
-        exact = cp.asnumpy(evaluate_exact(adj, d70_coil, patch_placement, DIDT))
-        approx = cp.asnumpy(evaluate(sample_qfield(adj, grid), d70_coil, patch_placement, DIDT))
+        grid = _pose_grid(d70_coil, patch_placement, spacing_mm=spacing, margin_mm=8.0)
+        approx = evaluate(_sampled(adj, grid), d70_coil, patch_placement, DIDT)
         errors.append(float(np.linalg.norm(approx - exact) / np.linalg.norm(exact)))
 
     assert errors[0] > errors[1] > errors[2], errors
@@ -612,10 +627,9 @@ def test_dipoles_beside_the_scalp_with_a_grid_point_on_a_node(
     """
     from cunibs.adm.evaluate import evaluate_frames
     from cunibs.adm.grid import build_grid
-    from cunibs.adm.reciprocity import exact_functional, sample_qfield, solve_adjoint
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.adm.target import Target, resolve_target
     from cunibs.coil import Coil
-    from cunibs.fem.placement import coil_dadt_at_nodes
 
     ctx = patch_subject.context
     adj = solve_adjoint(ctx, resolve_target(ctx, Target(patch_target, region="gray_matter")))
@@ -624,7 +638,7 @@ def test_dipoles_beside_the_scalp_with_a_grid_point_on_a_node(
     origin, spacing = cp.asarray(grid.origin_m), cp.asarray(grid.spacing_m)
     nearest = origin + cp.rint((node_m - origin) / spacing) * spacing
     grid.origin_m = tuple(cp.asnumpy(origin + (node_m - nearest) + 1e-8).tolist())
-    recip = sample_qfield(adj, grid)
+    recip = _sampled(adj, grid)
 
     coil = Coil(
         np.array([[-1e-3, 0.0, 0.0], [1e-3, 0.0, 0.0]]),
@@ -635,17 +649,7 @@ def test_dipoles_beside_the_scalp_with_a_grid_point_on_a_node(
     frames[:, :3, 3] = patch_top_mm + np.asarray(offsets)
 
     def exact(c):
-        return np.stack(
-            [
-                cp.asnumpy(
-                    exact_functional(
-                        adj.node_weights,
-                        coil_dadt_at_nodes(c.positions_m, c.moments, f, DIDT, ctx.nodes_mm),
-                    )
-                )
-                for f in frames
-            ]
-        )
+        return np.stack([_exact(adj, c, f) for f in frames])
 
     approx = evaluate_frames(recip, coil, frames, DIDT)
     one = Coil(coil.positions_m[:1], coil.moments[:1])
@@ -755,7 +759,7 @@ def test_masked_sampling_matches_the_full_box_and_fills_off_coverage_frames(
     from cunibs.adm import Target, build_reciprocity
     from cunibs.adm.evaluate import evaluate_frames
     from cunibs.adm.optimize import _frames, _project
-    from cunibs.adm.reciprocity import sample_qfield, solve_adjoint
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.adm.target import resolve_target
 
     ctx = patch_subject.context
@@ -766,7 +770,7 @@ def test_masked_sampling_matches_the_full_box_and_fills_off_coverage_frames(
     assert int(masked.sampled.sum()) < masked.grid.n_points
 
     adj = solve_adjoint(ctx, resolve_target(ctx, target))
-    full = sample_qfield(adj, dataclasses.replace(masked.grid, coverage=None))
+    full = _sampled(adj, dataclasses.replace(masked.grid, coverage=None))
 
     proj, normal, u, v = _project(ctx, cp.asarray(centers), 4.0)
     frames = _frames(proj, normal, u, v, cp.linspace(0.0, 6.0, 5), 4.0)
@@ -889,11 +893,10 @@ def test_evaluate_and_optimize_reject_what_they_cannot_answer(cube_subject, coil
         optimize_placement(recip, coil, distance_mm=-1.0)
 
 
-def test_evaluate_when_dipoles_sit_on_the_grid_faces(cp, cube_mesh):
+def test_evaluate_when_dipoles_sit_on_the_grid_faces(cube_mesh):
     """A grid with no margin has the coil's outermost dipoles on its faces, which are in the grid."""
     from cunibs.adm import evaluate
-    from cunibs.adm.evaluate import evaluate_exact, grid_for_poses
-    from cunibs.adm.reciprocity import sample_qfield, solve_adjoint
+    from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.adm.target import Target, resolve_target
     from cunibs.coil import Coil
     from cunibs.fem import build_context
@@ -915,7 +918,7 @@ def test_evaluate_when_dipoles_sit_on_the_grid_faces(cp, cube_mesh):
     for turn in np.linspace(0.1, 3.0, 8):
         handle = [50.0 + 100.0 * np.sin(turn), 50.0 + 100.0 * np.cos(turn), 100.0]
         pl = _pose(ctx, [50.0, 50.0, 100.0], handle)
-        grid = grid_for_poses(coil, [pl], spacing_mm=0.5, margin_mm=0.0)
-        got = evaluate(sample_qfield(adjoint, grid), coil, pl, DIDT)
-        exact = cp.asnumpy(evaluate_exact(adjoint, coil, pl, DIDT))
+        grid = _pose_grid(coil, pl, spacing_mm=0.5, margin_mm=0.0)
+        got = evaluate(_sampled(adjoint, grid), coil, pl, DIDT)
+        exact = _exact(adjoint, coil, pl.matrix)
         np.testing.assert_allclose(got, exact, rtol=5e-3, atol=5e-3)

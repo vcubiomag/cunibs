@@ -241,16 +241,6 @@ def solve_adjoint(
     return AdjointField(ctx=ctx, target=target, node_weights=node_w)
 
 
-def exact_functional(node_weights: cp.ndarray, dadt_nodes: cp.ndarray) -> cp.ndarray:
-    """Exact reciprocity functional ``J_d = Σ_n W_{d,n} · dadt_node_n`` (validation path).
-
-    ``dadt_nodes`` is the nodal ``dA/dt`` field from ``coil_dadt_at_nodes`` (already scaled by
-    ``didt``), identical to the array the forward solve consumes.
-    """
-    dn = dadt_nodes.astype(cp.float64)
-    return cp.einsum("dnk,nk->d", node_weights, dn)
-
-
 @dataclass(eq=False)
 class ReciprocityField:
     """Adjoint weights sampled as a Q-field on a regular grid, the input to the placement evaluator.
@@ -532,17 +522,6 @@ def _sampled_field(
     )
     field.sample_points(points)
     return field
-
-
-def sample_qfield(adjoint: AdjointField, grid: Grid) -> ReciprocityField:
-    """Evaluate the reciprocity Q-field's far part on ``grid`` (see :class:`ReciprocityField`).
-
-    All directions go in one pass over the sources. With a coverage on the grid only the reachable
-    points are sampled; without one, all of them.
-    """
-    return _sampled_field(
-        adjoint.ctx, adjoint.target, grid, _binned_sources(adjoint, grid), _reach_points(grid)
-    )
 
 
 def _coverage_grid(

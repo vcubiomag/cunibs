@@ -13,8 +13,6 @@ from cunibs.solver import dadt_block, place_transforms
 if TYPE_CHECKING:
     from cunibs.fem.solve import SolverContext
 
-MU0_OVER_4PI = 1e-7  # μ0 / 4π in T·m/A, the magnetic-dipole vector-potential constant
-
 
 def _require_defined_handle_axis(
     degenerate: cp.ndarray, transforms: cp.ndarray, handles: cp.ndarray, dists: cp.ndarray

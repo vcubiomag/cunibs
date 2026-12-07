@@ -81,10 +81,9 @@ def _stiffness(g, vols, tensors, tet_nodes, n_nodes: int):
 
 
 def _nodal_dadt(nodes_mm, coil, frame: np.ndarray):
-    """dA/dt at every node in V/m, by direct summation over the coil's dipoles in float64."""
+    """dA/dt at every node in V/m, by direct summation over the coil's dipoles in float64,
+    scaled by mu0 / 4 pi."""
     import cupy as cp
-
-    from cunibs.fem.placement import MU0_OVER_4PI
 
     pos = cp.asarray((coil.positions_m * 1e3 @ frame[:3, :3].T + frame[:3, 3]) * 1e-3)
     mom = cp.asarray(coil.moments @ frame[:3, :3].T)
@@ -94,7 +93,7 @@ def _nodal_dadt(nodes_mm, coil, frame: np.ndarray):
         d = r[:, None, :] - pos[None, lo : lo + 32, :]
         inv3 = cp.linalg.norm(d, axis=2) ** -3
         out += (cp.cross(mom[None, lo : lo + 32, :], d) * inv3[:, :, None]).sum(axis=1)
-    return MU0_OVER_4PI * _data.DIDT * out
+    return 1e-7 * _data.DIDT * out
 
 
 def _load(g, vols, tensors, tet_nodes, nodal_dadt, n_nodes: int):

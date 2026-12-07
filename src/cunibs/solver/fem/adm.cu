@@ -571,60 +571,6 @@ __global__ void __launch_bounds__(kSampleBlock)
     }
 }
 
-// out[i] = scale * sum over every source of W x (p_i - s) / |p_i - s|^3 at arbitrary points, the
-// unapproximated field the grid stands in for. One point per thread against shared source tiles,
-// summed in fp32 per tile run and fp64 across runs, as adm_sample_kernel does.
-template <int D>
-__global__ void __launch_bounds__(kSampleBlock)
-    adm_q_points_kernel(const float* __restrict__ src, const float* __restrict__ w, int n_src,
-                        const float* __restrict__ points, int n_points, double scale,
-                        float* __restrict__ out) {
-    __shared__ float4 s_pos[kSampleBlock];
-    __shared__ float s_w[kSampleBlock][D * 3];
-
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const int p = min(i, n_points - 1);
-    const float px = points[3 * p], py = points[3 * p + 1], pz = points[3 * p + 2];
-    float acc[D * 3] = {};
-    double sum[D * 3] = {};
-
-    int tiles = 0;
-    for (int base = 0; base < n_src; base += kSampleBlock) {
-        const int tile = min(kSampleBlock, n_src - base);
-        if (const int t = threadIdx.x; t < tile) {
-            const int j = base + t;
-            s_pos[t] = make_float4(src[3 * j], src[3 * j + 1], src[3 * j + 2], 0.0f);
-#pragma unroll
-            for (int d = 0; d < D; ++d) {
-#pragma unroll
-                for (int c = 0; c < 3; ++c) {
-                    s_w[t][3 * d + c] = w[(static_cast<std::int64_t>(d) * n_src + j) * 3 + c];
-                }
-            }
-        }
-        __syncthreads();
-        for (int j = 0; j < tile; ++j) {
-            const float4 sp = s_pos[j];
-            add_source<D>(acc, px - sp.x, py - sp.y, pz - sp.z, s_w[j]);
-        }
-        __syncthreads();
-        if (++tiles == kSampleFlush || base + kSampleBlock >= n_src) {
-            tiles = 0;
-#pragma unroll
-            for (int c = 0; c < D * 3; ++c) {
-                sum[c] += static_cast<double>(acc[c]);
-                acc[c] = 0.0f;
-            }
-        }
-    }
-    if (i < n_points) {
-#pragma unroll
-        for (int c = 0; c < D * 3; ++c) {
-            out[static_cast<std::int64_t>(i) * (D * 3) + c] = static_cast<float>(scale * sum[c]);
-        }
-    }
-}
-
 }  // namespace
 
 void launch_node_gather(const double* corner, const int* ptr, const int* idx, double* out,
@@ -666,15 +612,6 @@ void launch_adm_slot_corners(const std::int64_t* slot_cells, int first_slot, int
 }
 
 int adm_sample_tile() { return kSampleBlock; }
-
-void launch_adm_q_points(const float* src, const float* src_w, int n_src, int n_dir,
-                         const float* points, int n_points, double scale, float* out,
-                         cudaStream_t stream) {
-    dispatch<kDirections>(n_dir, "adm_q_points: directions must be 1 or 3", [&]<int D>() {
-        launch_threads<kSampleBlock>(n_points, adm_q_points_kernel<D>, stream, src, src_w, n_src,
-                                     points, n_points, scale, out);
-    });
-}
 
 int adm_entry_floats(int n_dir) {
     if (n_dir == 1) return entry_floats<1>();

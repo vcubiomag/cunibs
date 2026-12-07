@@ -10,6 +10,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
 
@@ -356,6 +357,20 @@ def refined_cube_subject(refined_cube_mesh):
     from cunibs import Subject
 
     return Subject(refined_cube_mesh)
+
+
+@pytest.fixture
+def block_width(monkeypatch):
+    """A context manager capping the chunk width of sweeps started inside it, as running out of
+    device memory does."""
+
+    @contextmanager
+    def cap(k: int):
+        with monkeypatch.context() as patch:
+            patch.setattr("cunibs.simulation.MAX_BLOCK", k)
+            yield
+
+    return cap
 
 
 @pytest.fixture(scope="session")

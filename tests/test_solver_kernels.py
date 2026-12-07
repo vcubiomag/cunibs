@@ -417,7 +417,6 @@ def test_dadt_block_matches_analytic_dipoles(cp, stream, planar):
 
     Moments sharing one direction take the four-accumulator path, so both paths are checked.
     """
-    from cunibs.fem.placement import MU0_OVER_4PI
     from cunibs.solver import dadt_block
 
     rng = np.random.default_rng(7)
@@ -451,7 +450,7 @@ def test_dadt_block_matches_analytic_dipoles(cp, stream, planar):
         mi = m @ tf[i, :3, :3].T
         diff = r_mm[:, None, :] * 1e-3 - si[None, :, :]
         dist3 = np.linalg.norm(diff, axis=2)[:, :, None] ** 3
-        ref = didt * MU0_OVER_4PI * (np.cross(mi[None, :, :], diff) / dist3).sum(axis=1)
+        ref = didt * 1e-7 * (np.cross(mi[None, :, :], diff) / dist3).sum(axis=1)
         assert np.linalg.norm(got[:, i] - ref) / np.linalg.norm(ref) <= 1e-5
 
 

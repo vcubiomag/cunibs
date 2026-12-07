@@ -128,28 +128,8 @@ def test_place_batch_agrees_with_the_dadt_placement(cp, cube_subject, figure8_co
     assert np.linalg.norm(placed - direct) / np.linalg.norm(direct) < 1e-6
 
 
-def test_grid_for_poses_contains_every_dipole(cp, cube_subject, figure8_coil):
-    """The invariant that keeps ``evaluate`` off the silent nearest-neighbour clamp."""
-    from cunibs.adm.evaluate import _placed_dipoles, grid_for_poses
-    from cunibs.placement import scalp_normal_poses
-
-    angles = np.linspace(0, 2 * np.pi, 12, endpoint=False)
-    poses = scalp_normal_poses(
-        cube_subject,
-        [[50 + 10 * np.cos(a), 50 + 10 * np.sin(a), 120] for a in angles],
-        [[50 + 60 * np.cos(a), 50 + 60 * np.sin(a), 120] for a in angles],
-        4.0,
-    )
-    grid = grid_for_poses(figure8_coil, poses, spacing_mm=3.0, margin_mm=8.0)
-    s, _ = _placed_dipoles(figure8_coil, poses)
-
-    pts = cp.asnumpy(s).reshape(-1, 3)
-    assert np.all(pts >= grid.origin_m) and np.all(pts <= grid.upper_m)
-
-
 def test_coverage_grid_contains_all_rotations(cp, cube_subject, figure8_coil):
     """``_coverage_grid`` dilates by max|position| so any in-plane rotation stays inside."""
-    from cunibs.adm.evaluate import _placed_dipoles
     from cunibs.adm.reciprocity import _coverage_grid
     from cunibs.fem.placement import compute_coil_transform
     from cunibs.placement import scalp_normal_poses
@@ -168,7 +148,8 @@ def test_coverage_grid_contains_all_rotations(cp, cube_subject, figure8_coil):
         [proj + 50 * (np.cos(a) * y0 + np.sin(a) * x0) for a in angles],
         4.0,
     )
-    s, _ = _placed_dipoles(figure8_coil, sweep)
+    frames = cp.asarray(np.stack([p.matrix for p in sweep]))
+    s, _ = place_coil_dipoles_batch(frames, figure8_coil.positions_m, figure8_coil.moments)
 
     pts = cp.asnumpy(s).reshape(-1, 3)
     assert np.all(pts >= grid.origin_m) and np.all(pts <= grid.upper_m)

@@ -1015,22 +1015,6 @@ NB_MODULE(_solver_ext, m) {
     m.def("adm_sample_tile", &adm_sample_tile, "Sources per adm_sample tile.");
 
     m.def(
-        "adm_q_points",
-        [](const In<Rows3f>& src, const In<SetRows3f>& src_w, const In<Rows3f>& points,
-           double scale, const f32_2d& out, Stream stream) {
-            const int n_dir = extent(src_w);
-            require_sources(src, src_w, n_dir, "adm_q_points");
-            require(out.shape(0) == points.shape(0) && extent(out, 1) == 3 * n_dir,
-                    "adm_q_points: out must be (n_points, 3 * n_dir)");
-            launch_adm_q_points(src.data(), src_w.data(), extent(src), n_dir, points.data(),
-                                extent(points), scale, out.data(), stream);
-        },
-        native_call, dev("src"), dev("src_w"), dev("points"), nb::arg("scale"), dev("out"),
-        nb::arg("stream"),
-        "out (n_points, 3 * n_dir) = scale * sum over every source of W x (p - s) / |p - s|^3, "
-        "with src, src_w (n_dir, n_src, 3) and points in one frame and unit.");
-
-    m.def(
         "adm_slot_corners",
         [](const In<i64_1d>& slot_cells, int first_slot, const In<i32_1d>& list_ptr,
            const In<f32_1d>& entries, int n_dir, const In<f32_1d>& q, const GridVec& origin,

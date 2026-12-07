@@ -314,11 +314,10 @@ def test_nodal_field_rejects_all_for_two_valued_modes(patch_subject, d70_coil, p
 @pytest.mark.realmesh
 @pytest.mark.parametrize("mode", ["spr_global", "spr_tissue", "harmonic"])
 def test_recovered_field_is_reproducible_and_block_width_invariant(
-    patch_subject, d70_coil, patch_top_mm, mode
+    patch_subject, d70_coil, patch_top_mm, mode, block_width
 ):
     """Eight placements that differ, since a width past the sweep's length changes no chunk."""
     from cunibs.placement import scalp_normal_poses
-    from cunibs.simulation import _block_width
 
     angles = np.linspace(0.0, 2.0 * np.pi, 8, endpoint=False)
     handles = patch_top_mm + 50.0 * np.stack(
@@ -327,7 +326,7 @@ def test_recovered_field_is_reproducible_and_block_width_invariant(
     sites = scalp_normal_poses(patch_subject, [patch_top_mm] * len(handles), handles)
 
     def magn(k):
-        with _block_width(k):
+        with block_width(k):
             return [
                 r.magnE
                 for r in patch_subject.iter_simulate(

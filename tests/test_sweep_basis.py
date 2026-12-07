@@ -47,14 +47,16 @@ def test_sweep_seed_is_the_projection_and_ignores_the_block(cp):
             np.testing.assert_array_equal(cp.asnumpy(part), cp.asnumpy(got[:, c0 : c0 + k]))
 
 
-def _magn(subject, coil, placements, width):
-    from cunibs.simulation import _block_width
+@pytest.fixture
+def magn(block_width):
+    def run(subject, coil, placements, width):
+        with block_width(width):
+            return [
+                (r.magnE, r.iterations)
+                for r in subject.iter_simulate(coil, placements, DIDT, magnitude=True)
+            ]
 
-    with _block_width(width):
-        return [
-            (r.magnE, r.iterations)
-            for r in subject.iter_simulate(coil, placements, DIDT, magnitude=True)
-        ]
+    return run
 
 
 def test_a_basis_does_not_seed_or_stamp_a_conductivity_run(
@@ -117,7 +119,7 @@ def test_a_basis_past_the_fields_rank_stays_a_orthonormal(
 
 @pytest.mark.realmesh
 def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
-    cp, fresh_subject, patch_mesh, d70_coil
+    cp, fresh_subject, patch_mesh, d70_coil, magn
 ):
     """A basis moves where CG starts, never what it converges to or what the block width does.
 
@@ -134,7 +136,7 @@ def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
     placements = scalp_normal_poses(
         plain, picked, picked + 40.0 * np.stack([np.cos(angles), np.sin(angles), 0 * angles], 1)
     )
-    unseeded = _magn(plain, d70_coil, placements, 8)
+    unseeded = magn(plain, d70_coil, placements, 8)
 
     seeded_subject = fresh_subject(patch_mesh)
     seeded_subject.prepare_sweep(d70_coil, size=16)
@@ -146,7 +148,7 @@ def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
 
     from cunibs.fem.solve import DEFAULT_TOLERANCE
 
-    seeded = _magn(seeded_subject, d70_coil, placements, 8)
+    seeded = magn(seeded_subject, d70_coil, placements, 8)
     for i, ((s, _), (u, _)) in enumerate(zip(seeded, unseeded, strict=True)):
         rel = np.linalg.norm(s - u) / np.linalg.norm(u)
         assert rel < 10 * DEFAULT_TOLERANCE, (
@@ -156,7 +158,7 @@ def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
 
     for k in (1, 3):
         for i, ((g, _), (r, _)) in enumerate(
-            zip(_magn(seeded_subject, d70_coil, placements, k), seeded, strict=True)
+            zip(magn(seeded_subject, d70_coil, placements, k), seeded, strict=True)
         ):
             np.testing.assert_array_equal(g, r, err_msg=f"width={k}, placement {i}")
 

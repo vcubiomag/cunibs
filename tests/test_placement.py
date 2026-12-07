@@ -13,9 +13,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from cunibs.fem.placement import MU0_OVER_4PI, compute_coil_transform, compute_coil_transforms
+from cunibs.fem.placement import compute_coil_transform, compute_coil_transforms
 
 pytestmark = pytest.mark.gpu
+
+MU0_OVER_4PI = 1e-7
 
 
 def closest_on_tri(p, a, b, c):

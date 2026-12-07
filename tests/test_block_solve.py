@@ -235,16 +235,22 @@ def test_block_k_above_max_raises(cube_subject, synthetic_coil):
         block(cube_subject.context, synthetic_coil, cube_sites(MAX_BLOCK + 1))
 
 
-def _magn(subject, coil, placements, width):
-    from cunibs.simulation import _block_width
+@pytest.fixture
+def magn(block_width):
+    def run(subject, coil, placements, width):
+        with block_width(width):
+            return [
+                r.magnE for r in subject.iter_simulate(coil, placements, DIDT, magnitude=True)
+            ]
 
-    with _block_width(width):
-        return [r.magnE for r in subject.iter_simulate(coil, placements, DIDT, magnitude=True)]
+    return run
 
 
 @pytest.mark.realmesh
 @pytest.mark.parametrize("cut", [1, 2, 3, 5])
-def test_batch_composition_does_not_change_results(patch_subject, d70_coil, patch_poses, cut):
+def test_batch_composition_does_not_change_results(
+    patch_subject, d70_coil, patch_poses, cut, magn
+):
     """Regrouping a sweep into different blocks must be bitwise invisible.
 
     The cuts are deliberately misaligned with the width. Splitting eight placements at four
@@ -254,27 +260,27 @@ def test_batch_composition_does_not_change_results(patch_subject, d70_coil, patc
     or resume an interrupted sweep, without their numbers moving.
     """
     placements = patch_poses
-    whole = _magn(patch_subject, d70_coil, placements, 4)
-    split = _magn(patch_subject, d70_coil, placements[:cut], 4)
-    split += _magn(patch_subject, d70_coil, placements[cut:], 4)
+    whole = magn(patch_subject, d70_coil, placements, 4)
+    split = magn(patch_subject, d70_coil, placements[:cut], 4)
+    split += magn(patch_subject, d70_coil, placements[cut:], 4)
     for i, (w, s) in enumerate(zip(whole, split, strict=True)):
         np.testing.assert_array_equal(s, w, err_msg=f"cut={cut}, placement {i}")
 
 
 @pytest.mark.realmesh
-def test_sweep_position_invariance(patch_subject, d70_coil, patch_poses):
+def test_sweep_position_invariance(patch_subject, d70_coil, patch_poses, magn):
     """The same placement gives the same field at the head and at the tail of a sweep."""
     first, rest = patch_poses[0], patch_poses[1:]
     head = [first, *rest]
     tail = [*rest, first]
-    got_head = _magn(patch_subject, d70_coil, head, 4)[0]
-    got_tail = _magn(patch_subject, d70_coil, tail, 4)[-1]
+    got_head = magn(patch_subject, d70_coil, head, 4)[0]
+    got_tail = magn(patch_subject, d70_coil, tail, 4)[-1]
     np.testing.assert_array_equal(got_tail, got_head)
 
 
 @pytest.mark.realmesh
 @pytest.mark.parametrize("k", [1, 2, 3, 4, 5, 6, 7, 8])
-def test_block_width_invariance(patch_subject, d70_coil, patch_poses, k):
+def test_block_width_invariance(patch_subject, d70_coil, patch_poses, k, magn):
     """The chunk width is a throughput and memory choice, never an accuracy one.
 
     Every compiled width shares one fp64 summation order and every column stops on its own
@@ -282,8 +288,8 @@ def test_block_width_invariance(patch_subject, d70_coil, patch_poses, k):
     chunks on a GPU short of memory without its numbers moving.
     """
     placements = patch_poses
-    ref = _magn(patch_subject, d70_coil, placements, 1)
-    got = _magn(patch_subject, d70_coil, placements, k)
+    ref = magn(patch_subject, d70_coil, placements, 1)
+    got = magn(patch_subject, d70_coil, placements, k)
     for i, (g, r) in enumerate(zip(got, ref, strict=True)):
         np.testing.assert_array_equal(g, r, err_msg=f"width={k}, placement {i}")
 
@@ -314,7 +320,9 @@ def test_per_placement_telemetry_is_block_width_invariant(
 
 
 @pytest.mark.realmesh
-def test_repeated_subjects_agree_bitwise(fresh_subject, patch_mesh, d70_coil, patch_poses):
+def test_repeated_subjects_agree_bitwise(
+    fresh_subject, patch_mesh, d70_coil, patch_poses, magn
+):
     """The same mesh built into three subjects must give the same field.
 
     This is the end-to-end cover for stiffness assembly: an ULP of drift in a few percent of
@@ -322,19 +330,19 @@ def test_repeated_subjects_agree_bitwise(fresh_subject, patch_mesh, d70_coil, pa
     runs, so nothing about its field may.
     """
     placements = patch_poses[:1]
-    fields = [_magn(fresh_subject(patch_mesh), d70_coil, placements, 8)[0] for _ in range(3)]
+    fields = [magn(fresh_subject(patch_mesh), d70_coil, placements, 8)[0] for _ in range(3)]
     for i, got in enumerate(fields[1:], 1):
         np.testing.assert_array_equal(got, fields[0], err_msg=f"subject {i}")
 
 
 @pytest.mark.realmesh
-def test_simulate_default_width_matches_serial(patch_subject, d70_coil, patch_poses):
+def test_simulate_default_width_matches_serial(
+    patch_subject, d70_coil, patch_poses, block_width
+):
     """Through the public API: the default chunking agrees with one placement at a time."""
-    from cunibs.simulation import _block_width
-
     placements = patch_poses * 2
     blocked = list(patch_subject.iter_simulate(d70_coil, placements, DIDT))
-    with _block_width(1):
+    with block_width(1):
         serialized = list(patch_subject.iter_simulate(d70_coil, placements, DIDT))
     assert len(blocked) == len(serialized) == len(placements)
     for b, s in zip(blocked, serialized, strict=True):
