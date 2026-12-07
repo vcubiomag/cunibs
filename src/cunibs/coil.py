@@ -18,7 +18,7 @@ _CCD_DIDTMAX_TO_A_PER_S = 1e6
 # The casing is sampled at least this finely for its contact with the scalp. Corners and edges are
 # sampled exactly, and a face's closest point to a convex scalp lies within half this of a sample,
 # which moves the measured distance by about its square over twice the scalp's radius of curvature.
-CASING_SPACING_MM = 1.5
+CASING_SPACING_MM = 0.75
 
 
 @dataclass(frozen=True, eq=False)
@@ -225,8 +225,14 @@ def sample_casing(
         sel = n_bc == n
         t = np.arange(n + 1) / n
         points.append((b[sel, None] + t[None, :, None] * (c - b)[sel, None]).reshape(-1, 3))
-    # Rounded to a nanometre so the copies of a shared edge's points coincide.
-    return np.unique(np.round(np.concatenate(points), 6), axis=0)
+    pts = np.round(np.concatenate(points), 6)
+    # The copies of a shared edge's points fall on one another to rounding, so their positions to a
+    # micrometre, packed in a word, tell them apart.
+    cell = np.round((pts - pts.min(axis=0)) * 1e3).astype(np.int64)
+    if cell.max(initial=0) >= 1 << 21:
+        raise ValueError("a casing must be under 2 m across.")
+    key = cell[:, 0] << 42 | cell[:, 1] << 21 | cell[:, 2]
+    return pts[np.unique(key, return_index=True)[1]]
 
 
 def encode_ccd(

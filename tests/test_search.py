@@ -6,28 +6,218 @@ reference head.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
+CLEARANCE_MM = 4.0
+WINDOW_MM = 25.0
+CAP_RAD = math.radians(20.0)
+DEPTH_MM = 22.0
+
+
+class _Problem:
+    """A search's pieces on the sphere scalp: a D70 over a small source 22 mm under the pole."""
+
+    def __init__(self, sphere, cp, n_directions: int = 3) -> None:
+        from cunibs import Coil
+        from cunibs.adm.qtree import tree_field
+        from cunibs.placement.contact import build_contact_map, contact_clusters, press_frame
+        from cunibs.placement.field import coil_arrays, graded_field
+        from cunibs.placement.search import coil_hotspot_mm, coil_lever_mm
+
+        radius = float(cp.asnumpy(cp.linalg.norm(sphere.skin_verts[0, 0])))
+        rng = np.random.default_rng(3)
+        nodes = rng.normal(scale=2.0, size=(4000, 3)) + [0.0, 0.0, radius - DEPTH_MM]
+        sphere.nodes_mm = cp.asarray(nodes)
+        # One current element per adjoint direction, so the objective is the field's magnitude.
+        weights = np.zeros((n_directions, len(nodes), 3))
+        for d in range(n_directions):
+            weights[d, :, d] = 1.0 / len(nodes)
+        self.magnitude = n_directions == 3
+        self.coil = Coil.load("MagStim_D70")
+        self.hotspot = coil_hotspot_mm(self.coil)[:2]
+        self.lever = coil_lever_mm(self.coil)
+        self.clusters = contact_clusters(self.coil.contact_m)
+        self.dipoles = coil_arrays(self.coil)
+        offset = float(np.hypot(*self.hotspot))
+        frame = press_frame(sphere, np.array([0.0, 0.0, radius]))
+        cmap = build_contact_map(
+            sphere,
+            frame,
+            CLEARANCE_MM,
+            WINDOW_MM + offset + self.clusters.margin_mm,
+            WINDOW_MM + offset + 5.0,
+            self.clusters,
+        )
+        reach = float(np.linalg.norm(self.coil.positions_m, axis=1).max() * 1e3)
+        self.fld = graded_field(
+            tree_field(sphere, cp.asarray(weights)), cmap, reach, WINDOW_MM + offset
+        )
+
+    def evolve(self, means, sigma_mm, population, search=0):
+        from cunibs.placement.search import evolve
+
+        return evolve(
+            self.fld,
+            self.clusters,
+            self.dipoles,
+            means,
+            sigma_mm,
+            population=population,
+            radius_mm=WINDOW_MM,
+            hotspot=self.hotspot,
+            lever_mm=self.lever,
+            cap_rad=CAP_RAD,
+            didt=1e6,
+            magnitude=self.magnitude,
+            search=search,
+        )
+
+    def headings(self, n):
+        means = np.zeros((n, 5))
+        means[:, 2] = self.lever * 2.0 * math.pi * np.arange(n) / n
+        return means
+
+
+@pytest.fixture(scope="module")
+def problem(sphere, cp):
+    return _Problem(sphere, cp)
+
 
 @pytest.mark.gpu
-def test_device_separation_matches_the_host_greedy(cp):
-    from cunibs.placement.search import _separated, _separated_device
+@pytest.mark.slow
+def test_evolution_handles_a_directional_target(sphere, cp):
+    """One adjoint direction: the objective is a signed component."""
+    from cunibs.placement.field import evaluate_poses
+    from cunibs.placement.search import pose_parameters
 
-    rng = np.random.default_rng(1)
-    for _ in range(20):
-        m = int(rng.integers(1, 3000))
-        p = np.column_stack(
-            [
-                rng.uniform(-30, 30, (m, 2)),
-                rng.uniform(-7, 7, m),
-                rng.uniform(-0.2, 0.2, (m, 2)),
-            ]
-        )
-        order = rng.permutation(m)
-        pos, count = _separated_device(cp.asarray(p[order]), 32)
-        got = [int(order[k]) for k in cp.asnumpy(pos)[: int(count[0])]]
-        assert got == _separated(p, order, 32)
+    problem = _Problem(sphere, cp, n_directions=1)
+    state = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
+    best_x, best_f = cp.asnumpy(state["best_x"]), cp.asnumpy(state["best_f"])
+    x = pose_parameters(best_x, problem.hotspot, problem.lever)
+    e, _, flags = evaluate_poses(
+        problem.fld, problem.clusters, problem.dipoles, cp.asarray(x), 1e6
+    )
+    assert int(flags.max()) == 0
+    assert np.allclose(cp.asnumpy(e[:, 0]), best_f, rtol=1e-6)
+    # A figure-8's field reverses with its handle, so the best signed component is positive.
+    assert best_f.max() > 0.0
+    rng = np.random.default_rng(6)
+    n = 50_000
+    rho, phi = WINDOW_MM * np.sqrt(rng.random(n)), 2 * np.pi * rng.random(n)
+    q = np.column_stack(
+        [rho * np.cos(phi), rho * np.sin(phi), problem.lever * 2 * np.pi * rng.random(n)]
+        + [np.zeros(n)] * 2
+    )
+    e, _, _ = evaluate_poses(
+        problem.fld,
+        problem.clusters,
+        problem.dipoles,
+        cp.asarray(pose_parameters(q, problem.hotspot, problem.lever)),
+        1e6,
+    )
+    assert best_f.max() > float(e[:, 0].max())
+
+
+def test_search_coordinates_invert():
+    from cunibs.placement.search import pose_parameters, search_coordinates
+
+    rng = np.random.default_rng(0)
+    x = np.column_stack(
+        [
+            rng.uniform(-30, 30, (50, 2)),
+            rng.uniform(0, 2 * np.pi, 50),
+            rng.uniform(-0.3, 0.3, (50, 2)),
+        ]
+    )
+    hotspot, lever = np.array([3.0, -7.0]), 61.0
+    q = search_coordinates(x, hotspot, lever)
+    assert np.allclose(pose_parameters(q, hotspot, lever), x, atol=1e-12)
+    # The first two coordinates are where the hotspot sits, whatever the handle angle.
+    c, s = np.cos(x[:, 2]), np.sin(x[:, 2])
+    spot = x[:, :2] + np.column_stack(
+        [c * hotspot[0] - s * hotspot[1], s * hotspot[0] + c * hotspot[1]]
+    )
+    assert np.allclose(q[:, :2], spot)
+
+
+@pytest.mark.gpu
+def test_evolution_draws_are_standard_normal_and_repeat(cp, problem):
+    """A run's first generation is its mean plus sigma times independent standard normals, the
+    same on every call and different for every run, candidate and search number."""
+    from cunibs.placement.field import evolve_poses, evolve_state
+
+    def first_generation(search):
+        state = evolve_state(np.zeros((64, 5)), 0.5, 256)
+        args = (problem.fld, problem.clusters, problem.dipoles, state, 1e6, True, problem.lever)
+        tail = (CAP_RAD, WINDOW_MM, problem.hotspot, 1e-3, 100, 7, search)
+        evolve_poses(*args, *tail, 0, mark=True)
+        problem.fld.sample_needed()
+        state["flags"][:] = 0
+        evolve_poses(*args, *tail, 1)
+        assert int(state["flags"].max()) == 0
+        return cp.asnumpy(state["cand"]) / 0.5
+
+    z = first_generation(0)
+    flat = z.reshape(-1, 5)
+    assert np.abs(flat.mean(0)).max() < 0.02
+    assert np.abs(flat.std(0) - 1.0).max() < 0.02
+    assert np.abs(np.corrcoef(flat.T) - np.eye(5)).max() < 0.03
+    assert abs(float(np.mean(flat**4)) - 3.0) < 0.15
+    assert np.abs(np.corrcoef(z[0].ravel(), z[1].ravel())[0, 1]) < 0.1
+    assert np.array_equal(z, first_generation(0))
+    assert not np.array_equal(z, first_generation(1))
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_evolution_beats_a_random_search_and_repeats(cp, problem):
+    from cunibs.placement.field import evaluate_poses
+    from cunibs.placement.search import pose_parameters
+
+    state = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
+    best_x, best_f = cp.asnumpy(state["best_x"]), cp.asnumpy(state["best_f"])
+    assert (cp.asnumpy(state["done"]) == 1).all() and (cp.asnumpy(state["flags"]) == 0).all()
+    again = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
+    assert np.array_equal(best_x, cp.asnumpy(again["best_x"]))
+    assert np.array_equal(best_f, cp.asnumpy(again["best_f"]))
+
+    # Each run's best point scores what it reports, and lies in the window and under the cap.
+    x = pose_parameters(best_x, problem.hotspot, problem.lever)
+    e, _, flags = evaluate_poses(
+        problem.fld, problem.clusters, problem.dipoles, cp.asarray(x), 1e6
+    )
+    assert int(flags.max()) == 0
+    assert np.allclose(cp.asnumpy(cp.linalg.norm(e, axis=1)), best_f, rtol=1e-6)
+    assert (np.hypot(best_x[:, 0], best_x[:, 1]) <= WINDOW_MM * (1 + 1e-12)).all()
+    assert (np.hypot(x[:, 3], x[:, 4]) <= CAP_RAD * (1 + 1e-12)).all()
+
+    rng = np.random.default_rng(5)
+    n = 200_000
+    rho, phi = WINDOW_MM * np.sqrt(rng.random(n)), 2 * np.pi * rng.random(n)
+    tilt, way = CAP_RAD * np.sqrt(rng.random(n)), 2 * np.pi * rng.random(n)
+    q = np.column_stack(
+        [
+            rho * np.cos(phi),
+            rho * np.sin(phi),
+            problem.lever * 2 * np.pi * rng.random(n),
+            problem.lever * tilt * np.cos(way),
+            problem.lever * tilt * np.sin(way),
+        ]
+    )
+    e, _, _ = evaluate_poses(
+        problem.fld,
+        problem.clusters,
+        problem.dipoles,
+        cp.asarray(pose_parameters(q, problem.hotspot, problem.lever)),
+        1e6,
+    )
+    assert best_f.max() > float(cp.linalg.norm(e, axis=1).max())
+    # The source lies under the pole, so the best pose keeps the hotspot near it.
+    top = best_x[int(np.argmax(best_f))]
+    assert np.hypot(top[0], top[1]) < 10.0
 
 
 @pytest.mark.gpu
@@ -104,3 +294,5 @@ def test_search_returns_a_certified_deterministic_pose(reference_mesh_path, cp):
         assert np.array_equal(a.pose, b.pose) and a.objective == b.objective
         # The surrogate stands within a fraction of a percent of the exact functional.
         assert abs(a.surrogate - a.objective) / a.objective < 5e-3
+        assert 1 <= a.n_agree <= len(a.generations)
+        assert a.run_objective.max() == a.objective

@@ -29,8 +29,9 @@ class TargetedPlacement:
     ``(3,)`` for a magnitude target. ``objective`` is what the search maximised, the component
     along the target direction or the magnitude.
 
-    ``search`` is the raw :class:`~cunibs.placement.search.ContactSearch`: the other refined
-    starts, the surrogate objective, the window and the stage timings.
+    ``search`` is the raw :class:`~cunibs.placement.search.ContactSearch`: every run's best pose,
+    how many runs agree with the returned one, the surrogate objective, the window and the stage
+    timings.
     """
 
     pose: CoilPose

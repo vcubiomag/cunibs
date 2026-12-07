@@ -100,6 +100,82 @@ def cp():
     return cupy
 
 
+def _icosphere(radius: float, levels: int) -> np.ndarray:
+    """Triangles ``(T, 3, 3)`` of an icosphere, outward wound."""
+    t = (1.0 + 5.0**0.5) / 2.0
+    v = np.array(
+        [
+            [-1, t, 0],
+            [1, t, 0],
+            [-1, -t, 0],
+            [1, -t, 0],
+            [0, -1, t],
+            [0, 1, t],
+            [0, -1, -t],
+            [0, 1, -t],
+            [t, 0, -1],
+            [t, 0, 1],
+            [-t, 0, -1],
+            [-t, 0, 1],
+        ],
+        dtype=np.float64,
+    )
+    f = np.array(
+        [
+            [0, 11, 5],
+            [0, 5, 1],
+            [0, 1, 7],
+            [0, 7, 10],
+            [0, 10, 11],
+            [1, 5, 9],
+            [5, 11, 4],
+            [11, 10, 2],
+            [10, 7, 6],
+            [7, 1, 8],
+            [3, 9, 4],
+            [3, 4, 2],
+            [3, 2, 6],
+            [3, 6, 8],
+            [3, 8, 9],
+            [4, 9, 5],
+            [2, 4, 11],
+            [6, 2, 10],
+            [8, 6, 7],
+            [9, 8, 1],
+        ]
+    )
+    tri = v[f]
+    for _ in range(levels):
+        a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
+        tri = np.concatenate(
+            [np.stack(x, 1) for x in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))]
+        )
+    tri = tri / np.linalg.norm(tri, axis=2, keepdims=True) * radius
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    flip = (n * tri.mean(1)).sum(1) < 0
+    tri[flip] = tri[flip][:, [0, 2, 1]]
+    return tri
+
+
+class _Scalp:
+    """The scalp attributes of a solver context, for geometry that reads nothing else."""
+
+    def __init__(self, tri: np.ndarray, cp) -> None:
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        self.skin_verts = cp.asarray(tri)
+        self.skin_tri_normals = cp.asarray(n / np.linalg.norm(n, axis=1, keepdims=True))
+
+
+SPHERE_R_MM = 90.0
+
+
+@pytest.fixture(scope="module")
+def sphere(cp):
+    """A sphere scalp of radius 90 mm about the origin."""
+    return _Scalp(_icosphere(SPHERE_R_MM, 6), cp)
+
+
 def _skin_normals_of(mesh: HeadMesh) -> np.ndarray:
     """Smoothed skin-triangle normals for ``mesh``, through the device path that builds them.
 

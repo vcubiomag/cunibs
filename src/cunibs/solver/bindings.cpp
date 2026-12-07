@@ -222,62 +222,74 @@ BlockResult as_tuple(PcgBlockResult r) {
     return {r.iterations, std::move(r.relative_residual), std::move(r.column_iterations)};
 }
 
-// A PoseArgs from the arrays its fields point into; geom = (x0, y0, step), shapes as (nx, ny).
-PoseArgs pose_args(const In<f32_1d>& height, const std::array<float, 3>& geom,
-                   const std::array<int, 2>& shape, const In<f32_1d>& rmq,
-                   const In<f32_1d>& nmap, const std::array<float, 3>& ngeom,
-                   const std::array<int, 2>& nshape, const In<Rows4f>& clusters,
-                   const In<Rows4f>& cl_ext, const In<i32_1d>& cl_ptr, const In<Rows3f>& points,
-                   const In<Rows4f>& supers, const In<Rows4f>& sup_ext, const In<i32_1d>& sup_ptr,
-                   const In<i32_1d>& sup_rep, const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom,
-                   const In<Dev<int64_t, -1, 5>>& levels, float r0, const In<f32_1d>& q,
-                   const In<u8_1d>& sampled, const u8_1d& need, int n_dir, double didt) {
+// The seat arrays a pose's kernels read, from the arrays its fields point into: geometries are
+// (x0, y0, step), shapes (nx, ny), and the two tile lattices follow each other in planes and tops.
+SeatArgs seat_args(const In<f32_1d>& height, const std::array<float, 3>& geom,
+                   const std::array<int, 2>& shape, const In<Rows4f>& planes,
+                   const In<f32_1d>& tops, const std::array<float, 6>& tile_geom,
+                   const std::array<int, 4>& tile_shape, const In<f32_1d>& nmap,
+                   const std::array<float, 3>& ngeom, const std::array<int, 2>& nshape,
+                   const In<Dev<float, -1, 12>>& clusters, const In<i32_1d>& cl_ptr,
+                   const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
+                   const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep) {
+    const std::int64_t n0 = static_cast<std::int64_t>(tile_shape[0]) * tile_shape[1];
+    const std::int64_t n1 = static_cast<std::int64_t>(tile_shape[2]) * tile_shape[3];
     require(static_cast<std::int64_t>(height.shape(0)) ==
                     static_cast<std::int64_t>(shape[0]) * shape[1] &&
-                static_cast<std::int64_t>(rmq.shape(0)) %
-                        (static_cast<std::int64_t>(shape[0]) * shape[1]) ==
-                    0 &&
+                static_cast<std::int64_t>(planes.shape(0)) == n0 + n1 &&
+                static_cast<std::int64_t>(tops.shape(0)) == n0 + n1 &&
                 static_cast<std::int64_t>(nmap.shape(0)) ==
                     static_cast<std::int64_t>(nshape[0]) * nshape[1] * 3 &&
                 nshape[0] >= 2 && nshape[1] >= 2,
-            "pose_args: lattice shape mismatch");
-    require(cl_ptr.shape(0) == clusters.shape(0) + 1 && cl_ext.shape(0) == clusters.shape(0),
-            "pose_args: cl_ptr is (C + 1,) and cl_ext (C, 4)");
+            "seat_args: lattice shape mismatch");
+    require(extent(clusters) > 0 && points.shape(0) > 0,
+            "seat_args: the coil has no contact points");
+    require(cl_ptr.shape(0) == clusters.shape(0) + 1 && sup_ptr.shape(0) == supers.shape(0) + 1 &&
+                sup_rep.shape(0) == supers.shape(0) && supers.shape(0) <= kMaxSupers,
+            "seat_args: cluster mismatch, or more groups than a seat can open");
+    const float4* pl = reinterpret_cast<const float4*>(planes.data());
+    SeatArgs a{};
+    a.height = height.data();
+    a.g = ContactMapGeom{geom[0], geom[1], geom[2], shape[0], shape[1]};
+    a.inv_step = 1.0f / geom[2];
+    a.tiles[0] = SeatTiles{
+        pl, tops.data(),
+        ContactMapGeom{tile_geom[0], tile_geom[1], tile_geom[2], tile_shape[0], tile_shape[1]},
+        1.0f / tile_geom[2]};
+    a.tiles[1] = SeatTiles{
+        pl + n0, tops.data() + n0,
+        ContactMapGeom{tile_geom[3], tile_geom[4], tile_geom[5], tile_shape[2], tile_shape[3]},
+        1.0f / tile_geom[5]};
+    a.nmap = nmap.data();
+    a.ng = ContactMapGeom{ngeom[0], ngeom[1], ngeom[2], nshape[0], nshape[1]};
+    a.clusters = reinterpret_cast<const float4*>(clusters.data());
+    a.cl_ptr = cl_ptr.data();
+    a.points = reinterpret_cast<const float4*>(points.data());
+    a.supers = reinterpret_cast<const float4*>(supers.data());
+    a.sup_ptr = sup_ptr.data();
+    a.sup_rep = sup_rep.data();
+    a.n_supers = extent(supers);
+    return a;
+}
+
+PoseArgs pose_args(const SeatArgs& seat, const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom,
+                   const In<Dev<int64_t, -1, 6>>& levels, float r0, const In<f32_1d>& fine,
+                   const u8_1d& need, int n_dir, double didt) {
     require(dip_mom.shape(0) == dip_pos.shape(0), "pose_args: dipole mismatch");
-    require(sampled.shape(0) == need.shape(0) &&
-                q.shape(0) == sampled.shape(0) * static_cast<std::size_t>(field_node_floats(n_dir)),
-            "pose_args: q, sampled and need must cover the same nodes");
-    require(extent(clusters) > 0, "pose_args: the coil has no contact points");
-    require(sup_ptr.shape(0) == supers.shape(0) + 1 && sup_rep.shape(0) == supers.shape(0) &&
-                sup_ext.shape(0) == supers.shape(0) && supers.shape(0) <= 1024,
-            "pose_args: superclusters mismatch (at most 1024)");
-    return PoseArgs{height.data(),
-                    ContactMapGeom{geom[0], geom[1], geom[2], shape[0], shape[1]},
-                    rmq.data(),
-                    static_cast<int>(static_cast<std::int64_t>(rmq.shape(0)) /
-                                     (static_cast<std::int64_t>(shape[0]) * shape[1])),
-                    nmap.data(),
-                    ContactMapGeom{ngeom[0], ngeom[1], ngeom[2], nshape[0], nshape[1]},
-                    reinterpret_cast<const float4*>(clusters.data()),
-                    reinterpret_cast<const float4*>(cl_ext.data()),
-                    cl_ptr.data(),
-                    extent(clusters),
-                    points.data(),
-                    reinterpret_cast<const float4*>(supers.data()),
-                    reinterpret_cast<const float4*>(sup_ext.data()),
-                    sup_ptr.data(),
-                    sup_rep.data(),
-                    extent(supers),
-                    dip_pos.data(),
-                    dip_mom.data(),
-                    extent(dip_pos),
-                    reinterpret_cast<const FieldLevel*>(levels.data()),
-                    extent(levels),
-                    r0,
-                    q.data(),
-                    sampled.data(),
-                    need.data(),
-                    didt};
+    require(fine.shape(0) % static_cast<std::size_t>(field_node_floats(n_dir)) == 0,
+            "pose_args: fine must hold whole nodes");
+    PoseArgs a{};
+    static_cast<SeatArgs&>(a) = seat;
+    a.dip_pos = dip_pos.data();
+    a.dip_mom = dip_mom.data();
+    a.n_dip = extent(dip_pos);
+    a.levels = reinterpret_cast<const FieldLevel*>(levels.data());
+    a.n_levels = extent(levels);
+    a.r0 = r0;
+    a.fine = fine.data();
+    a.need = need.data();
+    a.didt = didt;
+    return a;
 }
 
 }  // namespace
@@ -286,6 +298,7 @@ NB_MODULE(_solver_ext, m) {
     nb::register_exception_translator(translate_out_of_memory);
     // Compiled-in limits, exported so the Python layer never restates them.
     m.attr("MAX_STAGE_BLOCK") = kMaxStageBlock;
+    m.attr("CONTACT_HINTS") = kHints;
     m.attr("BLOCK_SIZES") =
         std::apply([](auto... w) { return nb::make_tuple(w...); }, kBlockWidths);
 
@@ -1268,45 +1281,42 @@ NB_MODULE(_solver_ext, m) {
         "(nx, ny) lattice across it; the scalp triangles and normals in the map frame (mm).");
 
     m.def(
-        "contact_rmq",
-        [](const In<f32_1d>& height, float x0, float y0, float step, int nx, int ny,
-           const f32_1d& out, Stream stream) {
-            const std::int64_t n = static_cast<std::int64_t>(nx) * ny;
-            require(static_cast<std::int64_t>(height.shape(0)) == n &&
-                        static_cast<std::int64_t>(out.shape(0)) % n == 0 &&
-                        static_cast<std::int64_t>(out.shape(0)) >= n,
-                    "contact_rmq: out must be (levels * nx * ny,)");
-            launch_contact_rmq(height.data(), ContactMapGeom{x0, y0, step, nx, ny},
-                               static_cast<int>(static_cast<std::int64_t>(out.shape(0)) / n),
-                               out.data(), stream);
+        "contact_tiles",
+        [](const In<f32_1d>& height, const std::array<float, 3>& geom,
+           const std::array<int, 2>& shape, const std::array<float, 3>& tile_geom,
+           const std::array<int, 2>& tile_shape, int half, const Rows4f& planes, const f32_1d& tops,
+           Stream stream) {
+            const std::int64_t n = static_cast<std::int64_t>(tile_shape[0]) * tile_shape[1];
+            require(static_cast<std::int64_t>(height.shape(0)) ==
+                            static_cast<std::int64_t>(shape[0]) * shape[1] &&
+                        static_cast<std::int64_t>(planes.shape(0)) == n &&
+                        static_cast<std::int64_t>(tops.shape(0)) == n && half >= 1,
+                    "contact_tiles: lattice shape mismatch");
+            launch_contact_tiles(height.data(),
+                                 ContactMapGeom{geom[0], geom[1], geom[2], shape[0], shape[1]},
+                                 ContactMapGeom{tile_geom[0], tile_geom[1], tile_geom[2],
+                                                tile_shape[0], tile_shape[1]},
+                                 half, planes.data(), tops.data(), stream);
         },
-        native_call, dev("height"), nb::arg("x0"), nb::arg("y0"), nb::arg("step"), nb::arg("nx"),
-        nb::arg("ny"), dev("out"), nb::arg("stream"),
-        "The map's sparse table: level k is the largest height over each node's 2^k x 2^k square.");
+        native_call, dev("height"), nb::arg("geom"), nb::arg("shape"), nb::arg("tile_geom"),
+        nb::arg("tile_shape"), nb::arg("half"), dev("planes"), dev("tops"), nb::arg("stream"),
+        "The map's bounds over tiles of half nodes about each centre: planes (T, 4) = (height at "
+        "the centre, slopes, rise above the plane), tops (T,) the largest height.");
 
     m.def(
         "contact_pose",
         [](const In<Dev<double, -1, 5>>& params, const std::array<double, 12>& frame,
-           const In<f32_1d>& height, const std::array<float, 3>& geom, int nx, int ny,
-           const In<f32_1d>& rmq, const In<f32_1d>& nmap, const std::array<float, 3>& ngeom,
-           int nnx, int nny, const In<Rows4f>& clusters, const In<Rows4f>& cl_ext,
-           const In<i32_1d>& cl_ptr, const In<Rows3f>& points, const Frames& frames,
+           const In<f32_1d>& height, const std::array<float, 3>& geom,
+           const std::array<int, 2>& shape, const In<Rows4f>& planes, const In<f32_1d>& tops,
+           const std::array<float, 6>& tile_geom, const std::array<int, 4>& tile_shape,
+           const In<f32_1d>& nmap, const std::array<float, 3>& ngeom,
+           const std::array<int, 2>& nshape, const In<Dev<float, -1, 12>>& clusters,
+           const In<i32_1d>& cl_ptr, const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
+           const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep, const Frames& frames,
            const f32_1d& seat, const i32_1d& flags, Stream stream) {
             const std::size_t n = params.shape(0);
             require(frames.shape(0) == n && seat.shape(0) == n && flags.shape(0) == n,
                     "contact_pose: frames, seat and flags must be per pose");
-            require(static_cast<std::int64_t>(height.shape(0)) ==
-                            static_cast<std::int64_t>(nx) * ny &&
-                        static_cast<std::int64_t>(rmq.shape(0)) %
-                                (static_cast<std::int64_t>(nx) * ny) ==
-                            0 &&
-                        static_cast<std::int64_t>(nmap.shape(0)) ==
-                            static_cast<std::int64_t>(nnx) * nny * 3 &&
-                        nnx >= 2 && nny >= 2,
-                    "contact_pose: lattice shape mismatch");
-            require(cl_ptr.shape(0) == clusters.shape(0) + 1 &&
-                        cl_ext.shape(0) == clusters.shape(0),
-                    "contact_pose: cl_ptr is (C + 1,) and cl_ext (C, 4)");
             ContactFrame f{};
             for (int i = 0; i < 3; ++i) {
                 f.origin[i] = frame[i];
@@ -1314,19 +1324,17 @@ NB_MODULE(_solver_ext, m) {
                 f.t2[i] = frame[6 + i];
                 f.n0[i] = frame[9 + i];
             }
-            launch_contact_pose(params.data(), narrow(n), f, height.data(),
-                                ContactMapGeom{geom[0], geom[1], geom[2], nx, ny}, rmq.data(),
-                                static_cast<int>(static_cast<std::int64_t>(rmq.shape(0)) /
-                                                 (static_cast<std::int64_t>(nx) * ny)),
-                                nmap.data(),
-                                ContactMapGeom{ngeom[0], ngeom[1], ngeom[2], nnx, nny},
-                                clusters.data(), cl_ext.data(), cl_ptr.data(), extent(clusters),
-                                points.data(), frames.data(), seat.data(), flags.data(), stream);
+            launch_contact_pose(
+                params.data(), narrow(n), f,
+                seat_args(height, geom, shape, planes, tops, tile_geom, tile_shape, nmap, ngeom,
+                          nshape, clusters, cl_ptr, points, supers, sup_ptr, sup_rep),
+                frames.data(), seat.data(), flags.data(), stream);
         },
         native_call, dev("params"), nb::arg("frame"), dev("height"), nb::arg("geom"),
-        nb::arg("nx"), nb::arg("ny"), dev("rmq"), dev("nmap"), nb::arg("ngeom"), nb::arg("nnx"),
-        nb::arg("nny"), dev("clusters"), dev("cl_ext"), dev("cl_ptr"), dev("points"),
-        dev("frames"), dev("seat"), dev("flags"), nb::arg("stream"),
+        nb::arg("shape"), dev("planes"), dev("tops"), nb::arg("tile_geom"), nb::arg("tile_shape"),
+        dev("nmap"), nb::arg("ngeom"), nb::arg("nshape"), dev("clusters"), dev("cl_ptr"),
+        dev("points"), dev("supers"), dev("sup_ptr"), dev("sup_rep"), dev("frames"), dev("seat"),
+        dev("flags"), nb::arg("stream"),
         "World frames (P, 4, 4), seats (P,) and fault flags (P,) of poses (P, 5) = (u, v, theta, "
         "a, b) resting on a contact map. frame is the map frame: origin, t1, t2, n0.");
 
@@ -1369,28 +1377,29 @@ NB_MODULE(_solver_ext, m) {
            std::int64_t n_blocks, int group_nodes, int dilate, const In<f64_1d>& origin,
            const In<f64_1d>& basis, const In<f64_1d>& center, const In<Rows4f>& box,
            const In<i32_1d>& pt_lo, const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo,
-           const In<i32_1d>& child_hi, const In<i32_1d>& slot, float theta, int n_src,
-           int order, const In<f32_1d>& rec, int n_dir, double scale, const f32_1d& q, int nf,
-           Stream stream) {
+           const In<i32_1d>& child_hi, const In<i32_1d>& slot, float theta, int n_src, int order,
+           const In<f32_1d>& rec, int n_dir, double scale, const f32_1d& q, int nf,
+           const In<i64_1d>& fine_off, const f32_1d& fine, Stream stream) {
             const std::size_t n_all = need.shape(0);
             require(sampled.shape(0) == n_all &&
                         q.shape(0) == n_all * static_cast<std::size_t>(nf) &&
                         lf.shape(0) == lv.shape(0) && blk.shape(0) == lv.shape(0) &&
                         origin.shape(0) == 3 && basis.shape(0) == 9 && center.shape(0) == 3 &&
-                        slot.shape(0) == box.shape(0) && nf >= 3 * n_dir,
+                        slot.shape(0) == box.shape(0) && nf >= 3 * n_dir && nf <= 12 &&
+                        nf % 4 == 0 && fine_off.shape(0) == lv.shape(0),
                     "lattice_sample: shape mismatch");
             return launch_lattice_sample(
                 need.data(), sampled.data(), static_cast<std::int64_t>(n_all), lv.data(), lf.data(),
                 blk.data(), narrow(lv.shape(0)), n_blocks, group_nodes, dilate, origin.data(),
                 basis.data(), center.data(), box.data(), pt_lo.data(), pt_hi.data(),
                 child_lo.data(), child_hi.data(), slot.data(), theta, n_src, order, rec.data(),
-                n_dir, scale, q.data(), nf, stream);
+                n_dir, scale, q.data(), nf, fine_off.data(), fine.data(), stream);
         },
         native_call, dev("need"), dev("sampled"), dev("lv"), dev("lf"), dev("blk"),
-        nb::arg("n_blocks"), nb::arg("group_nodes"), nb::arg("dilate"), dev("origin"),
-        dev("basis"), dev("center"), dev("box"), dev("pt_lo"), dev("pt_hi"), dev("child_lo"),
-        dev("child_hi"), dev("slot"), nb::arg("theta"), nb::arg("n_src"), nb::arg("order"),
-        dev("rec"), nb::arg("n_dir"), nb::arg("scale"), dev("q"), nb::arg("nf"),
+        nb::arg("n_blocks"), nb::arg("group_nodes"), nb::arg("dilate"), dev("origin"), dev("basis"),
+        dev("center"), dev("box"), dev("pt_lo"), dev("pt_hi"), dev("child_lo"), dev("child_hi"),
+        dev("slot"), nb::arg("theta"), nb::arg("n_src"), nb::arg("order"), dev("rec"),
+        nb::arg("n_dir"), nb::arg("scale"), dev("q"), nb::arg("nf"), dev("fine_off"), dev("fine"),
         nb::arg("stream"),
         "Sample the tree field at the wanted nodes of graded lattices into q, in the lattices' "
         "frame; returns how many.");
@@ -1423,89 +1432,91 @@ NB_MODULE(_solver_ext, m) {
         "contact_evaluate",
         [](const In<Dev<double, -1, 5>>& params, const In<f32_1d>& height,
            const std::array<float, 3>& geom, const std::array<int, 2>& shape,
-           const In<f32_1d>& rmq, const In<f32_1d>& nmap, const std::array<float, 3>& ngeom,
-           const std::array<int, 2>& nshape, const In<Rows4f>& clusters,
-           const In<Rows4f>& cl_ext, const In<i32_1d>& cl_ptr, const In<Rows3f>& points,
-           const In<Rows4f>& supers, const In<Rows4f>& sup_ext, const In<i32_1d>& sup_ptr,
-           const In<i32_1d>& sup_rep,
-           const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom,
-           const In<Dev<int64_t, -1, 5>>& levels, float r0, const In<f32_1d>& q,
-           const In<u8_1d>& sampled, const u8_1d& need, int n_dir, double didt, bool mark,
+           const In<Rows4f>& planes, const In<f32_1d>& tops, const std::array<float, 6>& tile_geom,
+           const std::array<int, 4>& tile_shape, const In<f32_1d>& nmap,
+           const std::array<float, 3>& ngeom, const std::array<int, 2>& nshape,
+           const In<Dev<float, -1, 12>>& clusters, const In<i32_1d>& cl_ptr,
+           const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
+           const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep, const In<Rows3f>& dip_pos,
+           const In<Rows3f>& dip_mom, const In<Dev<int64_t, -1, 6>>& levels, float r0,
+           const In<f32_1d>& fine, const u8_1d& need, int n_dir, double didt, bool mark,
            const std::optional<In<f32_1d>>& seat_in, const f64_2d& out, const f32_1d& seat,
            const i32_1d& flags, Stream stream) {
             const std::size_t n = params.shape(0);
             require(out.shape(0) == n && extent(out, 1) == n_dir && seat.shape(0) == n &&
                         flags.shape(0) == n,
                     "contact_evaluate: out, seat and flags must be per pose");
-            const PoseArgs a = pose_args(height, geom, shape, rmq, nmap, ngeom, nshape, clusters,
-                                         cl_ext, cl_ptr, points, supers, sup_ext, sup_ptr,
-                                         sup_rep, dip_pos, dip_mom, levels, r0, q, sampled,
-                                         need, n_dir, didt);
             require(!seat_in || seat_in->shape(0) == n, "contact_evaluate: seat_in is per pose");
+            const SeatArgs sa =
+                seat_args(height, geom, shape, planes, tops, tile_geom, tile_shape, nmap, ngeom,
+                          nshape, clusters, cl_ptr, points, supers, sup_ptr, sup_rep);
+            const PoseArgs a = pose_args(sa, dip_pos, dip_mom, levels, r0, fine, need, n_dir, didt);
             launch_contact_evaluate(params.data(), narrow(n), a, n_dir, mark,
                                     data_or_null(seat_in), out.data(), seat.data(), flags.data(),
                                     stream);
         },
-        native_call, dev("params"), dev("height"), nb::arg("geom"), nb::arg("shape"),
-        dev("rmq"), dev("nmap"), nb::arg("ngeom"), nb::arg("nshape"), dev("clusters"),
-        dev("cl_ext"), dev("cl_ptr"), dev("points"), dev("supers"), dev("sup_ext"),
-        dev("sup_ptr"), dev("sup_rep"), dev("dip_pos"), dev("dip_mom"),
-        dev("levels"), nb::arg("r0"), dev("q"), dev("sampled"), dev("need"), nb::arg("n_dir"),
-        nb::arg("didt"), nb::arg("mark"), dev("seat_in"), dev("out"), dev("seat"), dev("flags"),
-        nb::arg("stream"),
+        native_call, dev("params"), dev("height"), nb::arg("geom"), nb::arg("shape"), dev("planes"),
+        dev("tops"), nb::arg("tile_geom"), nb::arg("tile_shape"), dev("nmap"), nb::arg("ngeom"),
+        nb::arg("nshape"), dev("clusters"), dev("cl_ptr"), dev("points"), dev("supers"),
+        dev("sup_ptr"), dev("sup_rep"), dev("dip_pos"), dev("dip_mom"), dev("levels"),
+        nb::arg("r0"), dev("fine"), dev("need"), nb::arg("n_dir"), nb::arg("didt"), nb::arg("mark"),
+        dev("seat_in"), dev("out"), dev("seat"), dev("flags"), nb::arg("stream"),
         "Target functional (P, n_dir) of poses (P, 5) seated on a contact map, from graded "
-        "field lattices (levels: packed FieldLevel records); with mark, only the nodes they "
-        "need are marked.");
+        "field lattices (levels: packed FieldLevel records); with mark, only the cells they "
+        "read are marked.");
 
     m.def(
-        "contact_refine",
-        [](const Dev<double, -1, 5>& x, const f64_1d& fx, const Dev<double, -1, 5>& step,
-           const Dev<double, -1, 5>& model, const i32_1d& iters, const i32_1d& done,
-           const i32_1d& flags, const Dev<double, -1, 32, 5>& cand,
-           const Dev<double, -1, 32>& score, const i32_1d& contact,
-           const Dev<int32_t, -1, 32>& cand_contact, const In<Dev<double, 5>>& step0,
-           const In<Dev<double, 21, 31>>& fit, const In<f32_1d>& height,
+        "contact_evolve",
+        [](const Dev<float, -1, 5>& mean, const f32_1d& sigma, const Dev<float, -1, 5, 5>& cov,
+           const Dev<float, -1, 5, 5>& factor, const f32_1d& width, const Dev<float, -1, 5>& path_c,
+           const Dev<float, -1, 5>& path_s, const Dev<float, -1, 5>& best_x, const f64_1d& best_f,
+           const i32_1d& gen, const i32_1d& done, const i32_1d& flags,
+           const Dev<int32_t, -1, kHints>& contact, const Dev<float, -1, -1, 5>& cand,
+           const f64_2d& score, const Dev<int32_t, -1, -1>& cand_contact, const In<f32_1d>& height,
            const std::array<float, 3>& geom, const std::array<int, 2>& shape,
-           const In<f32_1d>& rmq, const In<f32_1d>& nmap, const std::array<float, 3>& ngeom,
-           const std::array<int, 2>& nshape, const In<Rows4f>& clusters,
-           const In<Rows4f>& cl_ext, const In<i32_1d>& cl_ptr, const In<Rows3f>& points,
-           const In<Rows4f>& supers, const In<Rows4f>& sup_ext, const In<i32_1d>& sup_ptr,
-           const In<i32_1d>& sup_rep,
-           const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom,
-           const In<Dev<int64_t, -1, 5>>& levels, float r0, const In<f32_1d>& q,
-           const In<u8_1d>& sampled, const u8_1d& need, int n_dir, double didt, bool magnitude,
-           double cap, const std::array<double, 3>& window, double tol, double gain, int n_iter,
-           int max_iter,
-           Stream stream) {
-            const std::size_t n = x.shape(0);
-            require(fx.shape(0) == n && step.shape(0) == n && model.shape(0) == n &&
-                        iters.shape(0) == n && done.shape(0) == n && flags.shape(0) == n &&
-                        cand.shape(0) == n && score.shape(0) == n && contact.shape(0) == n &&
-                        cand_contact.shape(0) == n,
-                    "contact_refine: state arrays must be per start");
-            const PoseArgs a = pose_args(height, geom, shape, rmq, nmap, ngeom, nshape, clusters,
-                                         cl_ext, cl_ptr, points, supers, sup_ext, sup_ptr,
-                                         sup_rep, dip_pos, dip_mom, levels, r0, q, sampled,
-                                         need, n_dir, didt);
-            launch_contact_refine(x.data(), fx.data(), step.data(), model.data(), iters.data(),
-                                  done.data(), flags.data(), cand.data(), score.data(),
-                                  contact.data(), cand_contact.data(), narrow(n),
-                                  step0.data(), fit.data(), a, n_dir, magnitude, cap, window[0],
-                                  window[1], window[2], tol,
-                                  gain, n_iter, max_iter, stream);
+           const In<Rows4f>& planes, const In<f32_1d>& tops, const std::array<float, 6>& tile_geom,
+           const std::array<int, 4>& tile_shape, const In<f32_1d>& nmap,
+           const std::array<float, 3>& ngeom, const std::array<int, 2>& nshape,
+           const In<Dev<float, -1, 12>>& clusters, const In<i32_1d>& cl_ptr,
+           const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
+           const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep, const In<Rows3f>& dip_pos,
+           const In<Rows3f>& dip_mom, const In<Dev<int64_t, -1, 6>>& levels, float r0,
+           const In<f32_1d>& fine, const u8_1d& need, int n_dir, double didt, bool magnitude,
+           double lever, double cap, const std::array<double, 3>& window, double sigma_stop,
+           int max_gen, unsigned seed, unsigned search, int n_gen, bool mark, Stream stream) {
+            const std::size_t n = mean.shape(0);
+            const std::size_t lam = score.shape(1);
+            require(sigma.shape(0) == n && cov.shape(0) == n && factor.shape(0) == n &&
+                        width.shape(0) == n && path_c.shape(0) == n && path_s.shape(0) == n &&
+                        best_x.shape(0) == n && best_f.shape(0) == n && gen.shape(0) == n &&
+                        done.shape(0) == n && flags.shape(0) == n && contact.shape(0) == n &&
+                        cand.shape(0) == n && score.shape(0) == n && cand_contact.shape(0) == n,
+                    "contact_evolve: state arrays must be per run");
+            require(cand.shape(1) == lam && cand_contact.shape(1) == lam,
+                    "contact_evolve: cand, score and cand_contact must hold one generation");
+            const SeatArgs sa =
+                seat_args(height, geom, shape, planes, tops, tile_geom, tile_shape, nmap, ngeom,
+                          nshape, clusters, cl_ptr, points, supers, sup_ptr, sup_rep);
+            const PoseArgs a = pose_args(sa, dip_pos, dip_mom, levels, r0, fine, need, n_dir, didt);
+            launch_contact_evolve(
+                mean.data(), sigma.data(), cov.data(), factor.data(), width.data(), path_c.data(),
+                path_s.data(), best_x.data(), best_f.data(), gen.data(), done.data(), flags.data(),
+                contact.data(), cand.data(), score.data(), cand_contact.data(), narrow(n),
+                narrow(lam), a, n_dir, magnitude, lever, cap, window[0], window[1], window[2],
+                sigma_stop, max_gen, seed, search, n_gen, mark, stream);
         },
-        native_call, dev("x"), dev("fx"), dev("step"), dev("model"), dev("iters"), dev("done"),
-        dev("flags"), dev("cand"), dev("score"), dev("contact"), dev("cand_contact"), dev("step0"),
-        dev("fit"), dev("height"),
-        nb::arg("geom"), nb::arg("shape"), dev("rmq"), dev("nmap"), nb::arg("ngeom"),
-        nb::arg("nshape"), dev("clusters"), dev("cl_ext"), dev("cl_ptr"), dev("points"),
-        dev("supers"), dev("sup_ext"), dev("sup_ptr"), dev("sup_rep"),
-        dev("dip_pos"), dev("dip_mom"), dev("levels"), nb::arg("r0"), dev("q"), dev("sampled"),
-        dev("need"), nb::arg("n_dir"), nb::arg("didt"), nb::arg("magnitude"), nb::arg("cap"),
-        nb::arg("window"), nb::arg("tol"), nb::arg("gain"), nb::arg("n_iter"),
-        nb::arg("max_iter"), nb::arg("stream"),
-        "n_iter trust-region iterations in place from starts x (S, 5), every start's candidates "
-        "in one launch per iteration; resumable after sampling.");
+        native_call, dev("mean"), dev("sigma"), dev("cov"), dev("factor"), dev("width"),
+        dev("path_c"), dev("path_s"), dev("best_x"), dev("best_f"), dev("gen"), dev("done"),
+        dev("flags"), dev("contact"), dev("cand"), dev("score"), dev("cand_contact"), dev("height"),
+        nb::arg("geom"), nb::arg("shape"), dev("planes"), dev("tops"), nb::arg("tile_geom"),
+        nb::arg("tile_shape"), dev("nmap"), nb::arg("ngeom"), nb::arg("nshape"), dev("clusters"),
+        dev("cl_ptr"), dev("points"), dev("supers"), dev("sup_ptr"), dev("sup_rep"), dev("dip_pos"),
+        dev("dip_mom"), dev("levels"), nb::arg("r0"), dev("fine"), dev("need"), nb::arg("n_dir"),
+        nb::arg("didt"), nb::arg("magnitude"), nb::arg("lever"), nb::arg("cap"), nb::arg("window"),
+        nb::arg("sigma_stop"), nb::arg("max_gen"), nb::arg("seed"), nb::arg("search"),
+        nb::arg("n_gen"), nb::arg("mark"), nb::arg("stream"),
+        "n_gen CMA-ES generations in place for runs (R,), each generation's candidates in one "
+        "launch; with mark, the waiting runs' candidates mark the cells they read.");
 
     m.def(
         "adjoint_records",

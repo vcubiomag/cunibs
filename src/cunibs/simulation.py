@@ -393,10 +393,11 @@ class Subject:
         its rim. Every pose it can return rests on the head, so none intersects it.
 
         The objective is linear in the field, so one adjoint solve scores every pose by
-        reciprocity, and the best is scored exactly. ``search_options`` go to
-        :func:`cunibs.placement.search.search_contact` (``max_radius_mm``, ``scan_step_mm``,
-        ``scan_angle_deg``, ``scan_tilt_deg``, ``n_starts``). Pass the result's ``pose`` to
-        :meth:`simulate` for the full field.
+        reciprocity, and the best is scored exactly. The search is several CMA-ES runs from
+        different handle headings; the result's ``search.n_agree`` counts the runs that reached
+        the returned pose's score. ``search_options`` go to
+        :func:`cunibs.placement.search.search_contact` (``max_radius_mm``, ``n_headings``,
+        ``population``). Pass the result's ``pose`` to :meth:`simulate` for the full field.
         """
         from cunibs.placement.targeted import target_coil
 

@@ -11,8 +11,9 @@ clearance of the scalp. That height depends only on where the line crosses the p
 pose, so one map of it serves the whole search. Each scalp triangle thickened by the clearance is
 three spheres, three cylinders and a slab, and the map holds the highest exit of every node's line
 from them, which is exact at the nodes. A pose's seat is then the largest map height less axial
-offset over its contact points. The points are grouped into small clusters, each bounded by the
-largest map height under it, so only the clusters that could set the seat are read point by point.
+offset over its contact points. The points are grouped into small clusters, each in an oriented box
+bounded by a plane over the map near it, so only the clusters that could set the seat are read
+point by point.
 """
 
 from __future__ import annotations
@@ -28,7 +29,13 @@ import cupy as cp
 import numpy as np
 
 from cunibs.head.geometry import _project_to_scalp
-from cunibs.solver import casing_clearance, casing_push, contact_map, contact_pose, contact_rmq
+from cunibs.solver import (
+    casing_clearance,
+    casing_push,
+    contact_map,
+    contact_pose,
+    contact_tiles,
+)
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -37,8 +44,10 @@ if TYPE_CHECKING:
 
 # Contact points are grouped into cubes this size in the coil frame, and the clusters into cubes of
 # SUPER_CELLS of them on a side.
-CLUSTER_MM = 6.0
-SUPER_CELLS = 4
+CLUSTER_MM = 4.0
+SUPER_CELLS = 3
+# The spacing of the tiles that bound the map under a cluster's box, and under a group's.
+TILE_STEP_MM = (4.0, 8.0)
 # Radius of the scalp disc whose mean normal is a press axis or a local normal: about a coil's
 # footprint, so the normal follows the head under the coil rather than the facet under its centre.
 NORMAL_RADIUS_MM = 20.0
@@ -58,42 +67,55 @@ OFF_NORMALS = 2
 class ContactClusters:
     """A coil's contact points in the coil frame (fp32 mm), grouped for bounding.
 
-    ``centers`` is ``(C, 4)``: each cluster's bounding-box centre and half-diagonal, and
-    ``extents`` ``(C, 4)`` the box's half-extents. ``ptr`` is the CSR into ``points``, each
-    cluster's point nearest the head first. Clusters are grouped into superclusters the same way:
-    ``supers`` and ``sup_extents`` ``(S, 4)``, ``sup_ptr`` the CSR into the clusters, and
-    ``sup_rep`` each supercluster's point nearest the head. ``reach_mm`` is the largest distance of
-    any point from the coil origin.
+    ``boxes`` is ``(C, 12)``: each cluster's oriented box, its centre and three half-axis vectors.
+    ``ptr`` is the CSR into ``points``, ``(M, 4)`` with the last column 0. Clusters are grouped
+    into superclusters the same way: ``supers`` ``(S, 12)``, ``sup_ptr`` the CSR into the clusters,
+    and ``sup_rep`` each supercluster's point nearest the head. ``radius_mm`` and
+    ``super_radius_mm`` are the largest half diagonals of the two kinds of box, and ``reach_mm`` the
+    largest distance of any point from the coil origin.
     """
 
-    centers: cp.ndarray
-    extents: cp.ndarray
+    boxes: cp.ndarray
     ptr: cp.ndarray
     points: cp.ndarray
     radius_mm: float
     supers: cp.ndarray
-    sup_extents: cp.ndarray
     sup_ptr: cp.ndarray
     sup_rep: cp.ndarray
     super_radius_mm: float
     reach_mm: float
 
+    @property
+    def margin_mm(self) -> float:
+        """How far past a pose's origin a map must reach for its tiles to bound every box."""
+        return self.reach_mm + self.super_radius_mm + TILE_STEP_MM[1] + 4.0 * MAP_STEP_MM
+
 
 _cluster_cache: dict[int, ContactClusters] = {}
 
 
-def _bounds(pts: np.ndarray, starts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Each group's bounding-box centre and half-extents, groups being runs of ``pts`` from
-    ``starts``."""
-    lo = np.minimum.reduceat(pts, starts, axis=0)
-    hi = np.maximum.reduceat(pts, starts, axis=0)
-    # fp32 rounding of the points and the centre must stay inside the box.
-    return 0.5 * (lo + hi), 0.5 * (hi - lo) * (1.0 + 1e-6) + 1e-4
+def _oriented_boxes(pts: np.ndarray, starts: np.ndarray) -> np.ndarray:
+    """Each group's box along its points' principal axes ``(G, 12)``: centre, then the three
+    half-axis vectors. Groups are runs of ``pts`` from ``starts``."""
+    n = np.diff(np.append(starts, len(pts)))
+    owner = np.repeat(np.arange(len(starts)), n)
+    mean = np.add.reduceat(pts, starts, axis=0) / n[:, None]
+    d = pts - mean[owner]
+    cov = np.add.reduceat(d[:, :, None] * d[:, None, :], starts, axis=0)
+    axes = np.linalg.eigh(cov)[1]
+    local = np.einsum("pi,pij->pj", d, axes[owner])
+    lo = np.minimum.reduceat(local, starts, axis=0)
+    hi = np.maximum.reduceat(local, starts, axis=0)
+    centre = mean + np.einsum("gij,gj->gi", axes, 0.5 * (lo + hi))
+    # fp32 rounding of the points and the box must stay inside it.
+    half = 0.5 * (hi - lo) * (1.0 + 1e-5) + 1e-3
+    vectors = (axes * half[:, None, :]).transpose(0, 2, 1).reshape(-1, 9)
+    return np.concatenate([centre, vectors], axis=1)
 
 
 def contact_clusters(contact_m: npt.NDArray[np.float64]) -> ContactClusters:
-    """``contact_m`` grouped into :data:`CLUSTER_MM` cubes, and those into
-    :data:`SUPER_MM` cubes, cached for as long as the array lives."""
+    """``contact_m`` grouped into :data:`CLUSTER_MM` cubes, and those into cubes of
+    :data:`SUPER_CELLS` of them, cached for as long as the array lives."""
     key = id(contact_m)
     cached = _cluster_cache.get(key)
     if cached is not None:
@@ -108,38 +130,30 @@ def contact_clusters(contact_m: npt.NDArray[np.float64]) -> ContactClusters:
     )
     pts, cell, sup = pts[order], cell[order], sup[order]
     starts = np.flatnonzero(np.concatenate([[True], (cell[1:] != cell[:-1]).any(axis=1)]))
-    ptr = np.append(starts, len(pts)).astype(np.int32)
-    centre, ext = _bounds(pts, starts)
     csup = sup[starts]
     s_starts = np.flatnonzero(np.concatenate([[True], (csup[1:] != csup[:-1]).any(axis=1)]))
-    sup_ptr = np.append(s_starts, len(starts)).astype(np.int32)
-    p_starts = starts[s_starts]
-    s_centre, s_ext = _bounds(pts, p_starts)
+    boxes, supers = _oriented_boxes(pts, starts), _oriented_boxes(pts, starts[s_starts])
     # Each supercluster's head-most point is the head-most of its clusters' first points.
     head = pts[starts, 2]
-    s_owner = np.repeat(np.arange(len(s_starts)), np.diff(sup_ptr))
+    s_owner = np.repeat(np.arange(len(s_starts)), np.diff(np.append(s_starts, len(starts))))
     best = np.full(len(s_starts), -np.inf)
     np.maximum.at(best, s_owner, head)
     rep = np.empty(len(s_starts), dtype=np.int64)
     pick = head == best[s_owner]
     rep[s_owner[pick][::-1]] = starts[pick][::-1]
-    radius = np.linalg.norm(ext, axis=1)
-    s_radius = np.linalg.norm(s_ext, axis=1)
 
-    def rows(a: np.ndarray, w: np.ndarray) -> cp.ndarray:
-        return cp.asarray(np.concatenate([a, w[:, None]], axis=1), dtype=cp.float32)
+    def radius(rows: np.ndarray) -> float:
+        return float(np.sqrt((rows[:, 3:] ** 2).sum(axis=1)).max())
 
     clusters = ContactClusters(
-        centers=rows(centre, radius),
-        extents=rows(ext, np.zeros(len(ext))),
-        ptr=cp.asarray(ptr),
-        points=cp.asarray(pts, dtype=cp.float32),
-        radius_mm=float(radius.max()),
-        supers=rows(s_centre, s_radius),
-        sup_extents=rows(s_ext, np.zeros(len(s_ext))),
-        sup_ptr=cp.asarray(sup_ptr),
-        sup_rep=cp.asarray(rep.astype(np.int32)),
-        super_radius_mm=float(s_radius.max()),
+        boxes=cp.asarray(boxes, dtype=cp.float32),
+        ptr=cp.asarray(np.append(starts, len(pts)), dtype=cp.int32),
+        points=cp.asarray(np.pad(pts, ((0, 0), (0, 1))), dtype=cp.float32),
+        radius_mm=radius(boxes),
+        supers=cp.asarray(supers, dtype=cp.float32),
+        sup_ptr=cp.asarray(np.append(s_starts, len(starts)), dtype=cp.int32),
+        sup_rep=cp.asarray(rep, dtype=cp.int32),
+        super_radius_mm=radius(supers),
         reach_mm=float(np.linalg.norm(pts, axis=1).max()),
     )
     try:
@@ -370,8 +384,11 @@ class ContactMap:
     geom: tuple[float, float, float]  # x0, y0, step
     shape: tuple[int, int]
     height: cp.ndarray  # (nx * ny,) float32
-    # The sparse table: level k is the largest height over each node's 2^k x 2^k square.
-    rmq: cp.ndarray  # (levels * nx * ny,) float32
+    # The bounds over the map's tiles, a cluster's then a group's (see the solver's SeatTiles).
+    planes: cp.ndarray  # (T, 4) float32
+    tops: cp.ndarray  # (T,) float32
+    tile_geom: tuple[float, ...]  # x0, y0, step of each
+    tile_shape: tuple[int, ...]  # nx, ny of each
     normal_geom: tuple[float, float, float]
     normal_shape: tuple[int, int]
     normals: cp.ndarray  # (nnx * nny * 3,) float32, unnormalised
@@ -395,18 +412,51 @@ class ContactMap:
         return a + t[:, 0] * (b - a)
 
 
+def _tiles(
+    height: cp.ndarray, geom: tuple[float, float, float], n: int, clusters: ContactClusters
+) -> tuple[cp.ndarray, cp.ndarray, tuple[float, ...], tuple[int, ...]]:
+    """The map's bounds over tiles wide enough for a cluster's box, then for a group's: whichever
+    tile's centre is nearest a box's, the box and the nodes its lookups read lie in the tile."""
+    x0, _, step = geom
+    sizes = []
+    for radius, tile_step in zip(
+        (clusters.radius_mm, clusters.super_radius_mm), TILE_STEP_MM, strict=True
+    ):
+        half = math.ceil((radius + 0.5 * tile_step) / step) + 1
+        arm = math.floor(-x0 / tile_step)
+        sizes.append((2 * arm + 1, half, -arm * tile_step, tile_step))
+    counts = [m * m for m, *_ in sizes]
+    planes = cp.empty((sum(counts), 4), dtype=cp.float32)
+    tops = cp.empty(sum(counts), dtype=cp.float32)
+    at = 0
+    for (m, half, t0, tile_step), count in zip(sizes, counts, strict=True):
+        contact_tiles(
+            height,
+            list(geom),
+            [n, n],
+            [t0, t0, tile_step],
+            [m, m],
+            half,
+            planes[at : at + count],
+            tops[at : at + count],
+            cp.cuda.get_current_stream().ptr,
+        )
+        at += count
+    tile_geom = tuple(v for _, _, t0, st in sizes for v in (t0, t0, st))
+    return planes, tops, tile_geom, tuple(m for m, *_ in sizes for _ in range(2))
+
+
 def build_contact_map(
     ctx: SolverContext,
     frame: PressFrame,
     clearance_mm: float,
     half_width_mm: float,
     window_mm: float | None,
-    span_mm: float,
+    clusters: ContactClusters,
 ) -> ContactMap:
     """The contact map over ``half_width_mm`` about the frame origin, with local normals over
-    ``window_mm``, and its sparse table up to squares of ``span_mm``, the widest box the seat
-    bounds read. With ``window_mm`` None the press axis is the normal everywhere, so a pose's tilt
-    is measured from the axis itself."""
+    ``window_mm``, and its bounds for ``clusters``' boxes. With ``window_mm`` None the press axis
+    is the normal everywhere, so a pose's tilt is measured from the axis itself."""
     if not (math.isfinite(clearance_mm) and clearance_mm >= 0.0):
         raise ValueError(f"clearance_mm must be non-negative and finite, got {clearance_mm!r}.")
     stream = cp.cuda.get_current_stream().ptr
@@ -424,10 +474,7 @@ def build_contact_map(
     contact_map(verts, normals, x0, y0, step, n, n, float(clearance_mm), bits, height, stream)
     del bits
 
-    levels = int(math.log2(span_mm / step + 2.0)) + 1
-    rmq = cp.empty(levels * n * n, dtype=cp.float32)
-    contact_rmq(height, x0, y0, step, n, n, rmq, stream)
-
+    planes, tops, tile_geom, tile_shape = _tiles(height, (x0, y0, step), n, clusters)
     if window_mm is None:
         return ContactMap(
             frame=frame,
@@ -435,7 +482,10 @@ def build_contact_map(
             geom=(x0, y0, step),
             shape=(n, n),
             height=height,
-            rmq=rmq,
+            planes=planes,
+            tops=tops,
+            tile_geom=tile_geom,
+            tile_shape=tile_shape,
             normal_geom=(-1.0, -1.0, 2.0),
             normal_shape=(2, 2),
             normals=cp.tile(cp.asarray([0.0, 0.0, 1.0], dtype=cp.float32), 4),
@@ -451,7 +501,10 @@ def build_contact_map(
         geom=(x0, y0, step),
         shape=(n, n),
         height=height,
-        rmq=rmq,
+        planes=planes,
+        tops=tops,
+        tile_geom=tile_geom,
+        tile_shape=tile_shape,
         normal_geom=(nx0, nx0, nstep),
         normal_shape=(nn, nn),
         normals=cp.empty(0, dtype=cp.float32),
@@ -507,6 +560,28 @@ def build_contact_map(
     return cmap
 
 
+def seat_arrays(cmap: ContactMap, clusters: ContactClusters) -> tuple:
+    """What the solver's pose kernels take of a map and a coil, in their order."""
+    return (
+        cmap.height,
+        list(cmap.geom),
+        list(cmap.shape),
+        cmap.planes,
+        cmap.tops,
+        list(cmap.tile_geom),
+        list(cmap.tile_shape),
+        cmap.normals,
+        list(cmap.normal_geom),
+        list(cmap.normal_shape),
+        clusters.boxes,
+        clusters.ptr,
+        clusters.points,
+        clusters.supers,
+        clusters.sup_ptr,
+        clusters.sup_rep,
+    )
+
+
 def contact_frames(
     cmap: ContactMap, clusters: ContactClusters, params: cp.ndarray
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
@@ -519,17 +594,7 @@ def contact_frames(
     contact_pose(
         params,
         cmap.frame.rows,
-        cmap.height,
-        list(cmap.geom),
-        *cmap.shape,
-        cmap.rmq,
-        cmap.normals,
-        list(cmap.normal_geom),
-        *cmap.normal_shape,
-        clusters.centers,
-        clusters.extents,
-        clusters.ptr,
-        clusters.points,
+        *seat_arrays(cmap, clusters),
         frames,
         seat,
         flags,

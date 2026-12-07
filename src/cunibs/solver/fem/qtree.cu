@@ -290,17 +290,18 @@ __global__ void __launch_bounds__(kEquivWarps * kWarp)
     }
 }
 
-// Interaction lists, one warp per group, as (first record, count) entries. The warp pops up to
-// 32 cells off its stack at once, a lane each, and tests them together: a far cell is summed
-// through its K equivalents, or through its points when it has no more than K of them; a near leaf
-// through its points; an internal cell that is neither pushes its children. Entries and pushes
-// are placed by lane order, so a group's list depends on its cube alone. With entries == nullptr
-// only each group's entry and source counts are written. A stack that would overflow sets
-// *overflow.
+// Interaction lists, one block per group, as (first record, count) entries. The block pops up to a
+// cell per thread off its stack at once and tests them together: a far cell is summed through its K
+// equivalents, or through its points when it has no more than K of them; a near leaf through its
+// points; an internal cell that is neither pushes its children. Entries and pushes are placed by
+// thread order, so a group's list depends on its cube alone. With entries == nullptr only each
+// group's entry and source counts are written. A stack that would overflow sets *overflow. The walk
+// is a chain of dependent steps, so a group is given a block to make them few.
 constexpr int kTraverseWarps = 4;
-constexpr int kTraverseStack = 1536;
+constexpr int kTraverseBlock = kTraverseWarps * kWarp;
+constexpr int kTraverseStack = 6144;
 
-__global__ void __launch_bounds__(kTraverseWarps * kWarp)
+__global__ void __launch_bounds__(kTraverseBlock)
     qtree_traverse_kernel(const float4* __restrict__ groups, int n_groups,
                           const float4* __restrict__ box, const int* __restrict__ pt_lo,
                           const int* __restrict__ pt_hi, const int* __restrict__ child_lo,
@@ -309,28 +310,27 @@ __global__ void __launch_bounds__(kTraverseWarps * kWarp)
                           int* __restrict__ n_entries, int* __restrict__ n_sources,
                           const int* __restrict__ entry_ptr, int2* __restrict__ entries,
                           int* __restrict__ overflow, const int* __restrict__ n_groups_dev) {
-    __shared__ int stacks[kTraverseWarps][kTraverseStack];
+    __shared__ int stack[kTraverseStack];
+    __shared__ int per_warp[kTraverseWarps][3];
     const int warp = static_cast<int>(threadIdx.x / kWarp);
     const int lane = static_cast<int>(threadIdx.x % kWarp);
-    const int g = static_cast<int>(blockIdx.x) * kTraverseWarps + warp;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int g = static_cast<int>(blockIdx.x);
     // A count the device made is read here, so the host need not wait for it.
     if (n_groups_dev != nullptr) n_groups = *n_groups_dev;
     if (g >= n_groups) return;
-    int* stack = stacks[warp];
     const float4 gb = groups[g];
     const unsigned below = (1u << lane) - 1u;
-    if (lane == 0) stack[0] = 0;
+    if (tid == 0) stack[0] = 0;
     int top = 1;
     int n = 0;
     int n_src_g = 0;
     const int e0 = entries != nullptr ? entry_ptr[g] : 0;
-    __syncwarp();
+    __syncthreads();
     while (top > 0) {
-        const int take = min(top, kWarp);
+        const int take = min(top, kTraverseBlock);
         top -= take;
-        int c = -1;
-        if (lane < take) c = stack[top + lane];
-        __syncwarp();
+        const int c = tid < take ? stack[top + tid] : -1;
         bool emit = false, push = false;
         int first = 0, count = 0, kids_lo = 0, kids = 0;
         if (c >= 0) {
@@ -355,35 +355,44 @@ __global__ void __launch_bounds__(kTraverseWarps * kWarp)
             }
         }
         const unsigned em = __ballot_sync(kFullWarp, emit);
-        if (emit && entries != nullptr) {
-            entries[e0 + n + __popc(em & below)] = make_int2(first, count);
-        }
-        n += __popc(em);
-        if (entries == nullptr) {
-            int c_sum = emit ? count : 0;
-            for (int o = kWarp / 2; o > 0; o /= 2) c_sum += __shfl_xor_sync(kFullWarp, c_sum, o);
-            n_src_g += c_sum;
-        }
-        // Children, in lane order and each cell's in order, onto the stack.
-        int offset = kids;
+        int offset = kids, c_sum = emit ? count : 0;
         for (int o = 1; o < kWarp; o *= 2) {
             const int x = __shfl_up_sync(kFullWarp, offset, o);
             if (lane >= o) offset += x;
         }
+        for (int o = kWarp / 2; o > 0; o /= 2) c_sum += __shfl_xor_sync(kFullWarp, c_sum, o);
         const int total = __shfl_sync(kFullWarp, offset, kWarp - 1);
         offset -= kids;
-        if (top + total > kTraverseStack) {
-            if (lane == 0) atomicAdd(overflow, 1);
+        if (lane == 0) {
+            per_warp[warp][0] = __popc(em);
+            per_warp[warp][1] = total;
+            per_warp[warp][2] = c_sum;
+        }
+        __syncthreads();
+        int emitted = 0, pushed = 0, at = n + __popc(em & below);
+        for (int w = 0; w < kTraverseWarps; ++w) {
+            if (w < warp) {
+                at += per_warp[w][0];
+                offset += per_warp[w][1];
+            }
+            emitted += per_warp[w][0];
+            pushed += per_warp[w][1];
+            n_src_g += per_warp[w][2];
+        }
+        if (emit && entries != nullptr) entries[e0 + at] = make_int2(first, count);
+        n += emitted;
+        if (top + pushed > kTraverseStack) {
+            if (tid == 0) atomicAdd(overflow, 1);
             break;
         }
         if (push) {
             // Pushed last-first, so that the first child comes off first.
-            for (int k = 0; k < kids; ++k) stack[top + total - 1 - (offset + k)] = kids_lo + k;
+            for (int k = 0; k < kids; ++k) stack[top + pushed - 1 - (offset + k)] = kids_lo + k;
         }
-        top += total;
-        __syncwarp();
+        top += pushed;
+        __syncthreads();
     }
-    if (entries == nullptr && lane == 0) {
+    if (entries == nullptr && tid == 0) {
         n_entries[g] = n;
         n_sources[g] = n_src_g;
     }
@@ -563,9 +572,8 @@ __global__ void __launch_bounds__(kWarpsPerBlock * kWarp)
                 for (int k = 0; k < PPL; ++k) {
                     const float dx = px[k] - sp.x, dy = py[k] - sp.y, dz = pz[k] - sp.z;
                     const float d2 = fmaf(dx, dx, fmaf(dy, dy, dz * dz));
-                    // Live points sit millimetres from every source; a dead lane's NaN is never
-                    // stored.
-                    const float inv = rsqrtf(d2);
+                    // A lattice block can reach into the head, where a node might sit on a source.
+                    const float inv = rsqrtf(fmaxf(d2, 1e-6f));
                     const float gw = inv * inv * inv;
 #pragma unroll
                     for (int t = 0; t < W; ++t) {
@@ -592,21 +600,21 @@ __global__ void __launch_bounds__(kWarpsPerBlock * kWarp)
     }
 }
 
-// out = scale * each group's slices' partials summed in slice order, a warp per group.
+// out = scale * each group's slices' partials summed in slice order, a block per group: a group's
+// slices are read one after another, so few lanes per group would wait on them.
 __global__ void qtree_reduce_kernel(const float* __restrict__ part,
                                     const std::int64_t* __restrict__ part_off,
                                     const int* __restrict__ slice_ptr,
                                     const int* __restrict__ group_lo,
                                     const int* __restrict__ group_hi, int n_groups, int w,
                                     double scale, float* __restrict__ out) {
-    const int g = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / kWarp);
-    const int lane = static_cast<int>(threadIdx.x % kWarp);
+    const int g = static_cast<int>(blockIdx.x);
     if (g >= n_groups) return;
     const std::int64_t n = static_cast<std::int64_t>(group_hi[g] - group_lo[g]) * w;
     const int ns = slice_ptr[g + 1] - slice_ptr[g];
     const float* p = part + part_off[g];
     float* o = out + static_cast<std::int64_t>(group_lo[g]) * w;
-    for (std::int64_t i = lane; i < n; i += kWarp) {
+    for (std::int64_t i = threadIdx.x; i < n; i += blockDim.x) {
         double acc = 0.0;
         for (int s = 0; s < ns; ++s) acc += static_cast<double>(p[s * n + i]);
         o[i] = static_cast<float>(scale * acc);
@@ -710,7 +718,7 @@ __global__ void __launch_bounds__(kRecordWarps * kWarp)
 // Graded lattices: level l has nx x ny x nz nodes from node offset off (lv, int64 (L, 4)) at
 // origin (x0, y0, z0) and spacing s in a map frame (lf, fp64 (L, 4)), and is cut into blocks of
 // up to G nodes a side from block offset boff (blk, int64 (L, 4): nbx, nby, nbz, boff). A block's
-// wanted nodes are one group, so a node's group, and with it its value, depends on its block
+// nodes are one group, so a node's group, and with it its value, depends on its block
 // alone, and no sort is needed to find it.
 __device__ __forceinline__ int lattice_level(std::int64_t i, const std::int64_t* t, int n_levels) {
     int l = 0;
@@ -762,8 +770,9 @@ __device__ __forceinline__ LatticeBlock lattice_block(std::int64_t b, const std:
     return o;
 }
 
-// packed[b] = (1 << 32 | wanted nodes) for a block with any, else 0; packed[n_blocks] = 0, so
-// that its exclusive sum ends in the totals of groups and nodes.
+// packed[b] = (1 << 32 | nodes) for a block with a wanted node, else 0; packed[n_blocks] = 0, so
+// that its exclusive sum ends in the totals of groups and nodes. A block is sampled whole: its
+// warp sums every source for all of them at once, and a search soon reads the rest.
 __global__ void lattice_count_kernel(const unsigned char* __restrict__ want,
                                      const std::int64_t* __restrict__ lv,
                                      const std::int64_t* __restrict__ blk, int n_levels,
@@ -777,18 +786,19 @@ __global__ void lattice_count_kernel(const unsigned char* __restrict__ want,
     }
     const LatticeBlock o = lattice_block(b, lv, blk, n_levels, G);
     const std::int64_t ny = lv[4 * o.l + 1], nz = lv[4 * o.l + 2], off = lv[4 * o.l + 3];
-    std::int64_t count = 0;
+    bool any = false;
     for (std::int64_t x = o.x0; x < o.x1; ++x)
         for (std::int64_t y = o.y0; y < o.y1; ++y)
-            for (std::int64_t z = o.z0; z < o.z1; ++z) count += want[off + (x * ny + y) * nz + z];
-    packed[b] = count ? (std::int64_t{1} << 32) | count : 0;
+            for (std::int64_t z = o.z0; z < o.z1; ++z)
+                any |= want[off + (x * ny + y) * nz + z] != 0;
+    const std::int64_t count = (o.x1 - o.x0) * (o.y1 - o.y0) * (o.z1 - o.z0);
+    packed[b] = any ? (std::int64_t{1} << 32) | count : 0;
 }
 
-// Each block with wanted nodes becomes group packed_sum[b] >> 32: its bounding sphere about the
+// Each block to sample becomes group packed_sum[b] >> 32: its bounding sphere about the
 // tree centre, and its nodes from packed_sum[b] & 0xffffffff, in block order, as lattice indices
 // and positions about the tree centre (fp32). Thread n_blocks writes the totals.
-__global__ void lattice_group_kernel(const unsigned char* __restrict__ want,
-                                     const std::int64_t* __restrict__ lv,
+__global__ void lattice_group_kernel(const std::int64_t* __restrict__ lv,
                                      const double* __restrict__ lf,
                                      const std::int64_t* __restrict__ blk, int n_levels,
                                      std::int64_t n_blocks, int G,
@@ -817,7 +827,7 @@ __global__ void lattice_group_kernel(const unsigned char* __restrict__ want,
         return origin[c] + basis[3 * c] * px + basis[3 * c + 1] * py + basis[3 * c + 2] * pz -
                center[c];
     };
-    // The block's centre, and the radius of a full block, a cube of G spacings a side.
+    // The block's centre, and the radius of a full block's nodes, G - 1 spacings a side.
     const double half = 0.5 * (G - 1);
     const double cx = lf[4 * o.l] + s * (static_cast<double>(o.x0) + half);
     const double cy = lf[4 * o.l + 1] + s * (static_cast<double>(o.y0) + half);
@@ -825,13 +835,12 @@ __global__ void lattice_group_kernel(const unsigned char* __restrict__ want,
     groups[g] = make_float4(static_cast<float>(world(cx, cy, cz, 0)),
                             static_cast<float>(world(cx, cy, cz, 1)),
                             static_cast<float>(world(cx, cy, cz, 2)),
-                            static_cast<float>(0.5 * 1.7320508075688772 * G * s));
+                            static_cast<float>(1.7320508075688772 * half * s * (1.0 + 1e-6)));
     int j = lo;
     for (std::int64_t x = o.x0; x < o.x1; ++x)
         for (std::int64_t y = o.y0; y < o.y1; ++y)
             for (std::int64_t z = o.z0; z < o.z1; ++z) {
                 const std::int64_t i = off + (x * ny + y) * nz + z;
-                if (!want[i]) continue;
                 const double px = lf[4 * o.l] + s * static_cast<double>(x);
                 const double py = lf[4 * o.l + 1] + s * static_cast<double>(y);
                 const double pz = lf[4 * o.l + 2] + s * static_cast<double>(z);
@@ -904,6 +913,68 @@ __global__ void lattice_store_kernel(const float* __restrict__ res, const int* _
         o[k] = static_cast<float>(acc);
     }
     if (d == 0) sampled[i] = 1;
+}
+
+// The cubic's weights of nodes -1, 0, 1, 2 at a fine node beside node 0: on it, or halfway to 1.
+__device__ __forceinline__ float midpoint_weight(int odd, int k) {
+    if (!odd) return k == 1 ? 1.0f : 0.0f;
+    return k == 0 || k == 3 ? -0.0625f : 0.5625f;
+}
+
+// Once the 64 nodes about a lattice cell are sampled, its eight nodes of the lattice of half the
+// spacing, a lane each, by the tensor cubic through them. The cell's far nodes are its neighbours',
+// whose stencils a marked cell's dilation takes in. Blocks are sampled whole, so the stencil's
+// corners stand for it.
+__global__ void lattice_refine_kernel(const unsigned char* __restrict__ sampled,
+                                      const std::int64_t* __restrict__ lv,
+                                      const std::int64_t* __restrict__ fine_off, int n_levels,
+                                      std::int64_t n, int nf, const float* __restrict__ q,
+                                      float* __restrict__ fine) {
+    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t i = t / 8;
+    if (i >= n) return;
+    const int l = lattice_level(i, lv, n_levels);
+    const std::int64_t nx = lv[4 * l], ny = lv[4 * l + 1], nz = lv[4 * l + 2], off = lv[4 * l + 3];
+    const std::int64_t k = i - off, cx = k / (ny * nz), cy = (k / nz) % ny, cz = k % nz;
+    if (cx < 1 || cy < 1 || cz < 1 || cx > nx - 3 || cy > ny - 3 || cz > nz - 3) return;
+    auto node = [&](std::int64_t x, std::int64_t y, std::int64_t z) {
+        return off + (x * ny + y) * nz + z;
+    };
+    for (int c = 0; c < 8; ++c) {
+        if (!sampled[node(cx - 1 + 3 * (c & 1), cy - 1 + 3 * ((c >> 1) & 1),
+                          cz - 1 + 3 * (c >> 2))]) {
+            return;
+        }
+    }
+    const int ox = static_cast<int>(t & 1), oy = static_cast<int>((t >> 1) & 1),
+              oz = static_cast<int>((t >> 2) & 1);
+    float4* o = reinterpret_cast<float4*>(
+        fine + (fine_off[l] + ((2 * cx + ox) * (2 * ny - 1) + 2 * cy + oy) * (2 * nz - 1) + 2 * cz +
+                oz) * nf);
+    if (!isnan(o[0].x)) return;
+    const int R = nf / 4;
+    float sum[12] = {};
+    for (int a = 1 - ox; a < 2 + 2 * ox; ++a) {
+        const float wa = midpoint_weight(ox, a);
+        for (int b = 1 - oy; b < 2 + 2 * oy; ++b) {
+            const float wb = wa * midpoint_weight(oy, b);
+            for (int c = 1 - oz; c < 2 + 2 * oz; ++c) {
+                const float w = wb * midpoint_weight(oz, c);
+                const float4* v = reinterpret_cast<const float4*>(q) +
+                                  node(cx + a - 1, cy + b - 1, cz + c - 1) * R;
+                for (int j = 0; j < R; ++j) {
+                    const float4 r = __ldg(v + j);
+                    sum[4 * j] = fmaf(w, r.x, sum[4 * j]);
+                    sum[4 * j + 1] = fmaf(w, r.y, sum[4 * j + 1]);
+                    sum[4 * j + 2] = fmaf(w, r.z, sum[4 * j + 2]);
+                    sum[4 * j + 3] = fmaf(w, r.w, sum[4 * j + 3]);
+                }
+            }
+        }
+    }
+    for (int j = 0; j < R; ++j) {
+        o[j] = make_float4(sum[4 * j], sum[4 * j + 1], sum[4 * j + 2], sum[4 * j + 3]);
+    }
 }
 
 constexpr std::array kTreeOrders = {4, 5};
@@ -999,7 +1070,7 @@ GroupedField grouped_field(const float4* groups, const int* group_lo, const int*
     const ScratchBuffer<int> overflow = scratch_alloc<int>(1, stream, kOrigin, "overflow");
     zero_async(overflow.get(), 1, stream, kOrigin, "overflow");
     const int k_equiv = order * order * order;
-    qtree_traverse_kernel<<<grid_for(n_bound, kTraverseWarps), kTraverseWarps * kWarp, 0, stream>>>(
+    qtree_traverse_kernel<<<static_cast<unsigned>(n_bound), kTraverseBlock, 0, stream>>>(
         groups, n_bound, reinterpret_cast<const float4*>(box), pt_lo, pt_hi, child_lo,
         child_hi, slot, theta, n_src, k_equiv, n_entries.get(), n_sources.get(), nullptr, nullptr,
         overflow.get(), totals);
@@ -1041,7 +1112,7 @@ GroupedField grouped_field(const float4* groups, const int* group_lo, const int*
     if (nn == 0) return out;
 
     const ScratchBuffer<int2> entries = scratch_alloc<int2>(total, stream, kOrigin, "entries");
-    qtree_traverse_kernel<<<grid_for(ng, kTraverseWarps), kTraverseWarps * kWarp, 0, stream>>>(
+    qtree_traverse_kernel<<<static_cast<unsigned>(ng), kTraverseBlock, 0, stream>>>(
         groups, ng, reinterpret_cast<const float4*>(box), pt_lo, pt_hi, child_lo, child_hi,
         slot, theta, n_src, k_equiv, n_entries.get(), n_sources.get(), entry_ptr.get(),
         entries.get(), overflow.get(), nullptr);
@@ -1053,7 +1124,7 @@ GroupedField grouped_field(const float4* groups, const int* group_lo, const int*
                                          pts, rec, entry_ptr.get(), entries.get(),
                                          slice_ptr.get(), part_off.get(), n_slices,
                                          partials.get());
-        qtree_reduce_kernel<<<grid_for(ng, kWarpsPerBlock), kWarpsPerBlock * kWarp, 0, stream>>>(
+        qtree_reduce_kernel<<<static_cast<unsigned>(ng), kBlock, 0, stream>>>(
             partials.get(), part_off.get(), slice_ptr.get(), group_lo, group_hi, ng, w,
             scale, out.res.get());
     });
@@ -1070,7 +1141,8 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
                                    const int* pt_lo, const int* pt_hi, const int* child_lo,
                                    const int* child_hi, const int* slot, float theta, int n_src,
                                    int order, const float* rec, int n_dir, double scale, float* q,
-                                   int nf, cudaStream_t stream) {
+                                   int nf, const std::int64_t* fine_off, float* fine,
+                                   cudaStream_t stream) {
     constexpr const char* kOrigin = "lattice_sample";
     if (n_all <= 0 || n_blocks <= 0) return 0;
     const int n_bound = static_cast<int>(n_blocks);
@@ -1107,7 +1179,7 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
         scratch_alloc<int>(n_bound + 1, stream, kOrigin, "group_hi");
     const ScratchBuffer<int> totals = scratch_alloc<int>(2, stream, kOrigin, "totals");
     lattice_group_kernel<<<grid_for(n_blocks + 1), kBlock, 0, stream>>>(
-        want.get(), lv, lf, blk, n_levels, n_blocks, group_nodes, packed_sum.get(), origin, basis,
+        lv, lf, blk, n_levels, n_blocks, group_nodes, packed_sum.get(), origin, basis,
         center, idx.get(), pts.get(), groups.get(), group_lo.get(), group_hi.get(), totals.get());
 
     const GroupedField f =
@@ -1118,6 +1190,8 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
     if (nn == 0) return 0;
     lattice_store_kernel<<<grid_for(static_cast<std::int64_t>(nn) * n_dir), kBlock, 0, stream>>>(
         f.res.get(), idx.get(), nn, n_dir, nf, basis, q, sampled);
+    launch_threads(n_all * 8, lattice_refine_kernel, stream, sampled, lv, fine_off, n_levels,
+                   n_all, nf, q, fine);
     return nn;
 }
 

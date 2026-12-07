@@ -14,78 +14,6 @@ R_MM = 90.0
 CLEARANCE_MM = 4.0
 
 
-def _icosphere(radius: float, levels: int) -> np.ndarray:
-    """Triangles ``(T, 3, 3)`` of an icosphere, outward wound."""
-    t = (1.0 + 5.0**0.5) / 2.0
-    v = np.array(
-        [
-            [-1, t, 0],
-            [1, t, 0],
-            [-1, -t, 0],
-            [1, -t, 0],
-            [0, -1, t],
-            [0, 1, t],
-            [0, -1, -t],
-            [0, 1, -t],
-            [t, 0, -1],
-            [t, 0, 1],
-            [-t, 0, -1],
-            [-t, 0, 1],
-        ],
-        dtype=np.float64,
-    )
-    f = np.array(
-        [
-            [0, 11, 5],
-            [0, 5, 1],
-            [0, 1, 7],
-            [0, 7, 10],
-            [0, 10, 11],
-            [1, 5, 9],
-            [5, 11, 4],
-            [11, 10, 2],
-            [10, 7, 6],
-            [7, 1, 8],
-            [3, 9, 4],
-            [3, 4, 2],
-            [3, 2, 6],
-            [3, 6, 8],
-            [3, 8, 9],
-            [4, 9, 5],
-            [2, 4, 11],
-            [6, 2, 10],
-            [8, 6, 7],
-            [9, 8, 1],
-        ]
-    )
-    tri = v[f]
-    for _ in range(levels):
-        a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
-        tri = np.concatenate(
-            [np.stack(x, 1) for x in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))]
-        )
-    tri = tri / np.linalg.norm(tri, axis=2, keepdims=True) * radius
-    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    flip = (n * tri.mean(1)).sum(1) < 0
-    tri[flip] = tri[flip][:, [0, 2, 1]]
-    return tri
-
-
-class _Scalp:
-    """The scalp attributes of a solver context, for geometry that reads nothing else."""
-
-    def __init__(self, tri: np.ndarray, cp) -> None:
-        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        self.skin_verts = cp.asarray(tri)
-        self.skin_tri_normals = cp.asarray(n / np.linalg.norm(n, axis=1, keepdims=True))
-
-
-@pytest.fixture(scope="module")
-def sphere(cp):
-    return _Scalp(_icosphere(R_MM, 6), cp)
-
-
 def _point_tri_dist(p: np.ndarray, tri: np.ndarray, reach: float = 10.0) -> np.ndarray:
     """Least distance from each point ``(N, 3)`` to the triangles ``(T, 3, 3)`` within ``reach``
     of the points' bounding box (farther ones cannot be the nearest for a distance under it)."""
@@ -181,7 +109,8 @@ def test_device_push_matches_the_host_solve(cp):
 def test_contact_map_is_exact_at_its_nodes(cp, sphere):
     """Each node's height is the highest point of its vertical line within the clearance of a
     scalp triangle, checked against the closed form of the thickened sphere and a brute force."""
-    from cunibs.placement.contact import PressFrame, build_contact_map
+    from cunibs import Coil
+    from cunibs.placement.contact import PressFrame, build_contact_map, contact_clusters
 
     frame = PressFrame(
         origin=np.array([0.0, 0.0, R_MM]),
@@ -189,7 +118,8 @@ def test_contact_map_is_exact_at_its_nodes(cp, sphere):
         t2=np.array([0.0, 1.0, 0.0]),
         n0=np.array([0.0, 0.0, 1.0]),
     )
-    cmap = build_contact_map(sphere, frame, CLEARANCE_MM, 40.0, 20.0, 12.0)
+    clusters = contact_clusters(Coil.load("MagStim_D70").contact_m)
+    cmap = build_contact_map(sphere, frame, CLEARANCE_MM, 40.0, 20.0, clusters)
     nx, ny = cmap.shape
     h = cp.asnumpy(cmap.height).reshape(nx, ny)
     x0, y0, step = cmap.geom
@@ -229,9 +159,9 @@ def test_seated_poses_rest_at_the_clearance(cp, sphere):
         sphere,
         frame,
         CLEARANCE_MM,
-        25.0 + clusters.reach_mm + clusters.super_radius_mm + 2.0,
+        25.0 + clusters.margin_mm,
         30.0,
-        2.0 * clusters.super_radius_mm,
+        clusters,
     )
     rng = np.random.default_rng(1)
     params = np.stack(
@@ -319,3 +249,39 @@ def test_casing_contacts_report_crossing_and_far_triangles(cp, sphere):
     assert out[0, 0] == 0.0
     assert out[0, 3] > 0.9
     assert np.isinf(out[1, 0])
+
+
+@pytest.mark.gpu
+def test_seats_match_the_highest_contact_point(cp, sphere):
+    """The seat is the maximum over every contact point, whatever clusters the bounds skip."""
+    from cunibs import Coil
+    from cunibs.placement.contact import (
+        build_contact_map,
+        contact_clusters,
+        contact_frames,
+        press_frame,
+    )
+
+    for name in ("MagStim_D70", "MagStim_DCC"):
+        clusters = contact_clusters(Coil.load(name).contact_m)
+        frame = press_frame(sphere, np.array([0.0, 0.0, R_MM]))
+        cmap = build_contact_map(
+            sphere, frame, CLEARANCE_MM, 25.0 + clusters.margin_mm, 30.0, clusters
+        )
+        rng = np.random.default_rng(2)
+        n = 24
+        params = np.column_stack(
+            [
+                rng.uniform(-20, 20, (n, 2)),
+                rng.uniform(0, 2 * np.pi, n),
+                rng.uniform(-0.3, 0.3, (n, 2)),
+            ]
+        )
+        frames, seat, flags = contact_frames(cmap, clusters, cp.asarray(params))
+        assert int(flags.max()) == 0
+        basis = cp.asarray(np.stack([frame.t1, frame.t2, frame.n0], axis=1))
+        pts = clusters.points[:, :3].astype(cp.float64)
+        for k in range(n):
+            w = pts @ (basis.T @ frames[k, :3, :3]).T
+            h = cmap.lookup(w[:, :2] + cp.asarray(params[k, :2])) - w[:, 2]
+            assert abs(float(cp.nanmax(h)) - float(seat[k])) < 1e-3

@@ -165,17 +165,107 @@ __global__ void contact_map_finish_kernel(const unsigned* __restrict__ bits, std
     if (i < n) height[i] = from_ordered_bits(bits[i]);
 }
 
-// One level of the map's sparse table: out at (i, j) is the largest height over the 2^k x 2^k
-// nodes from (i, j), from level k - 1's four squares of half the side, clipped at the lattice edge.
-__global__ void contact_rmq_kernel(const float* __restrict__ in, ContactMapGeom g, int half,
-                                   float* __restrict__ out) {
-    const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (t >= static_cast<std::int64_t>(g.nx) * g.ny) return;
-    const int i = static_cast<int>(t / g.ny), j = static_cast<int>(t % g.ny);
-    const int i2 = min(i + half, g.nx - 1), j2 = min(j + half, g.ny - 1);
-    out[t] = fmaxf(fmaxf(in[t], in[static_cast<std::int64_t>(i) * g.ny + j2]),
-                   fmaxf(in[static_cast<std::int64_t>(i2) * g.ny + j],
-                         in[static_cast<std::int64_t>(i2) * g.ny + j2]));
+// A tile of the map's bounds: over the finite nodes within half nodes of its centre, a plane
+// (height at the centre, slopes) and how far the map rises above it, and the largest height. A
+// lookup beside a node no scalp lies under takes its largest neighbour, so a tile with such a
+// node allows a step of slope more. Any plane gives a true bound; least squares gives a tight one.
+__global__ void __launch_bounds__(kBlock)
+    contact_tiles_kernel(const float* __restrict__ h, ContactMapGeom g, ContactMapGeom t, int half,
+                         float4* __restrict__ planes, float* __restrict__ tops) {
+    constexpr int kSums = 9;
+    __shared__ float part[kBlock / kWarp][kSums];
+    __shared__ float plane[3];
+    const int tile = static_cast<int>(blockIdx.x);
+    const float cx = t.x0 + t.step * static_cast<float>(tile / t.ny);
+    const float cy = t.y0 + t.step * static_cast<float>(tile % t.ny);
+    const int ci = static_cast<int>(rintf((cx - g.x0) / g.step));
+    const int cj = static_cast<int>(rintf((cy - g.y0) / g.step));
+    const int side = 2 * half + 1;
+    const int lane = static_cast<int>(threadIdx.x % kWarp);
+    const int wt = static_cast<int>(threadIdx.x / kWarp);
+    auto node = [&](int k, float& x, float& y) {
+        const int i = ci - half + k / side, j = cj - half + k % side;
+        x = g.step * static_cast<float>(k / side - half);
+        y = g.step * static_cast<float>(k % side - half);
+        return i >= 0 && j >= 0 && i < g.nx && j < g.ny
+                   ? __ldg(h + static_cast<std::int64_t>(i) * g.ny + j)
+                   : -CUDART_INF_F;
+    };
+    // Heights are summed about the centre's, so that the sums keep their slopes in fp32.
+    float x0, y0;
+    const float mid = node((side * side) / 2, x0, y0), ref = mid > -CUDART_INF_F ? mid : 0.0f;
+    float top = -CUDART_INF_F;
+    cuda::std::array<float, kSums> sum{};
+    int finite = 0;
+    for (int k = threadIdx.x; k < side * side; k += kBlock) {
+        float x, y;
+        const float v = node(k, x, y);
+        if (!(v > -CUDART_INF_F)) continue;
+        ++finite;
+        top = fmaxf(top, v);
+        const float d = v - ref;
+        const float term[kSums] = {1.0f, x, y, x * x, x * y, y * y, d, d * x, d * y};
+#pragma unroll
+        for (int c = 0; c < kSums; ++c) sum[c] += term[c];
+    }
+    for (int off = kWarp / 2; off > 0; off /= 2) {
+        top = fmaxf(top, __shfl_xor_sync(kFullWarp, top, off));
+        finite += __shfl_xor_sync(kFullWarp, finite, off);
+    }
+    warp_reduce_sum<kWarp>(sum);
+    if (lane == 0) {
+#pragma unroll
+        for (int c = 0; c < kSums; ++c) part[wt][c] = sum[c];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float q[kSums] = {};
+        for (int w = 0; w < kBlock / kWarp; ++w) {
+            for (int c = 0; c < kSums; ++c) q[c] += part[w][c];
+        }
+        // [q0 q1 q2; q1 q3 q4; q2 q4 q5] p = (q6 q7 q8), kept regular for a sliver of nodes. A
+        // rounded plane is as valid a bound as any.
+        const float reg = 1e-3f * (q[3] + q[5]) + 1e-3f;
+        const float n = fmaxf(q[0], 1.0f), mx = q[1] / n, my = q[2] / n, mv = q[6] / n;
+        const float xx = q[3] - n * mx * mx + reg, yy = q[5] - n * my * my + reg;
+        const float xy = q[4] - n * mx * my, vx = q[7] - n * mv * mx, vy = q[8] - n * mv * my;
+        const float det = xx * yy - xy * xy;
+        const float gx = (vx * yy - vy * xy) / det, gy = (vy * xx - vx * xy) / det;
+        plane[0] = ref + mv - gx * mx - gy * my;
+        plane[1] = gx;
+        plane[2] = gy;
+    }
+    __syncthreads();
+    const float m0 = plane[0], gx = plane[1], gy = plane[2];
+    float rise = -CUDART_INF_F;
+    for (int k = threadIdx.x; k < side * side; k += kBlock) {
+        float x, y;
+        const float v = node(k, x, y);
+        if (v > -CUDART_INF_F) rise = fmaxf(rise, v - (m0 + gx * x + gy * y));
+    }
+    for (int off = kWarp / 2; off > 0; off /= 2) {
+        rise = fmaxf(rise, __shfl_xor_sync(kFullWarp, rise, off));
+    }
+    if (lane == 0) {
+        part[wt][0] = rise;
+        part[wt][1] = top;
+        part[wt][2] = static_cast<float>(finite);
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    float n = 0.0f;
+    for (int w = 0; w < kBlock / kWarp; ++w) {
+        rise = fmaxf(rise, part[w][0]);
+        top = fmaxf(top, part[w][1]);
+        n += part[w][2];
+    }
+    if (n < static_cast<float>(side * side)) rise += g.step * (fabsf(gx) + fabsf(gy));
+    // A box that reaches off the map must be read, so that its points report it.
+    if (ci < half || cj < half || ci + half >= g.nx || cj + half >= g.ny) {
+        rise = top = CUDART_INF_F;
+    }
+    planes[tile] = make_float4(m0, gx, gy, rise);
+    tops[tile] = top;
 }
 
 // Lookups past the lattice: the search has no scalp there to rest on, which must never read as
@@ -184,11 +274,12 @@ constexpr int kOffMap = 1;
 // The local normal's lattice does not reach the pose's centre.
 constexpr int kOffNormals = 2;
 
-// The map's height at (x, y), bilinear between its nodes. A node no scalp lies under is -inf; a
-// lookup touching one takes the largest of the others, which only ever seats a coil higher.
+// The map's height at (x, y), bilinear between its nodes, inv its step's inverse. A node no scalp
+// lies under is -inf; a lookup touching one takes the largest of the others, which only ever seats
+// a coil higher.
 __device__ __forceinline__ float map_at(const float* __restrict__ h, const ContactMapGeom& g,
-                                        float x, float y, int& flags) {
-    const float fx = (x - g.x0) / g.step, fy = (y - g.y0) / g.step;
+                                        float inv, float x, float y, int& flags) {
+    const float fx = (x - g.x0) * inv, fy = (y - g.y0) * inv;
     const float ix = floorf(fx), iy = floorf(fy);
     if (!(ix >= 0.0f && iy >= 0.0f && ix < static_cast<float>(g.nx - 1) &&
           iy < static_cast<float>(g.ny - 1))) {
@@ -208,54 +299,41 @@ __device__ __forceinline__ float map_at(const float* __restrict__ h, const Conta
     return fmaxf(fmaxf(h00, h01), fmaxf(h10, h11));
 }
 
-// The largest map height a bilinear lookup in [x_lo, x_hi] x [y_lo, y_hi] can return: the largest
-// node over the cells the box touches, from the map's sparse table (levels of 2^k-node squares),
-// as squares of the shorter side's largest power of two tiling the box.
-__device__ __forceinline__ float range_max_at(const float* __restrict__ rmq, int levels,
-                                              const ContactMapGeom& g, float x_lo, float x_hi,
-                                              float y_lo, float y_hi, int& flags) {
-    const int i0 = static_cast<int>(floorf((x_lo - g.x0) / g.step));
-    const int i1 = static_cast<int>(floorf((x_hi - g.x0) / g.step)) + 1;
-    const int j0 = static_cast<int>(floorf((y_lo - g.y0) / g.step));
-    const int j1 = static_cast<int>(floorf((y_hi - g.y0) / g.step)) + 1;
-    if (i0 < 0 || j0 < 0 || i1 >= g.nx || j1 >= g.ny) {
-        flags |= kOffMap;
-        return -CUDART_INF_F;
+// An upper bound on (map height - axial offset) over a coil-frame oriented box, its centre and
+// three half-axis vectors packed in three float4s, placed by the axes at (u, v). The tile under the
+// centre covers the box, so the map there lies under the tile's plane plus its rise, and the plane
+// less the offset is linear over the box; the tile's largest height less the box's lowest offset
+// bounds it too. The plane's bound alone decides most boxes, so the other is read only past it.
+// floor is the largest height already reached: a bound under it is as good as any.
+__device__ __forceinline__ float box_bound(const SeatTiles& T, const float4* __restrict__ box,
+                                           float u, float v, const float (&ax)[3],
+                                           const float (&ay)[3], const float (&az)[3],
+                                           float floor) {
+    const float4 b0 = __ldg(box), b1 = __ldg(box + 1), b2 = __ldg(box + 2);
+    const float wx = fmaf(b0.x, ax[0], fmaf(b0.y, ay[0], b0.z * az[0]));
+    const float wy = fmaf(b0.x, ax[1], fmaf(b0.y, ay[1], b0.z * az[1]));
+    const float wz = fmaf(b0.x, ax[2], fmaf(b0.y, ay[2], b0.z * az[2]));
+    const float fi = rintf((u + wx - T.g.x0) * T.inv), fj = rintf((v + wy - T.g.y0) * T.inv);
+    if (!(fi >= 0.0f && fj >= 0.0f && fi < static_cast<float>(T.g.nx) &&
+          fj < static_cast<float>(T.g.ny))) {
+        return CUDART_INF_F;
     }
-    const int side = min(i1 - i0, j1 - j0) + 1;
-    const int k = min(31 - __clz(side), levels - 1);
-    const int len = 1 << k;
-    const float* t = rmq + static_cast<std::int64_t>(k) * g.nx * g.ny;
-    float m = -CUDART_INF_F;
-    for (int i = i0;; i += len) {
-        const int ia = min(i, i1 - len + 1);
-        for (int j = j0;; j += len) {
-            const int ja = min(j, j1 - len + 1);
-            m = fmaxf(m, __ldg(t + static_cast<std::int64_t>(ia) * g.ny + ja));
-            if (ja + len > j1) break;
-        }
-        if (ia + len > i1) break;
-    }
-    return m;
-}
-
-// An upper bound on (map height - axial offset) over a coil-frame box, centre c and half-extents
-// e, placed by the axes (ax, ay, az) at (u, v): the box's map-frame bounding box, whose half-widths
-// are |ax_i| e_x + |ay_i| e_y + |az_i| e_z, read through the sparse table, less its lowest offset.
-__device__ __forceinline__ float box_bound(const float* __restrict__ rmq, int levels,
-                                           const ContactMapGeom& g, float u, float v,
-                                           const float (&ax)[3], const float (&ay)[3],
-                                           const float (&az)[3], float4 c, float4 e, int& flags) {
-    float w[3], r[3];
-#pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        w[i] = fmaf(c.x, ax[i], fmaf(c.y, ay[i], c.z * az[i]));
-        // The margin covers fp32 rounding between this and the points' own placement.
-        r[i] = fmaf(fabsf(ax[i]), e.x, fmaf(fabsf(ay[i]), e.y, fabsf(az[i]) * e.z)) + 1e-3f;
-    }
-    return range_max_at(rmq, levels, g, u + w[0] - r[0], u + w[0] + r[0], v + w[1] - r[1],
-                        v + w[1] + r[1], flags) -
-           (w[2] - r[2]);
+    const int k = static_cast<int>(fi) * T.g.ny + static_cast<int>(fj);
+    const float4 p = __ldg(T.planes + k);
+    const float dx = u + wx - (T.g.x0 + fi * T.g.step), dy = v + wy - (T.g.y0 + fj * T.g.step);
+    // The box's half extent along the coil-frame vector a.
+    auto extent = [&](float a, float b, float c) {
+        return fabsf(a * b0.w + b * b1.x + c * b1.y) + fabsf(a * b1.z + b * b1.w + c * b2.x) +
+               fabsf(a * b2.y + b * b2.z + c * b2.w);
+    };
+    const float nx = fmaf(p.y, ax[0], fmaf(p.z, ax[1], -ax[2]));
+    const float ny = fmaf(p.y, ay[0], fmaf(p.z, ay[1], -ay[2]));
+    const float nz = fmaf(p.y, az[0], fmaf(p.z, az[1], -az[2]));
+    // The margin covers fp32 rounding between this and the points' own placement.
+    constexpr float kMargin = 2e-3f;
+    const float bound = fmaf(p.y, dx, fmaf(p.z, dy, p.x)) - wz + extent(nx, ny, nz) + p.w + kMargin;
+    if (!(bound > floor)) return bound;
+    return fminf(bound, __ldg(T.tops + k) - wz + extent(ax[2], ay[2], az[2]) + kMargin);
 }
 
 // The unit normal of the smoothed scalp at (x, y), from its lattice of unnormalised normals.
@@ -334,102 +412,6 @@ __device__ __forceinline__ void pose_axes(float u, float v, float theta, float t
     }
 }
 
-// One warp per pose: its axes, then its seat, the largest map height less axial offset over the
-// contact points. Each cluster of points is first bounded by the map's maximum under its box less
-// the box's lowest offset, and only clusters whose bound beats the seat so far are read point by
-// point, so the seat is the full maximum over every point.
-__global__ void __launch_bounds__(kBlock)
-    contact_pose_kernel(const double* __restrict__ params, int n_poses, ContactFrame frame,
-                        const float* __restrict__ height, ContactMapGeom g,
-                        const float* __restrict__ rmq, int rmq_levels,
-                        const float* __restrict__ nmap, ContactMapGeom ng,
-                        const float4* __restrict__ clusters, const float4* __restrict__ cl_ext,
-                        const int* __restrict__ cl_ptr,
-                        int n_clusters, const float* __restrict__ points,
-                        double* __restrict__ frames, float* __restrict__ seat,
-                        int* __restrict__ flags_out) {
-    const int pose = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / kWarp);
-    const int lane = static_cast<int>(threadIdx.x % kWarp);
-    if (pose >= n_poses) return;
-    const double* p = params + static_cast<std::int64_t>(pose) * 5;
-    const float u = static_cast<float>(p[0]), v = static_cast<float>(p[1]);
-    int flags = 0;
-    // A non-finite pose would index the lattices with garbage.
-    if (!(isfinite(p[0]) && isfinite(p[1]) && isfinite(p[2]) && isfinite(p[3]) && isfinite(p[4]))) {
-        if (lane == 0) {
-            seat[pose] = CUDART_NAN_F;
-            flags_out[pose] = kOffMap;
-            for (int k = 0; k < 16; ++k) {
-                frames[static_cast<std::int64_t>(pose) * 16 + k] = CUDART_NAN;
-            }
-        }
-        return;
-    }
-    float ax[3], ay[3], az[3];
-    pose_axes(u, v, static_cast<float>(p[2]), static_cast<float>(p[3]),
-              static_cast<float>(p[4]), nmap, ng, ax, ay, az, flags);
-
-    // A point at coil-frame c sits at R c from the origin: across the axis at (u, v) + (R c).xy
-    // and along it at (R c).z above the origin.
-    auto place = [&](float cx, float cy, float cz, float (&w)[3]) {
-#pragma unroll
-        for (int i = 0; i < 3; ++i) w[i] = fmaf(cx, ax[i], fmaf(cy, ay[i], cz * az[i]));
-    };
-    auto exact = [&](int k) {
-        float w[3];
-        place(__ldg(points + 3 * k), __ldg(points + 3 * k + 1), __ldg(points + 3 * k + 2), w);
-        return map_at(height, g, u + w[0], v + w[1], flags) - w[2];
-    };
-
-    // Each cluster's first point, the one nearest the head, bounds the seat from below.
-    float h = -CUDART_INF_F;
-    for (int k = lane; k < n_clusters; k += kWarp) h = fmaxf(h, exact(__ldg(cl_ptr + k)));
-    for (int off = kWarp / 2; off > 0; off /= 2) h = fmaxf(h, __shfl_xor_sync(kFullWarp, h, off));
-
-    for (int base = 0; base < n_clusters; base += kWarp) {
-        const int k = base + lane;
-        float bound = -CUDART_INF_F;
-        if (k < n_clusters) {
-            bound = box_bound(rmq, rmq_levels, g, u, v, ax, ay, az, __ldg(clusters + k),
-                              __ldg(cl_ext + k), flags);
-        }
-        unsigned queue = __ballot_sync(kFullWarp, bound > h);
-        while (queue != 0u) {
-            const int src = __ffs(queue) - 1;
-            queue &= queue - 1u;
-            if (__shfl_sync(kFullWarp, bound, src) <= h) continue;
-            const int c = base + src;
-            const int lo = __ldg(cl_ptr + c), hi = __ldg(cl_ptr + c + 1);
-            float best = -CUDART_INF_F;
-            for (int j = lo + 1 + lane; j < hi; j += kWarp) best = fmaxf(best, exact(j));
-            for (int off = kWarp / 2; off > 0; off /= 2) {
-                best = fmaxf(best, __shfl_xor_sync(kFullWarp, best, off));
-            }
-            h = fmaxf(h, best);
-        }
-    }
-    for (int off = kWarp / 2; off > 0; off /= 2) flags |= __shfl_xor_sync(kFullWarp, flags, off);
-    if (lane != 0) return;
-
-    seat[pose] = h;
-    flags_out[pose] = flags;
-    // Map-frame axes and origin to world: columns t1, t2, n0 and the scalp origin.
-    double* m = frames + static_cast<std::int64_t>(pose) * 16;
-    const double org[3] = {static_cast<double>(u), static_cast<double>(v),
-                           static_cast<double>(h)};
-    const float* cols[3] = {ax, ay, az};
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            const float* a = cols[c];
-            m[r * 4 + c] = frame.t1[r] * a[0] + frame.t2[r] * a[1] + frame.n0[r] * a[2];
-        }
-        m[r * 4 + 3] =
-            frame.origin[r] + frame.t1[r] * org[0] + frame.t2[r] * org[1] + frame.n0[r] * org[2];
-        m[12 + r] = 0.0;
-    }
-    m[15] = 1.0;
-}
-
 // The field lattice a dipole at lateral radius rho from the press axis reads: level l spans
 // rho < r0 (2^(l+1) - 1) at spacing step0 2^l, so the reciprocity field, which falls off away from
 // the target, is sampled finely only where it is large.
@@ -443,52 +425,43 @@ constexpr int kUnsampled = 4;
 // A pose is scored by a team of kTeamWarps warps, a whole block: a fixed split, so a pose's
 // arithmetic does not depend on how many poses are scored with it. red is the block's shared
 // scratch for the team's reductions.
-constexpr int kTeamWarps = 4;
+constexpr int kTeamWarps = 8;
 constexpr int kTeam = kTeamWarps * kWarp;
-// A refinement scores few poses at a time, each on the critical path, so it gives each a larger
-// team.
-constexpr int kRefineTeamWarps = 8;
-constexpr int kRefineTeam = kRefineTeamWarps * kWarp;
-
-// Superclusters a team can open at once; the bundled coils have at most a few hundred.
-constexpr int kMaxSupers = 1024;
 
 template <int W>
 struct TeamScratch {
     float h[W];
     int arg[W];
-    double e[W][3];
+    float e[W][3];
     int flags;
     int n_open;
-    int open[kMaxSupers];
+    int next;
+    unsigned short open[kMaxSupers];
 };
 
 // The seat of a pose with axes (ax, ay, az) at (u, v): the largest map height less axial offset
-// over the contact points. Each supercluster's head-most point bounds it from below. Each
-// supercluster is then bounded from above by the map's maximum over its footprint, and only the
-// ones that could hold a higher point are opened: their clusters are bounded the same way and only
-// the clusters that could are read point by point, each warp taking its own superclusters with its
-// own running seat. A warp's running seat never exceeds the pose's, so every cluster that holds
-// the highest point is read, and the team's maximum is exact, whatever order the superclusters
-// passed in. A hint, a point near the top for this pose such as the one that seated a pose close
-// by, tightens the first bound so fewer clusters open; the seat does not depend on it. With arg the
-// point that seats the pose is written there.
+// over the contact points. Each group's head-most point, and the n_hints points at hints, bound it
+// from below. Each group's box is then bounded from above, and only groups that could hold a higher
+// point are opened: a warp takes one, bounds the group's clusters, a lane each, and reads
+// those that could, point by point. A warp's running seat never exceeds the pose's, so every
+// cluster that holds the highest point is read and the team's maximum is exact, whatever order the
+// groups passed in. Hints, points that held up poses close by, tighten the first bound so that
+// fewer clusters open; the seat does not depend on them. With arg the point that seats the pose is
+// written there.
 template <int W>
-__device__ __forceinline__ float pose_seat(const PoseArgs& A, float u, float v,
+__device__ __forceinline__ float pose_seat(const SeatArgs& A, float u, float v,
                                            const float (&ax)[3], const float (&ay)[3],
                                            const float (&az)[3], int& flags, TeamScratch<W>& red,
-                                           int hint = -1, int* arg = nullptr) {
+                                           const int* hints = nullptr, int n_hints = 0,
+                                           int* arg = nullptr) {
     const int lane = static_cast<int>(threadIdx.x % kWarp);
     const int wt = static_cast<int>(threadIdx.x / kWarp);
-    auto place = [&](float cx, float cy, float cz, float (&w)[3]) {
-#pragma unroll
-        for (int i = 0; i < 3; ++i) w[i] = fmaf(cx, ax[i], fmaf(cy, ay[i], cz * az[i]));
-    };
     auto exact = [&](int k) {
-        float w[3];
-        place(__ldg(A.points + 3 * k), __ldg(A.points + 3 * k + 1), __ldg(A.points + 3 * k + 2),
-              w);
-        return map_at(A.height, A.g, u + w[0], v + w[1], flags) - w[2];
+        const float4 c = __ldg(A.points + k);
+        const float wx = fmaf(c.x, ax[0], fmaf(c.y, ay[0], c.z * az[0]));
+        const float wy = fmaf(c.x, ax[1], fmaf(c.y, ay[1], c.z * az[1]));
+        const float wz = fmaf(c.x, ax[2], fmaf(c.y, ay[2], c.z * az[2]));
+        return map_at(A.height, A.g, A.inv_step, u + wx, v + wy, flags) - wz;
     };
     // The highest of (value, point) pairs, the lower point on a tie.
     auto take = [](float& h, int& at, float v, int k) {
@@ -504,45 +477,62 @@ __device__ __forceinline__ float pose_seat(const PoseArgs& A, float u, float v,
             take(h, at, oh, oa);
         }
     };
+    auto team_top = [&](float& h, int& at) {
+        warp_top(h, at);
+        if (lane == 0) {
+            red.h[wt] = h;
+            red.arg[wt] = at;
+        }
+        __syncthreads();
+        for (int w = 0; w < W; ++w) take(h, at, red.h[w], red.arg[w]);
+    };
     float h = -CUDART_INF_F;
     int at = INT_MAX;
-    for (int k = threadIdx.x; k < A.n_supers; k += (W * kWarp)) {
-        const int r = __ldg(A.sup_rep + k);
-        take(h, at, exact(r), r);
+    // Hints bound the seat far better than the groups' own points, which stand in without them.
+    if (n_hints > 0 && hints[0] >= 0) {
+        for (int k = threadIdx.x; k < n_hints; k += W * kWarp) {
+            take(h, at, exact(hints[k]), hints[k]);
+        }
+    } else {
+        for (int k = threadIdx.x; k < A.n_supers; k += W * kWarp) {
+            const int r = __ldg(A.sup_rep + k);
+            take(h, at, exact(r), r);
+        }
     }
-    if (threadIdx.x == 0 && hint >= 0) take(h, at, exact(hint), hint);
-    warp_top(h, at);
-    if (lane == 0) {
-        red.h[wt] = h;
-        red.arg[wt] = at;
-    }
-    if (threadIdx.x == 0) red.n_open = 0;
-    __syncthreads();
-    for (int w = 0; w < W; ++w) take(h, at, red.h[w], red.arg[w]);
-    for (int k = threadIdx.x; k < A.n_supers; k += (W * kWarp)) {
-        const float bound = box_bound(A.rmq, A.rmq_levels, A.g, u, v, ax, ay, az,
-                                      __ldg(A.supers + k), __ldg(A.sup_ext + k), flags);
-        if (bound > h) red.open[atomicAdd(&red.n_open, 1)] = k;
+    if (threadIdx.x == 0) red.n_open = red.next = 0;
+    team_top(h, at);
+    for (int k = threadIdx.x; k < A.n_supers; k += W * kWarp) {
+        if (box_bound(A.tiles[1], A.supers + 3 * k, u, v, ax, ay, az, h) > h) {
+            red.open[atomicAdd(&red.n_open, 1)] = static_cast<unsigned short>(k);
+        }
     }
     __syncthreads();
     const int n_open = red.n_open;
-    for (int i = wt; i < n_open; i += W) {
+    // Groups differ in how many clusters they open, so warps take them as they finish.
+    for (;;) {
+        int i = lane == 0 ? atomicAdd(&red.next, 1) : 0;
+        i = __shfl_sync(kFullWarp, i, 0);
+        if (i >= n_open) break;
         const int sup = red.open[i];
         const int c_lo = __ldg(A.sup_ptr + sup), c_hi = __ldg(A.sup_ptr + sup + 1);
         for (int base = c_lo; base < c_hi; base += kWarp) {
             const int k = base + lane;
-            float bound = -CUDART_INF_F;
-            if (k < c_hi) {
-                bound = box_bound(A.rmq, A.rmq_levels, A.g, u, v, ax, ay, az,
-                                  __ldg(A.clusters + k), __ldg(A.cl_ext + k), flags);
+            const float bound = k < c_hi
+                                    ? box_bound(A.tiles[0], A.clusters + 3 * k, u, v, ax, ay, az, h)
+                                    : -CUDART_INF_F;
+            // Read here, the ranges cost the warp one wait between them rather than one each.
+            int c0 = 0, c1 = 0;
+            if (bound > h) {
+                c0 = __ldg(A.cl_ptr + k);
+                c1 = __ldg(A.cl_ptr + k + 1);
             }
             unsigned queue = __ballot_sync(kFullWarp, bound > h);
             while (queue != 0u) {
                 const int src = __ffs(queue) - 1;
                 queue &= queue - 1u;
                 if (__shfl_sync(kFullWarp, bound, src) <= h) continue;
-                const int c = base + src;
-                const int lo = __ldg(A.cl_ptr + c), hi = __ldg(A.cl_ptr + c + 1);
+                const int lo = __shfl_sync(kFullWarp, c0, src);
+                const int hi = __shfl_sync(kFullWarp, c1, src);
                 float best = -CUDART_INF_F;
                 int best_at = INT_MAX;
                 for (int j = lo + lane; j < hi; j += kWarp) take(best, best_at, exact(j), j);
@@ -552,12 +542,7 @@ __device__ __forceinline__ float pose_seat(const PoseArgs& A, float u, float v,
         }
     }
     __syncthreads();
-    if (lane == 0) {
-        red.h[wt] = h;
-        red.arg[wt] = at;
-    }
-    __syncthreads();
-    for (int w = 0; w < W; ++w) take(h, at, red.h[w], red.arg[w]);
+    team_top(h, at);
     if (arg != nullptr && threadIdx.x == 0) *arg = at;
     __syncthreads();
     return h;
@@ -569,23 +554,24 @@ __host__ __device__ constexpr int node_floats() {
     return (3 * D + 3) / 4 * 4;
 }
 
-// How a pose reads the field: only marking the corners it needs, reading with a check that each is
-// sampled (marking and flagging when one is not), or reading unchecked. Unsampled nodes hold NaN,
-// so an unchecked read of one shows in the result.
-enum class Read { Mark, Checked, Fast };
+// How a pose reads the field: marking the cells it needs, or reading them. Unsampled nodes hold
+// NaN, so a read of one shows in the result.
+enum class Read { Mark, Value };
 
-// The target functional of a seated pose, didt sum_j m_j . Q_d(s_j), dipoles over the warp's
-// lanes, Q read trilinearly from the level lattices; the warp's sum ends in every lane.
+// The target functional of a seated pose, didt sum_j m_j . Q_d(s_j), dipoles over the team's lanes,
+// Q read trilinearly from the lattices' refinements; every thread ends with the team's sum.
 template <int D, Read MODE, int W>
 __device__ __forceinline__ void pose_functional(const PoseArgs& A, float u, float v, float h,
-                                const float (&ax)[3], const float (&ay)[3], const float (&az)[3],
-                                cuda::std::array<double, D>& e, int& flags, TeamScratch<W>& red) {
+                                                const float (&ax)[3], const float (&ay)[3],
+                                                const float (&az)[3],
+                                                cuda::std::array<double, D>& e, int& flags,
+                                                TeamScratch<W>& red) {
     auto place = [&](float cx, float cy, float cz, float (&w)[3]) {
 #pragma unroll
         for (int i = 0; i < 3; ++i) w[i] = fmaf(cx, ax[i], fmaf(cy, ay[i], cz * az[i]));
     };
-    for (int d = 0; d < D; ++d) e[d] = 0.0;
-    for (int j = threadIdx.x; j < A.n_dip; j += (W * kWarp)) {
+    cuda::std::array<float, D> acc{};
+    for (int j = threadIdx.x; j < A.n_dip; j += W * kWarp) {
         float w[3];
         place(__ldg(A.dip_pos + 3 * j), __ldg(A.dip_pos + 3 * j + 1), __ldg(A.dip_pos + 3 * j + 2),
               w);
@@ -593,79 +579,60 @@ __device__ __forceinline__ void pose_functional(const PoseArgs& A, float u, floa
         const FieldLevel L = A.levels[field_level(sqrtf(fmaf(x, x, y * y)), A.r0, A.n_levels)];
         const float fx = (x - L.x0) * L.inv, fy = (y - L.y0) * L.inv, fz = (z - L.z0) * L.inv;
         const float ix = floorf(fx), iy = floorf(fy), iz = floorf(fz);
-        if (!(ix >= 0.0f && iy >= 0.0f && iz >= 0.0f && ix < static_cast<float>(L.nx - 1) &&
-              iy < static_cast<float>(L.ny - 1) && iz < static_cast<float>(L.nz - 1))) {
+        if (!(ix >= 1.0f && iy >= 1.0f && iz >= 1.0f && ix < static_cast<float>(L.nx - 2) &&
+              iy < static_cast<float>(L.ny - 2) && iz < static_cast<float>(L.nz - 2))) {
             flags |= kOffMap;
             continue;
         }
-        const std::int64_t sy = L.nz, sx = static_cast<std::int64_t>(L.ny) * L.nz;
-        const std::int64_t node = L.node_off + static_cast<std::int64_t>(ix) * sx +
-                                  static_cast<std::int64_t>(iy) * sy + static_cast<int>(iz);
-        // A cell is marked by its lowest corner alone; sampling takes the cell's other corners
-        // with it.
         if constexpr (MODE == Read::Mark) {
-            A.need[node] = 1;
-            continue;
+            A.need[L.node_off +
+                   (static_cast<std::int64_t>(ix) * L.ny + static_cast<int>(iy)) * L.nz +
+                   static_cast<int>(iz)] = 1;
         } else {
-            if constexpr (MODE == Read::Checked) {
-                bool ok = true;
-#pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    ok = ok && __ldg(A.sampled + node + ((c >> 2) & 1) * sx +
-                                     ((c >> 1) & 1) * sy + (c & 1));
-                }
-                if (!ok) {
-                    A.need[node] = 1;
-                    flags |= kUnsampled;
-                    continue;
-                }
-            }
             constexpr int NF = node_floats<D>();
-            const float tx = fx - ix, ty = fy - iy, tz = fz - iz;
+            const std::int64_t sy = 2 * L.nz - 1;
+            const std::int64_t sx = (2 * static_cast<std::int64_t>(L.ny) - 1) * sy;
+            // The refinement's cell, kept inside the lattice cell, whose nodes are the ones filled.
+            const float gx = 2.0f * (fx - ix), gy = 2.0f * (fy - iy), gz = 2.0f * (fz - iz);
+            const float kx = gx >= 1.0f ? 1.0f : 0.0f, ky = gy >= 1.0f ? 1.0f : 0.0f,
+                        kz = gz >= 1.0f ? 1.0f : 0.0f;
+            const float tx = gx - kx, ty = gy - ky, tz = gz - kz;
+            const std::int64_t node = L.fine_off + static_cast<std::int64_t>(2.0f * ix + kx) * sx +
+                                      static_cast<std::int64_t>(2.0f * iy + ky) * sy +
+                                      static_cast<int>(2.0f * iz + kz);
             float qv[3 * D] = {};
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
                 const int bx = (c >> 2) & 1, by = (c >> 1) & 1, bz = c & 1;
                 const float wgt =
                     (bx ? tx : 1.0f - tx) * (by ? ty : 1.0f - ty) * (bz ? tz : 1.0f - tz);
-                const float4* val = reinterpret_cast<const float4*>(A.q) +
-                                    (node + bx * sx + by * sy + bz) * (NF / 4);
-                float r[NF];
+                cuda::std::array<float, NF> val;
+                load_row<NF>(A.fine + (node + bx * sx + by * sy + bz) * NF, val);
 #pragma unroll
-                for (int t = 0; t < NF / 4; ++t) {
-                    const float4 x = __ldg(val + t);
-                    r[4 * t] = x.x;
-                    r[4 * t + 1] = x.y;
-                    r[4 * t + 2] = x.z;
-                    r[4 * t + 3] = x.w;
-                }
-#pragma unroll
-                for (int t = 0; t < 3 * D; ++t) qv[t] = fmaf(wgt, r[t], qv[t]);
+                for (int i = 0; i < 3 * D; ++i) qv[i] = fmaf(wgt, val[i], qv[i]);
             }
             float m[3];
             place(__ldg(A.dip_mom + 3 * j), __ldg(A.dip_mom + 3 * j + 1),
                   __ldg(A.dip_mom + 3 * j + 2), m);
 #pragma unroll
             for (int d = 0; d < D; ++d) {
-                e[d] += static_cast<double>(m[0] * qv[3 * d] + m[1] * qv[3 * d + 1] +
-                                            m[2] * qv[3 * d + 2]);
+                acc[d] += m[0] * qv[3 * d] + m[1] * qv[3 * d + 1] + m[2] * qv[3 * d + 2];
             }
         }
     }
-    // The team's sum, in a fixed order: each warp's by shuffles, then the warps' in order. Every
-    // thread ends with it.
-    if constexpr (MODE != Read::Mark) {
+    // The team's sum, in a fixed order: each warp's by shuffles, then the warps' in order.
+    if constexpr (MODE == Read::Value) {
         const int lane = static_cast<int>(threadIdx.x % kWarp);
         const int wt = static_cast<int>(threadIdx.x / kWarp);
-        for (int d = 0; d < D; ++d) {
-            double x = e[d];
-            for (int off = kWarp / 2; off > 0; off /= 2) x += __shfl_xor_sync(kFullWarp, x, off);
-            if (lane == 0) red.e[wt][d] = x;
+        warp_reduce_sum<kWarp>(acc);
+        if (lane == 0) {
+#pragma unroll
+            for (int d = 0; d < D; ++d) red.e[wt][d] = acc[d];
         }
         __syncthreads();
         for (int d = 0; d < D; ++d) {
             double x = 0.0;
-            for (int w = 0; w < W; ++w) x += red.e[w][d];
+            for (int w = 0; w < W; ++w) x += static_cast<double>(red.e[w][d]);
             e[d] = A.didt * x;
         }
         __syncthreads();
@@ -694,11 +661,54 @@ __device__ __forceinline__ double objective_of(const cuda::std::array<double, D>
     return sqrt(s);
 }
 
+// One team per pose: its seat and its world frame.
+__global__ void __launch_bounds__(kTeam, 6)
+    contact_pose_kernel(const double* __restrict__ params, ContactFrame frame, SeatArgs A,
+                        double* __restrict__ frames, float* __restrict__ seat,
+                        int* __restrict__ flags_out) {
+    __shared__ TeamScratch<kTeamWarps> red;
+    const int pose = static_cast<int>(blockIdx.x);
+    const double* p = params + static_cast<std::int64_t>(pose) * 5;
+    double* m = frames + static_cast<std::int64_t>(pose) * 16;
+    // A non-finite pose would index the lattices with garbage.
+    if (!(isfinite(p[0]) && isfinite(p[1]) && isfinite(p[2]) && isfinite(p[3]) && isfinite(p[4]))) {
+        if (threadIdx.x == 0) {
+            seat[pose] = CUDART_NAN_F;
+            flags_out[pose] = kOffMap;
+            for (int k = 0; k < 16; ++k) m[k] = CUDART_NAN;
+        }
+        return;
+    }
+    const float u = static_cast<float>(p[0]), v = static_cast<float>(p[1]);
+    int flags = 0;
+    float ax[3], ay[3], az[3];
+    pose_axes(u, v, static_cast<float>(p[2]), static_cast<float>(p[3]), static_cast<float>(p[4]),
+              A.nmap, A.ng, ax, ay, az, flags);
+    const float h = pose_seat(A, u, v, ax, ay, az, flags, red);
+    flags = team_flags(flags, red);
+    if (threadIdx.x != 0) return;
+    seat[pose] = h;
+    flags_out[pose] = flags;
+    // Map-frame axes and origin to world: columns t1, t2, n0 and the scalp origin.
+    const double org[3] = {static_cast<double>(u), static_cast<double>(v), static_cast<double>(h)};
+    const float* cols[3] = {ax, ay, az};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            const float* a = cols[c];
+            m[r * 4 + c] = frame.t1[r] * a[0] + frame.t2[r] * a[1] + frame.n0[r] * a[2];
+        }
+        m[r * 4 + 3] =
+            frame.origin[r] + frame.t1[r] * org[0] + frame.t2[r] * org[1] + frame.n0[r] * org[2];
+        m[12 + r] = 0.0;
+    }
+    m[15] = 1.0;
+}
+
 // One team per pose: seat, then the functional, or with Read::Mark only the corners it needs.
 // With seat_in, the seats a previous pass found for the same poses are taken as they are.
 template <int D, Read MODE>
-__global__ void __launch_bounds__(kTeam, 4)
-    contact_evaluate_kernel(const double* __restrict__ params, int n_poses, PoseArgs A,
+__global__ void __launch_bounds__(kTeam, 6)
+    contact_evaluate_kernel(const double* __restrict__ params, PoseArgs A,
                             const float* __restrict__ seat_in, double* __restrict__ out,
                             float* __restrict__ seat, int* __restrict__ flags_out) {
     __shared__ TeamScratch<kTeamWarps> red;
@@ -714,7 +724,7 @@ __global__ void __launch_bounds__(kTeam, 4)
     pose_functional<D, MODE, kTeamWarps>(A, u, v, h, ax, ay, az, e, flags, red);
     flags = team_flags(flags, red);
     if (threadIdx.x == 0) {
-        if constexpr (MODE != Read::Mark) {
+        if constexpr (MODE == Read::Value) {
 #pragma unroll
             for (int d = 0; d < D; ++d) out[static_cast<std::int64_t>(pose) * D + d] = e[d];
         }
@@ -723,208 +733,277 @@ __global__ void __launch_bounds__(kTeam, 4)
     }
 }
 
-// A trust-region search per start, kRefineWarps candidates per iteration. Every iteration candidate
-// w scores the start's centre moved by stencil[w] steps (the centre, +-1 along each axis and the
-// (+,+) and (-,-) diagonal of each pair of axes), and the last warp the maximum of the quadratic
-// fitted to the previous stencil. fit (21, kStencil) maps stencil scores to the quadratic's
-// coefficients: constant, gradient, then the upper triangle of the Hessian (diagonal halved).
-// The start moves to the best point scored when it gains more than `gain` relative, and then grows
-// its steps if the model's point won at the trust region's edge, or sets them to twice the model's
-// move inside it; otherwise it halves them. It stops when the lateral step falls below tol times
-// its first value, or after max_iter. A pose that reads an unsampled cell marks it and ends the
-// search with flag 4, leaving the state to resume from once it is sampled.
-constexpr int kRefineWarps = 32;
-constexpr int kStencil = 31;
-constexpr int kCoef = 21;
+// An evolution search per run: CMA-ES (Hansen and Ostermeier 2001) over the five pose parameters,
+// lam candidates per generation. The objective is the least of many smooth functions, one per
+// contact point that can carry the coil, so its maxima are corners where several meet and a
+// gradient there describes one of them only. CMA-ES ranks its candidates, so it needs no slope,
+// and it fits its covariance to the ridges the corners lie on.
+//
+// A run searches in mm: the coil's hotspot across the press axis, then the handle angle and the two
+// tilts times a lever, so that a unit step in any coordinate moves the coil's dipoles about 1 mm.
 
-__device__ __forceinline__ void stencil_offset(int w, double (&o)[5]) {
-    for (int k = 0; k < 5; ++k) o[k] = 0.0;
-    if (w == 0) return;
-    if (w <= 10) {
-        o[(w - 1) / 2] = (w % 2) ? 1.0 : -1.0;
-        return;
-    }
-    // Pairs (i, j), i < j, in order; two diagonals each.
-    int q = (w - 11) / 2, i = 0;
-    while (q >= 4 - i) {
-        q -= 4 - i;
-        ++i;
-    }
-    const int j = i + 1 + q;
-    const double sgn = (w % 2) ? 1.0 : -1.0;
-    o[i] = sgn;
-    o[j] = sgn;
-}
-
-// The maximiser of g.x + x' H x / 2 when H is negative definite, clipped to the unit box, else
-// zero. A Cholesky of -H in place.
-__device__ void model_step(const double (&g)[5], double (&h)[5][5], double (&x)[5]) {
-    double l[5][5] = {};
-    for (int i = 0; i < 5; ++i) {
-        for (int j = 0; j <= i; ++j) {
-            double s = -h[i][j];
-            for (int k = 0; k < j; ++k) s -= l[i][k] * l[j][k];
-            if (i == j) {
-                if (!(s > 0.0)) {
-                    for (int k = 0; k < 5; ++k) x[k] = 0.0;
-                    return;
-                }
-                l[i][i] = sqrt(s);
-            } else {
-                l[i][j] = s / l[j][j];
-            }
-        }
-    }
-    // -H x = g: L L' x = g.
-    double y[5];
-    for (int i = 0; i < 5; ++i) {
-        double s = g[i];
-        for (int k = 0; k < i; ++k) s -= l[i][k] * y[k];
-        y[i] = s / l[i][i];
-    }
-    for (int i = 4; i >= 0; --i) {
-        double s = y[i];
-        for (int k = i + 1; k < 5; ++k) s -= l[k][i] * x[k];
-        x[i] = fmin(1.0, fmax(-1.0, s / l[i][i]));
+// Philox 4x32-10 (Salmon et al. 2011): a candidate's draw is a function of its run, generation
+// and index alone, so a search repeats bit for bit whatever runs with it. CCCL's own engine is not
+// yet public in the oldest release the build accepts.
+__device__ __forceinline__ void philox(unsigned (&c)[4], unsigned k0, unsigned k1) {
+    for (int r = 0; r < 10; ++r) {
+        const unsigned long long p0 = 0xD2511F53ull * c[0], p1 = 0xCD9E8D57ull * c[2];
+        const unsigned n0 = static_cast<unsigned>(p1 >> 32) ^ c[1] ^ k0;
+        const unsigned n2 = static_cast<unsigned>(p0 >> 32) ^ c[3] ^ k1;
+        c[1] = static_cast<unsigned>(p1);
+        c[3] = static_cast<unsigned>(p0);
+        c[0] = n0;
+        c[2] = n2;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
     }
 }
 
-// The search's state per start lives in global memory: centre x, objective fx, steps, model
-// step, iteration count, a done flag, and each iteration's candidates and scores.
-struct RefineState {
-    double* x;
-    double* fx;
-    double* step;
-    double* model;
-    int* iters;
+// Two standard normals from two words (Box and Muller).
+__device__ __forceinline__ void normal_pair(unsigned a, unsigned b, float& z0, float& z1) {
+    const float r = sqrtf(-2.0f * logf((static_cast<float>(a) + 0.5f) * 0x1p-32f));
+    float s, c;
+    sincospif((static_cast<float>(b) + 0.5f) * 0x1p-31f, &s, &c);
+    z0 = r * c;
+    z1 = r * s;
+}
+
+constexpr int kDim = 5;
+// The weighted mean step and the upper triangle of the weighted outer products.
+constexpr int kMoments = kDim + kDim * (kDim + 1) / 2;
+constexpr int kEvolveBlock = 128;
+
+// A run's distribution (mean, step size sigma, covariance and its lower Cholesky factor, and its
+// width, the largest standard deviation of a coordinate), its evolution paths, the best point it
+// has scored, the points that seated the last generation's best candidates (-1 before the first),
+// and each generation's candidates and scores.
+struct EvolveState {
+    float* mean;
+    float* sigma;
+    float* cov;
+    float* factor;
+    float* width;
+    float* path_c;
+    float* path_s;
+    float* best_x;
+    double* best_f;
+    int* gen;
     int* done;
     int* flags;
-    double* cand;
-    double* score;
-    // The point that seated each start's pose and each candidate, -1 before the first.
     int* contact;
+    float* cand;
+    double* score;
     int* cand_contact;
 };
 
-// The update a start makes from its scored stencil and the quadratic's coefficients: move to the
-// best score if it gains, and grow or shrink the trust region. One thread.
-__device__ __noinline__ void refine_update(const RefineState& S, int start,
-                                           const double* __restrict__ step0,
-                                           const double (&coef)[kCoef], double tol, double gain,
-                                           int max_iter) {
-    double* x = S.x + start * 5;
-    double* st = S.step + start * 5;
-    double* md = S.model + start * 5;
-    const double* f = S.score + start * kRefineWarps;
-    const double* cand = S.cand + start * kRefineWarps * 5;
-    if (S.flags[start]) {
-        S.done[start] = 1;
+struct EvolveConsts {
+    int lam;
+    int mu;
+    float sum_w;
+    float mu_eff;
+    float c_c;
+    float c_s;
+    float log_keep_s;
+    float c_1;
+    float c_mu;
+    float damps;
+    float chi;
+    float sigma_stop;
+    int max_gen;
+    unsigned seed;
+    unsigned search;
+    float lever;
+    float window;
+    float hx;
+    float hy;
+    float cap;
+};
+
+// One team per candidate: block b draws candidate b % lam of run b / lam from the run's
+// distribution, pulls it back into the window and under the tilt cap, and scores it. The field is
+// read unchecked: an unsampled node holds NaN, so a NaN score flags the run, which then waits.
+// With Read::Mark the waiting runs' candidates mark the cells they read and nothing is scored.
+template <int D, Read MODE>
+__global__ void __launch_bounds__(kTeam, 6)
+    evolve_score_kernel(EvolveState S, EvolveConsts K, PoseArgs A, bool magnitude) {
+    __shared__ TeamScratch<kTeamWarps> red;
+    __shared__ float pose[kDim];
+    const int run = static_cast<int>(blockIdx.x) / K.lam;
+    const int k = static_cast<int>(blockIdx.x) % K.lam;
+    const bool waiting = (S.flags[run] & kUnsampled) != 0;
+    if (S.done[run] || waiting != (MODE == Read::Mark)) return;
+    if (threadIdx.x == 0) {
+        float z[6];
+        for (int j = 0; j < 3; ++j) {
+            unsigned c[4] = {static_cast<unsigned>(run), static_cast<unsigned>(S.gen[run]),
+                             static_cast<unsigned>(k), static_cast<unsigned>(j)};
+            philox(c, K.seed, K.search);
+            normal_pair(c[0], c[1], z[2 * j], z[2 * j + 1]);
+        }
+        const float* l = S.factor + run * (kDim * kDim);
+        const float sigma = S.sigma[run];
+        float q[kDim];
+        for (int i = 0; i < kDim; ++i) {
+            float t = 0.0f;
+            for (int j = 0; j <= i; ++j) t += l[i * kDim + j] * z[j];
+            q[i] = S.mean[run * kDim + i] + sigma * t;
+        }
+        const float rho = sqrtf(q[0] * q[0] + q[1] * q[1]);
+        if (rho > K.window) {
+            q[0] *= K.window / rho;
+            q[1] *= K.window / rho;
+        }
+        const float tilt = sqrtf(q[3] * q[3] + q[4] * q[4]) / K.lever;
+        if (tilt > K.cap) {
+            q[3] *= K.cap / tilt;
+            q[4] *= K.cap / tilt;
+        }
+        const float theta = q[2] / K.lever;
+        float sh, ch;
+        sincospif(theta * kInvPi, &sh, &ch);
+        pose[0] = q[0] - (ch * K.hx - sh * K.hy);
+        pose[1] = q[1] - (sh * K.hx + ch * K.hy);
+        pose[2] = theta;
+        pose[3] = q[3] / K.lever;
+        pose[4] = q[4] / K.lever;
+        if constexpr (MODE == Read::Value) {
+            for (int i = 0; i < kDim; ++i) {
+                S.cand[static_cast<std::int64_t>(blockIdx.x) * kDim + i] = q[i];
+            }
+        }
+    }
+    __syncthreads();
+    const float u = pose[0], v = pose[1];
+    int flags = 0;
+    float ax[3], ay[3], az[3];
+    pose_axes(u, v, pose[2], pose[3], pose[4], A.nmap, A.ng, ax, ay, az, flags);
+    const float h = pose_seat(A, u, v, ax, ay, az, flags, red, S.contact + run * kHints, kHints,
+                              MODE == Read::Mark ? nullptr : S.cand_contact + blockIdx.x);
+    cuda::std::array<double, D> e;
+    pose_functional<D, MODE, kTeamWarps>(A, u, v, h, ax, ay, az, e, flags, red);
+    flags = team_flags(flags, red);
+    if constexpr (MODE == Read::Value) {
+        if (threadIdx.x == 0) {
+            const double f = objective_of<D>(e, magnitude);
+            if (isnan(f)) flags |= kUnsampled;
+            S.score[blockIdx.x] = flags ? -CUDART_INF : f;
+            if (flags) atomicOr(S.flags + run, flags);
+        }
+    }
+}
+
+// One block per run: its threads rank the generation's scores and sum the best half's weighted
+// steps and outer products, added in a fixed order, and thread 0 moves the distribution. The
+// step-size path takes the mean step through the inverse of the covariance's Cholesky factor
+// (Krause et al. 2016), so no eigenvectors are needed. A run whose generation read an unsampled
+// node is left as it was, to be scored again. A run is done when its width falls below sigma_stop,
+// or after max_gen generations.
+__global__ void __launch_bounds__(kEvolveBlock)
+    evolve_update_kernel(EvolveState S, EvolveConsts K) {
+    __shared__ float part[kEvolveBlock / kWarp][kMoments];
+    __shared__ int top;
+    const int run = static_cast<int>(blockIdx.x);
+    if (S.done[run]) return;
+    if (S.flags[run]) {
+        // Anything but an unsampled node is a fault the search cannot resume from.
+        if (threadIdx.x == 0 && (S.flags[run] & ~kUnsampled)) S.done[run] = 1;
         return;
     }
-    double g[5], hm[5][5], m[5];
-    for (int k = 0; k < 5; ++k) g[k] = coef[1 + k];
-    int at = 6;
-    for (int i = 0; i < 5; ++i) {
-        for (int j = i; j < 5; ++j) hm[i][j] = hm[j][i] = coef[at++];
-    }
-    model_step(g, hm, m);
-    int best = 0;
-    for (int w = 1; w < kRefineWarps; ++w) {
-        if (f[w] > f[best]) best = w;
-    }
-    // A candidate's contact is near the top for the next stencil's, which sit within a step of it.
-    const int* cc = S.cand_contact + start * kRefineWarps;
-    S.contact[start] = cc[0];
-    if (f[best] > S.fx[start] * (1.0 + gain)) {
-        S.contact[start] = cc[best];
-        double reach = 0.0;
-        for (int k = 0; k < 5; ++k) {
-            const double moved = cand[best * 5 + k] - x[k];
-            reach = fmax(reach, fabs(moved / st[k]));
-            m[k] = fmin(1.0, fmax(-1.0, m[k] - moved / st[k]));
-            x[k] = cand[best * 5 + k];
+    const double* score = S.score + static_cast<std::int64_t>(run) * K.lam;
+    const float* cand = S.cand + static_cast<std::int64_t>(run) * K.lam * kDim;
+    float* mean = S.mean + run * kDim;
+    const float sigma = S.sigma[run], inv_sigma = 1.0f / sigma;
+    cuda::std::array<float, kMoments> acc{};
+    for (int k = threadIdx.x; k < K.lam; k += kEvolveBlock) {
+        const double s = score[k];
+        int rank = 0;
+        for (int j = 0; j < K.lam; ++j) {
+            const double t = score[j];
+            rank += (t > s || (t == s && j < k)) ? 1 : 0;
         }
-        S.fx[start] = f[best];
-        if (best == kStencil) {
-            const double grow = reach > 0.99 ? 2.0 : fmax(0.25, 2.0 * reach);
-            for (int k = 0; k < 5; ++k) st[k] = fmin(st[k] * grow, 4.0 * step0[k]);
+        if (rank == 0) top = k;
+        if (rank < kHints) {
+            S.contact[run * kHints + rank] =
+                S.cand_contact[static_cast<std::int64_t>(run) * K.lam + k];
         }
-    } else {
-        for (int k = 0; k < 5; ++k) st[k] *= 0.5;
-    }
-    for (int k = 0; k < 5; ++k) md[k] = m[k];
-    const int it = ++S.iters[start];
-    S.done[start] = (st[0] < tol * step0[0] || it >= max_iter) ? 1 : 0;
-}
-
-// One trust-region iteration's scoring for every live start: block b scores candidate
-// b % kRefineWarps of start b / kRefineWarps. Ordinary launches, so any number of starts run at
-// once; refine_update_kernel then moves each start.
-template <int D>
-__global__ void __launch_bounds__(kRefineTeam)
-    refine_score_kernel(RefineState S, const double* __restrict__ step0, PoseArgs A,
-                        bool magnitude, double cap, double window, double hx, double hy) {
-    __shared__ TeamScratch<kRefineTeamWarps> red;
-    const int start = static_cast<int>(blockIdx.x) / kRefineWarps;
-    const int w = static_cast<int>(blockIdx.x) % kRefineWarps;
-    if (S.done[start]) return;
-    double c[5];
-    double o[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
-    if (w < kStencil) {
-        stencil_offset(w, o);
-    } else {
-        for (int k = 0; k < 5; ++k) o[k] = S.model[start * 5 + k];
-    }
-    for (int k = 0; k < 5; ++k) c[k] = S.x[start * 5 + k] + o[k] * S.step[start * 5 + k];
-    // The search keeps the coil's hotspot (hx, hy), turned by the handle angle, in its window and
-    // the tilt under its cap: a candidate past either is pulled back onto it.
-    const double ch = cos(c[2]), sh = sin(c[2]);
-    const double ox = ch * hx - sh * hy, oy = sh * hx + ch * hy;
-    const double px = c[0] + ox, py = c[1] + oy;
-    const double rho = sqrt(px * px + py * py);
-    if (rho > window) {
-        c[0] = px * (window / rho) - ox;
-        c[1] = py * (window / rho) - oy;
-    }
-    const double tilt = sqrt(c[3] * c[3] + c[4] * c[4]);
-    if (tilt > cap) {
-        c[3] *= cap / tilt;
-        c[4] *= cap / tilt;
-    }
-    int flags = 0;
-    const float u = static_cast<float>(c[0]), v = static_cast<float>(c[1]);
-    float ax[3], ay[3], az[3];
-    pose_axes(u, v, static_cast<float>(c[2]), static_cast<float>(c[3]),
-              static_cast<float>(c[4]), A.nmap, A.ng, ax, ay, az, flags);
-    const float h = pose_seat(A, u, v, ax, ay, az, flags, red, S.contact[start],
-                              S.cand_contact + start * kRefineWarps + w);
-    cuda::std::array<double, D> e;
-    pose_functional<D, Read::Checked, kRefineTeamWarps>(A, u, v, h, ax, ay, az, e, flags, red);
-    flags = team_flags(flags, red);
-    if (threadIdx.x == 0) {
-        S.score[start * kRefineWarps + w] = flags ? -CUDART_INF : objective_of<D>(e, magnitude);
-        for (int k = 0; k < 5; ++k) S.cand[(start * kRefineWarps + w) * 5 + k] = c[k];
-        if (flags) atomicOr(S.flags + start, flags);
-    }
-}
-
-// A warp per start: each lane fits one of the quadratic's coefficients, summed in stencil order,
-// and lane 0 moves the start.
-__global__ void refine_update_kernel(RefineState S, int n_starts, const double* __restrict__ step0,
-                                     const double* __restrict__ fit, double tol, double gain,
-                                     int max_iter) {
-    const int start = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) / kWarp);
-    const int lane = static_cast<int>(threadIdx.x % kWarp);
-    if (start >= n_starts || S.done[start]) return;
-    const double* f = S.score + start * kRefineWarps;
-    double mine = 0.0;
-    if (lane < kCoef) {
-        for (int w = 0; w < kStencil; ++w) mine += fit[lane * kStencil + w] * f[w];
-    }
-    double coef[kCoef];
+        if (rank >= K.mu) continue;
+        const float w =
+            logf((static_cast<float>(K.mu) + 0.5f) / (static_cast<float>(rank) + 1.0f)) / K.sum_w;
+        float y[kDim];
+        for (int i = 0; i < kDim; ++i) y[i] = (cand[k * kDim + i] - mean[i]) * inv_sigma;
+        int at = kDim;
 #pragma unroll
-    for (int r = 0; r < kCoef; ++r) coef[r] = __shfl_sync(kFullWarp, mine, r);
-    if (lane == 0) refine_update(S, start, step0, coef, tol, gain, max_iter);
+        for (int i = 0; i < kDim; ++i) {
+            acc[i] += w * y[i];
+#pragma unroll
+            for (int j = i; j < kDim; ++j) acc[at++] += w * y[i] * y[j];
+        }
+    }
+    warp_reduce_sum<kWarp>(acc);
+    if (threadIdx.x % kWarp == 0) {
+#pragma unroll
+        for (int t = 0; t < kMoments; ++t) part[threadIdx.x / kWarp][t] = acc[t];
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    float sum[kMoments] = {};
+    for (int w = 0; w < kEvolveBlock / kWarp; ++w) {
+        for (int t = 0; t < kMoments; ++t) sum[t] += part[w][t];
+    }
+    if (score[top] > S.best_f[run]) {
+        S.best_f[run] = score[top];
+        for (int i = 0; i < kDim; ++i) S.best_x[run * kDim + i] = cand[top * kDim + i];
+    }
+
+    float* l = S.factor + run * (kDim * kDim);
+    float* cov = S.cov + run * (kDim * kDim);
+    float* pc = S.path_c + run * kDim;
+    float* ps = S.path_s + run * kDim;
+    const int gen = S.gen[run];
+    // The mean step through the factor's inverse, by forward substitution.
+    float white[kDim];
+    float norm2 = 0.0f;
+    for (int i = 0; i < kDim; ++i) {
+        float t = sum[i];
+        for (int j = 0; j < i; ++j) t -= l[i * kDim + j] * white[j];
+        white[i] = t / l[i * kDim + i];
+        ps[i] = (1.0f - K.c_s) * ps[i] + sqrtf(K.c_s * (2.0f - K.c_s) * K.mu_eff) * white[i];
+        norm2 += ps[i] * ps[i];
+    }
+    const float norm = sqrtf(norm2);
+    const float faded = expf(2.0f * static_cast<float>(gen + 1) * K.log_keep_s);
+    const bool grow = norm / sqrtf(1.0f - faded) / K.chi < 1.4f + 2.0f / (kDim + 1.0f);
+    for (int i = 0; i < kDim; ++i) {
+        pc[i] = (1.0f - K.c_c) * pc[i] +
+                (grow ? sqrtf(K.c_c * (2.0f - K.c_c) * K.mu_eff) : 0.0f) * sum[i];
+    }
+    const float keep = 1.0f - K.c_1 - K.c_mu + (grow ? 0.0f : K.c_1 * K.c_c * (2.0f - K.c_c));
+    int at = kDim;
+    float widest = 0.0f;
+    for (int i = 0; i < kDim; ++i) {
+        for (int j = i; j < kDim; ++j) {
+            const float c = keep * cov[i * kDim + j] + K.c_1 * pc[i] * pc[j] + K.c_mu * sum[at++];
+            cov[i * kDim + j] = cov[j * kDim + i] = c;
+        }
+        widest = fmaxf(widest, cov[i * kDim + i]);
+        mean[i] += sigma * sum[i];
+    }
+    for (int i = 0; i < kDim; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            float t = cov[i * kDim + j];
+            for (int k = 0; k < j; ++k) t -= l[i * kDim + k] * l[j * kDim + k];
+            // A pivot lost to rounding keeps the factor finite; the covariance's own update
+            // restores it.
+            l[i * kDim + j] = i == j ? sqrtf(fmaxf(t, 1e-10f * widest)) : t / l[j * kDim + j];
+        }
+    }
+    const float next = sigma * expf((K.c_s / K.damps) * (norm / K.chi - 1.0f));
+    const float width = next * sqrtf(widest);
+    S.sigma[run] = next;
+    S.width[run] = width;
+    S.gen[run] = gen + 1;
+    // A distribution that is no longer finite has nothing left to draw.
+    S.done[run] = (!(width >= K.sigma_stop) || gen + 1 >= K.max_gen) ? 1 : 0;
 }
 
 constexpr std::array kFieldDirections = {1, 3};
@@ -942,64 +1021,89 @@ void launch_contact_map(const float* verts, const float* normals, int n_tri,
     launch_threads(n, contact_map_finish_kernel, stream, bits, n, height);
 }
 
-void launch_contact_rmq(const float* height, const ContactMapGeom& g, int levels, float* out,
-                        cudaStream_t stream) {
-    const std::int64_t n = static_cast<std::int64_t>(g.nx) * g.ny;
-    check_cuda(cudaMemcpyAsync(out, height, n * sizeof(float), cudaMemcpyDeviceToDevice, stream),
-               "contact_rmq", "copy");
-    for (int k = 1; k < levels; ++k) {
-        launch_threads(n, contact_rmq_kernel, stream, out + (k - 1) * n, g, 1 << (k - 1),
-                       out + k * n);
-    }
+void launch_contact_tiles(const float* height, const ContactMapGeom& g, const ContactMapGeom& t,
+                          int half, float* planes, float* tops, cudaStream_t stream) {
+    launch_threads(static_cast<std::int64_t>(t.nx) * t.ny * kBlock, contact_tiles_kernel, stream,
+                   height, g, t, half, reinterpret_cast<float4*>(planes), tops);
 }
 
 void launch_contact_pose(const double* params, int n_poses, const ContactFrame& frame,
-                         const float* height, const ContactMapGeom& g, const float* rmq,
-                         int rmq_levels, const float* nmap, const ContactMapGeom& ng,
-                         const float* clusters, const float* cl_ext, const int* cl_ptr,
-                         int n_clusters, const float* points, double* frames, float* seat,
-                         int* flags, cudaStream_t stream) {
-    if (n_clusters <= 0) {
-        throw std::invalid_argument("contact_pose: the coil has no contact points");
-    }
-    launch_threads(static_cast<std::int64_t>(n_poses) * kWarp, contact_pose_kernel, stream,
-                   params, n_poses, frame, height, g, rmq, rmq_levels, nmap, ng,
-                   reinterpret_cast<const float4*>(clusters),
-                   reinterpret_cast<const float4*>(cl_ext), cl_ptr, n_clusters, points, frames,
-                   seat, flags);
+                         const SeatArgs& args, double* frames, float* seat, int* flags,
+                         cudaStream_t stream) {
+    if (n_poses <= 0) return;
+    contact_pose_kernel<<<n_poses, kTeam, 0, stream>>>(params, frame, args, frames, seat, flags);
 }
 
 void launch_contact_evaluate(const double* params, int n_poses, const PoseArgs& args,
                              int n_dir, bool mark, const float* seat_in, double* out, float* seat,
                              int* flags, cudaStream_t stream) {
-    if (args.n_clusters <= 0) throw std::invalid_argument("contact_evaluate: no contact points");
     dispatch<kFieldDirections>(n_dir, "contact_evaluate: n_dir must be 1 or 3", [&]<int D>() {
         if (n_poses <= 0) return;
         if (mark) {
             contact_evaluate_kernel<D, Read::Mark>
-                <<<n_poses, kTeam, 0, stream>>>(params, n_poses, args, seat_in, out, seat, flags);
+                <<<n_poses, kTeam, 0, stream>>>(params, args, seat_in, out, seat, flags);
         } else {
-            contact_evaluate_kernel<D, Read::Fast>
-                <<<n_poses, kTeam, 0, stream>>>(params, n_poses, args, seat_in, out, seat, flags);
+            contact_evaluate_kernel<D, Read::Value>
+                <<<n_poses, kTeam, 0, stream>>>(params, args, seat_in, out, seat, flags);
         }
     });
 }
 
-void launch_contact_refine(double* x, double* fx, double* step, double* model, int* iters,
-                           int* done, int* flags, double* cand, double* score, int* contact,
-                           int* cand_contact, int n_starts,
-                           const double* step0, const double* fit, const PoseArgs& args,
-                           int n_dir, bool magnitude, double cap, double window, double hx,
-                           double hy, double tol,
-                           double gain, int n_iter, int max_iter, cudaStream_t stream) {
-    if (n_starts <= 0) return;
-    RefineState S{x, fx, step, model, iters, done, flags, cand, score, contact, cand_contact};
-    dispatch<kFieldDirections>(n_dir, "contact_refine: n_dir must be 1 or 3", [&]<int D>() {
-        for (int it = 0; it < n_iter; ++it) {
-            refine_score_kernel<D><<<n_starts * kRefineWarps, kRefineTeam, 0, stream>>>(
-                S, step0, args, magnitude, cap, window, hx, hy);
-            launch_threads(static_cast<std::int64_t>(n_starts) * kWarp, refine_update_kernel,
-                           stream, S, n_starts, step0, fit, tol, gain, max_iter);
+void launch_contact_evolve(float* mean, float* sigma, float* cov, float* factor, float* width,
+                           float* path_c, float* path_s, float* best_x, double* best_f, int* gen,
+                           int* done, int* flags, int* contact, float* cand, double* score,
+                           int* cand_contact, int n_runs, int lam, const PoseArgs& args, int n_dir,
+                           bool magnitude, double lever, double cap, double window, double hx,
+                           double hy, double sigma_stop, int max_gen, unsigned seed,
+                           unsigned search, int n_gen, bool mark, cudaStream_t stream) {
+    if (n_runs <= 0) return;
+    if (lam < kHints) {
+        throw std::invalid_argument("contact_evolve: a generation needs 8 candidates");
+    }
+    EvolveState S{mean,   sigma, cov,  factor, width,   path_c, path_s, best_x,
+                  best_f, gen,   done, flags,  contact, cand,   score,  cand_contact};
+    // Hansen's default strategy parameters for lam candidates in kDim dimensions.
+    EvolveConsts K{};
+    K.lam = lam;
+    K.mu = lam / 2;
+    double sum = 0.0, sum2 = 0.0;
+    for (int i = 0; i < K.mu; ++i) {
+        const double w = std::log(K.mu + 0.5) - std::log(i + 1.0);
+        sum += w;
+        sum2 += w * w;
+    }
+    const double n = kDim, mu_eff = sum * sum / sum2;
+    const double c_s = (mu_eff + 2.0) / (n + mu_eff + 5.0);
+    const double c_1 = 2.0 / ((n + 1.3) * (n + 1.3) + mu_eff);
+    K.sum_w = static_cast<float>(sum);
+    K.mu_eff = static_cast<float>(mu_eff);
+    K.c_c = static_cast<float>((4.0 + mu_eff / n) / (n + 4.0 + 2.0 * mu_eff / n));
+    K.c_s = static_cast<float>(c_s);
+    K.log_keep_s = static_cast<float>(std::log(1.0 - c_s));
+    K.c_1 = static_cast<float>(c_1);
+    K.c_mu = static_cast<float>(std::min(
+        1.0 - c_1, 2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((n + 2.0) * (n + 2.0) + mu_eff)));
+    K.damps = static_cast<float>(
+        1.0 + 2.0 * std::max(0.0, std::sqrt((mu_eff - 1.0) / (n + 1.0)) - 1.0) + c_s);
+    K.chi = static_cast<float>(std::sqrt(n) * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n)));
+    K.sigma_stop = static_cast<float>(sigma_stop);
+    K.max_gen = max_gen;
+    K.seed = seed;
+    K.search = search;
+    K.lever = static_cast<float>(lever);
+    K.window = static_cast<float>(window);
+    K.hx = static_cast<float>(hx);
+    K.hy = static_cast<float>(hy);
+    K.cap = static_cast<float>(cap);
+    const unsigned teams = static_cast<unsigned>(n_runs) * static_cast<unsigned>(lam);
+    dispatch<kFieldDirections>(n_dir, "contact_evolve: n_dir must be 1 or 3", [&]<int D>() {
+        if (mark) {
+            evolve_score_kernel<D, Read::Mark><<<teams, kTeam, 0, stream>>>(S, K, args, magnitude);
+            return;
+        }
+        for (int it = 0; it < n_gen; ++it) {
+            evolve_score_kernel<D, Read::Value><<<teams, kTeam, 0, stream>>>(S, K, args, magnitude);
+            evolve_update_kernel<<<n_runs, kEvolveBlock, 0, stream>>>(S, K);
         }
     });
 }

@@ -24,7 +24,6 @@ import numpy as np
 
 from cunibs.head.geometry import _project_to_scalp
 from cunibs.placement.contact import (
-    MAP_STEP_MM,
     NORMAL_RADIUS_MM,
     ContactMap,
     PressFrame,
@@ -201,12 +200,7 @@ def axis_map(
     """The contact map along ``frame``'s press axis, wide enough for a coil whose origin stays on
     the axis, with the press axis itself as the scalp normal everywhere, so a pose's tilt is
     measured from that axis."""
-    # The seat bounds read the map under each supercluster's box, up to its half-diagonal past the
-    # coil's reach.
-    half = clusters.reach_mm + clusters.super_radius_mm + 2.0 * MAP_STEP_MM
-    return build_contact_map(
-        ctx, frame, clearance_mm, half, None, 2.0 * clusters.super_radius_mm
-    )
+    return build_contact_map(ctx, frame, clearance_mm, clusters.margin_mm, None, clusters)
 
 
 def _seats(cmap: ContactMap, clusters: ContactClusters, theta: float, ab: cp.ndarray):
