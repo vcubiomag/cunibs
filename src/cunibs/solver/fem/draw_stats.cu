@@ -129,7 +129,7 @@ __global__ void __launch_bounds__(kPassAThreads)
                 const float mf = f[c][e];
                 const double m = static_cast<double>(mf);
                 s += m;
-                q += m * m;
+                q = __fma_rn(m, m, q);
                 if (pos >= 0) {
                     const unsigned b = ordered(mf) >> (32 - kL1Bits);
                     if (b != bucket[c] && run[c] != 0ull) {
@@ -359,7 +359,7 @@ __global__ void stats_resolve_kernel(const Target* __restrict__ targets, int k, 
         interpolate = true;
     }
     double v = kj;
-    if (interpolate && pj != xq) v = (kj1 - kj) / (pj1 - pj) * (xq - pj) + kj;
+    if (interpolate && pj != xq) v = __fma_rn((kj1 - kj) / (pj1 - pj), xq - pj, kj);
     if (t < n_q) out[static_cast<std::int64_t>(c) * n_out + t] = v;
     if (t == anchor) threshold[c] = static_cast<float>(frac * v);
 }

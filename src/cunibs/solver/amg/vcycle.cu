@@ -74,12 +74,13 @@ static_assert(std::ranges::all_of(kTprChoices,
 // TPR is a template argument so the strided loop and the shuffle tree fold. It is a property of
 // the level's operator and never of K, which is what keeps a placement's result identical at every
 // block width.
-// The term a slot adds: in the plain form v x_col; in the difference form (DIFF) v (x_col - x_row),
-// except for the diagonal slot, which only a row with a nonzero sum keeps, holding that sum.
+// acc plus the term a slot adds: in the plain form v x_col; in the difference form (DIFF)
+// v (x_col - x_row), except for the diagonal slot, which only a row with a nonzero sum keeps,
+// holding that sum.
 template <bool DIFF>
-__device__ __forceinline__ float slot_term(int raw, float v, float xc, float xr) {
-    if constexpr (DIFF) return v * ((raw == 0) ? xc : __fsub_rn(xc, xr));
-    return v * xc;
+__device__ __forceinline__ float slot_term(int raw, float v, float xc, float xr, float acc) {
+    if constexpr (DIFF) return __fmaf_rn(v, (raw == 0) ? xc : xc - xr, acc);
+    return __fmaf_rn(v, xc, acc);
 }
 
 template <int K, int TPR, bool DIFF>
@@ -102,7 +103,7 @@ __device__ __forceinline__ void row_spmv(int n, const int* __restrict__ row_ptr,
                 cuda::std::array<float, K> xv;
                 load_row<K>(&xv_rows(slot_column(cols, j, row), 0), xv);
 #pragma unroll
-                for (int c = 0; c < K; ++c) sum[c] += slot_term<DIFF>(raw, v, xv[c], xr[c]);
+                for (int c = 0; c < K; ++c) sum[c] = slot_term<DIFF>(raw, v, xv[c], xr[c], sum[c]);
             }
         }
         for (int j = row_ptr[row] + lane; U > 1 && j < row_e; j += U * TPR) {
@@ -121,7 +122,7 @@ __device__ __forceinline__ void row_spmv(int n, const int* __restrict__ row_ptr,
                 if (j + u * TPR < row_e) {
 #pragma unroll
                     for (int c = 0; c < K; ++c)
-                        sum[c] += slot_term<DIFF>(raw[u], v[u], xv[u][c], xr[c]);
+                        sum[c] = slot_term<DIFF>(raw[u], v[u], xv[u][c], xr[c], sum[c]);
                 }
             }
         }
@@ -187,7 +188,7 @@ __global__ void __launch_bounds__(kBlock)
         if (!kHoistEpilogue<K>) load_operands();
         cuda::std::array<float, K> res;
 #pragma unroll
-        for (int c = 0; c < K; ++c) res[c] = rhs[c] - s * sum[c];
+        for (int c = 0; c < K; ++c) res[c] = __fmaf_rn(-s, sum[c], rhs[c]);
         store_row<K>(&WidthView<float, K>(r, n)(row, 0), res);
     }
 }
@@ -223,7 +224,7 @@ __global__ void __launch_bounds__(kBlock)
             cuda::std::array<float, K> xv;
             load_row<K>(&fine(r_col_idx[j], 0), xv);
 #pragma unroll
-            for (int c = 0; c < K; ++c) sum[c] += v * xv[c];
+            for (int c = 0; c < K; ++c) sum[c] = __fmaf_rn(v, xv[c], sum[c]);
         }
     }
     warp_reduce_sum<kRestrictTpr>(sum);
@@ -254,7 +255,7 @@ __global__ void __launch_bounds__(kBlock)
         cuda::std::array<float, K> xv;
         load_row<K>(&coarse(PACKED ? base + p_off[j] : p_col_idx[j], 0), xv);
 #pragma unroll
-        for (int c = 0; c < K; ++c) sum[c] += v * xv[c];
+        for (int c = 0; c < K; ++c) sum[c] = __fmaf_rn(v, xv[c], sum[c]);
     }
 #pragma unroll
     for (int c = 0; c < K; ++c) fine(row, c) += sum[c];
@@ -312,12 +313,10 @@ __global__ void __launch_bounds__(kBlock)
         // Plain, not __restrict__: x_out is allowed to alias x_prev, and from the second step
         // of a sweep it always does.
         cuda::std::array<float, K> out;
-        // Spelled out so that every K contracts the same way: left to choose, the compiler can
-        // fuse a different one of the two products at each width.
 #pragma unroll
         for (int c = 0; c < K; ++c) {
             out[c] = __fmaf_rn(d, __fmaf_rn(-s, sum[c], rhs[c]),
-                               __fmaf_rn(c_cur, cur[c], __fmul_rn(c_prev, prev[c])));
+                               __fmaf_rn(c_cur, cur[c], c_prev * prev[c]));
         }
         store_row<K>(&WidthView<float, K>(x_out, n)(row, 0), out);
     }
@@ -370,7 +369,9 @@ __global__ void __launch_bounds__(kBlock)
                 cuda::std::array<float, K> bj;
                 load_row<K>(&bv(col, 0), bj);
 #pragma unroll
-                for (int c = 0; c < K; ++c) sum[c] += slot_term<DIFF>(raw, v, w * bj[c], gr[c]);
+                for (int c = 0; c < K; ++c) {
+                    sum[c] = slot_term<DIFF>(raw, v, w * bj[c], gr[c], sum[c]);
+                }
             }
         }
         for (int j = row_ptr[row] + lane; U > 1 && j < row_e; j += U * TPR) {
@@ -391,7 +392,7 @@ __global__ void __launch_bounds__(kBlock)
                     const float w = alpha0 * dc[u];
 #pragma unroll
                     for (int c = 0; c < K; ++c)
-                        sum[c] += slot_term<DIFF>(raw[u], v[u], w * bj[u][c], gr[c]);
+                        sum[c] = slot_term<DIFF>(raw[u], v[u], w * bj[u][c], gr[c], sum[c]);
                 }
             }
         }
@@ -405,10 +406,9 @@ __global__ void __launch_bounds__(kBlock)
 #pragma unroll
         for (int c = 0; c < K; ++c) x1[c] = w * rhs[c];
         cuda::std::array<float, K> out;
-        // Spelled out so that every K contracts the same way: c_cur x1 rounds on its own.
 #pragma unroll
         for (int c = 0; c < K; ++c) {
-            out[c] = __fmaf_rn(d, __fmaf_rn(-s, sum[c], rhs[c]), __fmul_rn(c_cur, x1[c]));
+            out[c] = __fmaf_rn(d, __fmaf_rn(-s, sum[c], rhs[c]), c_cur * x1[c]);
         }
         store_row<K>(&WidthView<float, K>(x_out, n)(row, 0), out);
         if (x1_out != nullptr) store_row<K>(&WidthView<float, K>(x1_out, n)(row, 0), x1);
@@ -438,7 +438,7 @@ __global__ void __launch_bounds__(kBlock)
             cuda::std::array<float, K> bv;
             load_row<K>(&brows(j, 0), bv);
 #pragma unroll
-            for (int c = 0; c < K; ++c) sum[c] += a * bv[c];
+            for (int c = 0; c < K; ++c) sum[c] = __fmaf_rn(a, bv[c], sum[c]);
         }
     }
     warp_reduce_sum<kWarp>(sum);

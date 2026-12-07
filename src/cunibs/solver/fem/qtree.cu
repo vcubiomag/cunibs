@@ -49,7 +49,7 @@ __device__ __forceinline__ void cheb_poly(float x, float (&t)[P]) {
     t[0] = 1.0f;
     if constexpr (P > 1) t[1] = x;
 #pragma unroll
-    for (int m = 2; m < P; ++m) t[m] = 2.0f * x * t[m - 1] - t[m - 2];
+    for (int m = 2; m < P; ++m) t[m] = __fmaf_rn(2.0f * x, t[m - 1], -t[m - 2]);
 }
 
 // S_P(xi, u) = 1/P + 2/P sum_{m>=1} T_m(xi) T_m(u), with T_m(xi) given.
@@ -60,7 +60,7 @@ __device__ __forceinline__ float cheb_s(const float (&txi)[P], float u) {
     float acc = 0.0f;
 #pragma unroll
     for (int m = 1; m < P; ++m) acc = fmaf(txi[m], tu[m], acc);
-    return (1.0f + 2.0f * acc) * (1.0f / static_cast<float>(P));
+    return (2.0f * acc + 1.0f) * (1.0f / static_cast<float>(P));
 }
 
 // Equivalents exist only for cells of more than K = P^3 points: the traversal sums a smaller cell
@@ -94,7 +94,7 @@ __device__ __forceinline__ void cheb_s_row(float u, float* s, int stride) {
         float acc = 0.0f;
 #pragma unroll
         for (int m = 1; m < P; ++m) acc = fmaf(txi[m], tu[m], acc);
-        s[k * stride] = (1.0f + 2.0f * acc) * (1.0f / static_cast<float>(P));
+        s[k * stride] = (2.0f * acc + 1.0f) * (1.0f / static_cast<float>(P));
     }
 }
 
@@ -162,7 +162,7 @@ __device__ __forceinline__ void anterpolate_child(const float* child_rec, float4
         const int a = lane / P, j = lane % P;
         const float c = a == 0 ? bc.x : (a == 1 ? bc.y : bc.z);
         const float p = a == 0 ? b.x : (a == 1 ? b.y : b.z);
-        cheb_s_row<P>((c + bc.w * cheb_node<P>(j) - p) * inv, sm + a * P * P + j, P);
+        cheb_s_row<P>((__fmaf_rn(bc.w, cheb_node<P>(j), c) - p) * inv, sm + a * P * P + j, P);
     }
     __syncwarp();
     // Lane (kx, ky) first holds the child's line (jx, jy) = (kx, ky), then (jx, ky), then its own.
@@ -277,9 +277,9 @@ __global__ void __launch_bounds__(kEquivWarps * kWarp)
 #pragma unroll
     for (int z = 0; z < P; ++z) {
         float v[R];
-        v[0] = b.x + b.w * cheb_node<P>(kx);
-        v[1] = b.y + b.w * cheb_node<P>(ky);
-        v[2] = b.z + b.w * cheb_node<P>(z);
+        v[0] = __fmaf_rn(b.w, cheb_node<P>(kx), b.x);
+        v[1] = __fmaf_rn(b.w, cheb_node<P>(ky), b.y);
+        v[2] = __fmaf_rn(b.w, cheb_node<P>(z), b.z);
 #pragma unroll
         for (int t = 0; t < W; ++t) v[3 + t] = acc[z][t];
 #pragma unroll
@@ -340,7 +340,7 @@ __global__ void __launch_bounds__(kTraverseBlock)
             const int lo = __ldg(pt_lo + c), pts = __ldg(pt_hi + c) - lo;
             const int ch = __ldg(child_lo + c);
             // A cube of half-width h fits in a sphere of radius h sqrt(3).
-            if (gb.w + 1.7320508f * b.w <= theta * dist) {
+            if (__fmaf_rn(1.7320508f, b.w, gb.w) <= theta * dist) {
                 emit = true;
                 first = pts <= k_equiv ? lo : n_src + __ldg(slot + c) * k_equiv;
                 count = pts <= k_equiv ? pts : k_equiv;
@@ -493,6 +493,7 @@ __global__ void __launch_bounds__(kWarpsPerBlock * kWarp)
                 for (int d = 0; d < D; ++d) {
                     const float* a = aw[k] + 3 * d;
                     const float* m = am[k] + 3 * d;
+                    // Keep the cross products unfused: fusing one would round only the other.
                     sum[k][3 * d] += a[1] * pz[k] - a[2] * py[k] - m[0];
                     sum[k][3 * d + 1] += a[2] * px[k] - a[0] * pz[k] - m[1];
                     sum[k][3 * d + 2] += a[0] * py[k] - a[1] * px[k] - m[2];
@@ -663,7 +664,8 @@ __global__ void adjoint_element_kernel(const double* __restrict__ lam, int n_nod
             const double a = roi_alpha[r];
 #pragma unroll
             for (int c = 0; c < 3; ++c)
-                out[c] = static_cast<float>(static_cast<double>(out[c]) - a * dirs[3 * d + c]);
+                out[c] = static_cast<float>(
+                    __fma_rn(-a, dirs[3 * d + c], static_cast<double>(out[c])));
         }
         w[static_cast<std::int64_t>(e) * D + d] = make_float4(out[0], out[1], out[2], 0.0f);
     }
@@ -824,14 +826,15 @@ __global__ void lattice_group_kernel(const std::int64_t* __restrict__ lv,
     const std::int64_t ny = lv[4 * o.l + 1], nz = lv[4 * o.l + 2], off = lv[4 * o.l + 3];
     const double s = lf[4 * o.l + 3];
     auto world = [&](double px, double py, double pz, int c) {
-        return origin[c] + basis[3 * c] * px + basis[3 * c + 1] * py + basis[3 * c + 2] * pz -
+        return __fma_rn(basis[3 * c + 2], pz,
+                        __fma_rn(basis[3 * c + 1], py, __fma_rn(basis[3 * c], px, origin[c]))) -
                center[c];
     };
     // The block's centre, and the radius of a full block's nodes, G - 1 spacings a side.
     const double half = 0.5 * (G - 1);
-    const double cx = lf[4 * o.l] + s * (static_cast<double>(o.x0) + half);
-    const double cy = lf[4 * o.l + 1] + s * (static_cast<double>(o.y0) + half);
-    const double cz = lf[4 * o.l + 2] + s * (static_cast<double>(o.z0) + half);
+    const double cx = __fma_rn(s, static_cast<double>(o.x0) + half, lf[4 * o.l]);
+    const double cy = __fma_rn(s, static_cast<double>(o.y0) + half, lf[4 * o.l + 1]);
+    const double cz = __fma_rn(s, static_cast<double>(o.z0) + half, lf[4 * o.l + 2]);
     groups[g] = make_float4(static_cast<float>(world(cx, cy, cz, 0)),
                             static_cast<float>(world(cx, cy, cz, 1)),
                             static_cast<float>(world(cx, cy, cz, 2)),
@@ -841,9 +844,9 @@ __global__ void lattice_group_kernel(const std::int64_t* __restrict__ lv,
         for (std::int64_t y = o.y0; y < o.y1; ++y)
             for (std::int64_t z = o.z0; z < o.z1; ++z) {
                 const std::int64_t i = off + (x * ny + y) * nz + z;
-                const double px = lf[4 * o.l] + s * static_cast<double>(x);
-                const double py = lf[4 * o.l + 1] + s * static_cast<double>(y);
-                const double pz = lf[4 * o.l + 2] + s * static_cast<double>(z);
+                const double px = __fma_rn(s, static_cast<double>(x), lf[4 * o.l]);
+                const double py = __fma_rn(s, static_cast<double>(y), lf[4 * o.l + 1]);
+                const double pz = __fma_rn(s, static_cast<double>(z), lf[4 * o.l + 2]);
                 idx[j] = static_cast<int>(i);
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
@@ -909,7 +912,8 @@ __global__ void lattice_store_kernel(const float* __restrict__ res, const int* _
     for (int k = 0; k < 3; ++k) {
         double acc = 0.0;
 #pragma unroll
-        for (int c = 0; c < 3; ++c) acc += static_cast<double>(v[c]) * basis[3 * c + k];
+        for (int c = 0; c < 3; ++c)
+            acc = __fma_rn(static_cast<double>(v[c]), basis[3 * c + k], acc);
         o[k] = static_cast<float>(acc);
     }
     if (d == 0) sampled[i] = 1;

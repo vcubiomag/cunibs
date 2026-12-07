@@ -121,7 +121,7 @@ __global__ __launch_bounds__(kBlock) void agg_edge_weight_kernel(
         const unsigned int lo = static_cast<unsigned int>(min(i, jc));
         const unsigned int hi = static_cast<unsigned int>(max(i, jc));
         const float frac = 1e-5f * static_cast<float>(agg_hash(lo, hi)) / 4294967295.0f;
-        w[j] = ed + frac * ed;
+        w[j] = __fmaf_rn(frac, ed, ed);
     }
 }
 

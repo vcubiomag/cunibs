@@ -6,9 +6,7 @@
 #include <cuda/std/mdspan>
 #include <cuda/std/type_traits>
 
-// __device__ helpers shared across kernels. .cu only. Keep this out of dadt.cu: that
-// translation unit alone compiles with --use_fast_math, which would give these fp64
-// bodies different contraction rules than every other caller gets.
+// __device__ helpers shared across kernels. .cu only.
 
 // The K-wide accumulators these helpers move are cuda::std::array. Index them only with
 // compile-time constants from unrolled loops; a runtime index spills one to local memory.
@@ -71,11 +69,14 @@ __device__ __forceinline__ float corner_mean(float a, float b, float c, float d)
 using Vec3 = cuda::std::array<double, 3>;
 
 __device__ __forceinline__ double dot3(const double* u, const double* v) {
-    return u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    return __fma_rn(u[2], v[2], __fma_rn(u[1], v[1], u[0] * v[0]));
 }
 
 // out = u x v. `out` must not alias either input: every component is written before the last is
 // read, which is why the callers that overwrite an operand stage the result first.
+//
+// Both products of a component round on their own. Fusing one into the subtraction would round
+// only the other, and then u x u would not be exactly zero nor u x v exactly -(v x u).
 __device__ __forceinline__ void cross3(const double* u, const double* v, double* out) {
     out[0] = u[1] * v[2] - u[2] * v[1];
     out[1] = u[2] * v[0] - u[0] * v[2];

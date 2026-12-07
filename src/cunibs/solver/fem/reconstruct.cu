@@ -42,9 +42,8 @@ __device__ __forceinline__ float tet_field(const TetGeometry& t, const double (&
     float sq = 0.f;
 #pragma unroll
     for (int k = 0; k < 3; ++k) {
-        // Explicit fmaf, so the contraction cannot differ between the K instantiations.
-        const float grad = fmaf(d3, t.g[2][k], fmaf(d2, t.g[1][k], __fmul_rn(d1, t.g[0][k])));
-        e[k] = __fsub_rn(-grad, dadt[k]);
+        const float grad = fmaf(d3, t.g[2][k], fmaf(d2, t.g[1][k], d1 * t.g[0][k]));
+        e[k] = -grad - dadt[k];
         sq = fmaf(e[k], e[k], sq);
     }
     return sqrtf(sq);

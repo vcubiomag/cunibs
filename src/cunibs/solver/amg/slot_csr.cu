@@ -111,7 +111,7 @@ __global__ void affine_values_kernel(int n, const int* __restrict__ row_ptr,
                 if (slot_cols[s] <= kSlotNearMax) ++p;
                 ++s;
             }
-            out[p] += coef * vals[j];
+            out[p] = __fma_rn(coef, vals[j], out[p]);
             ++s;
             ++p;
         }

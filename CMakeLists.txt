@@ -70,15 +70,13 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
 
 target_include_directories(_solver_ext PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/cunibs/solver")
 
-set_source_files_properties(src/cunibs/solver/coil/dadt.cu
-  PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-# Left to itself, nvcc fuses the frame's fp64 products into FMAs differently per architecture, so
-# a placement's frame would differ by an ulp between GPU models. The kernel runs once per placement.
-set_source_files_properties(src/cunibs/solver/coil/place.cu
-  PROPERTIES COMPILE_OPTIONS "--fmad=false")
-# Squared distances in the tree code are never denormal, so flushing them costs nothing and spares
-# rsqrt its denormal rescaling, four instructions per source-point pair.
-set_source_files_properties(src/cunibs/solver/fem/qtree.cu
+# Left on, nvcc fuses a * b + c into one FMA wherever it chooses, and the choice differs between
+# template instantiations, architectures and nvcc versions: the same source then rounds differently
+# at block width 1 and 2, or on another GPU. Kernels write every FMA they want as fma/__fma_rn.
+target_compile_options(_solver_ext PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
+# Squared distances in the dipole and tree-code pair loops are never denormal, so flushing them
+# costs nothing and spares rsqrt its denormal rescaling, four instructions per source-point pair.
+set_source_files_properties(src/cunibs/solver/coil/dadt.cu src/cunibs/solver/fem/qtree.cu
   PROPERTIES COMPILE_OPTIONS "--ftz=true")
 
 if(MSVC)

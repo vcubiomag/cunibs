@@ -75,7 +75,7 @@ __global__ void __launch_bounds__(kBlock)
         const double mi = static_cast<double>(m[index[i]]);
         const double wi = w[i];
         s[0] += wi;
-        s[1] += wi * mi;
+        s[1] = __fma_rn(wi, mi, s[1]);
         best = better(best, Peak{mi, i});
     }
     warp_reduce_sum<kWarp>(s);
@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(kBlock)
     for (int t = 0; t < kRowsPerThread; ++t, i += stride) {
         if (i >= n) break;
         const double d = static_cast<double>(m[index[i]]) - mean;
-        s[0] += w[i] * (d * d);
+        s[0] = __fma_rn(w[i], d * d, s[0]);
     }
     warp_reduce_sum<kWarp>(s);
     __shared__ double ws[kWarps];
@@ -306,7 +306,7 @@ __global__ void summary_quantiles_kernel(const T* __restrict__ keys, const doubl
                 v = kj;
             } else {
                 const double slope = (static_cast<double>(keys[j + 1]) - kj) / (pos(j + 1) - pj);
-                v = slope * (x - pj) + kj;
+                v = __fma_rn(slope, x - pj, kj);
             }
         }
         if (lane == 0) {
@@ -347,9 +347,9 @@ __global__ void __launch_bounds__(kBlock)
         if (mt >= threshold) {
             const double wm = w[i] * static_cast<double>(mt);
             s[0] += wm;
-            s[1] += wm * bary[3 * static_cast<std::int64_t>(i)];
-            s[2] += wm * bary[3 * static_cast<std::int64_t>(i) + 1];
-            s[3] += wm * bary[3 * static_cast<std::int64_t>(i) + 2];
+            s[1] = __fma_rn(wm, bary[3 * static_cast<std::int64_t>(i)], s[1]);
+            s[2] = __fma_rn(wm, bary[3 * static_cast<std::int64_t>(i) + 1], s[2]);
+            s[3] = __fma_rn(wm, bary[3 * static_cast<std::int64_t>(i) + 2], s[3]);
         }
     }
     warp_reduce_sum<kWarp>(s);

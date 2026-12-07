@@ -12,6 +12,12 @@
 
 namespace {
 
+// dadt_elm[e] . g[c], the term corner c of element e adds, in the one order both kernels use.
+__device__ __forceinline__ float corner_dot(Vec3View<const float> dadt, Vec3View<const float> gv,
+                                            int e, int c) {
+    return __fmaf_rn(dadt(e, 2), gv(c, 2), __fmaf_rn(dadt(e, 1), gv(c, 1), dadt(e, 0) * gv(c, 0)));
+}
+
 __global__ void rhs_kernel(const float* __restrict__ dadt_elm, const float* __restrict__ g,
                            const float* __restrict__ neg_vc, const int* __restrict__ ptr,
                            const int* __restrict__ idx, float* __restrict__ b, int n_nodes) {
@@ -27,8 +33,7 @@ __global__ void rhs_kernel(const float* __restrict__ dadt_elm, const float* __re
     for (int p = begin; p < end; ++p) {
         const int c = idx[p];
         const int e = c >> 2;
-        const float dot = dadt(e, 0) * gv(c, 0) + dadt(e, 1) * gv(c, 1) + dadt(e, 2) * gv(c, 2);
-        acc += neg_vc[e] * dot;
+        acc = __fmaf_rn(neg_vc[e], corner_dot(dadt, gv, e, c), acc);
     }
     b[node] = acc;
 }
@@ -52,7 +57,7 @@ __global__ void rhs_parts_kernel(const float* __restrict__ dadt_elm, const float
     for (int p = ptr[node]; p < ptr[node + 1]; ++p) {
         const int c = idx[p];
         const int e = c >> 2;
-        const float dot = dadt(e, 0) * gv(c, 0) + dadt(e, 1) * gv(c, 1) + dadt(e, 2) * gv(c, 2);
+        const float dot = corner_dot(dadt, gv, e, c);
         const float v = neg_vc[e];
         const int q = part[e];
 #pragma unroll
@@ -103,9 +108,9 @@ __global__ void rhs_operator_fill_kernel(const double* __restrict__ g,
                              (tn(e, 3) == col);
             if (mult == 0) continue;
             const double s = scale[e] * mult;
-            bx += s * gv(corner, 0);
-            by += s * gv(corner, 1);
-            bz += s * gv(corner, 2);
+            bx = __fma_rn(s, gv(corner, 0), bx);
+            by = __fma_rn(s, gv(corner, 1), by);
+            bz = __fma_rn(s, gv(corner, 2), bz);
         }
         op[p] = make_float4(static_cast<float>(bx), static_cast<float>(by),
                             static_cast<float>(bz), __int_as_float(col));
@@ -135,12 +140,10 @@ __global__ void __launch_bounds__(kBlock)
             const float4 v = op[p];
             cuda::std::array<float, 3 * K> t;
             load_row<3 * K>(a + static_cast<std::int64_t>(__float_as_int(v.w)) * (3 * K), t);
-            // Spelled out so that every K contracts the same way.
 #pragma unroll
             for (int c = 0; c < K; ++c) {
-                const float bt = __fmaf_rn(
-                    v.z, t[3 * c + 2], __fmaf_rn(v.x, t[3 * c], __fmul_rn(v.y, t[3 * c + 1])));
-                acc[c] = __fadd_rn(acc[c], bt);
+                acc[c] += __fmaf_rn(v.z, t[3 * c + 2],
+                                    __fmaf_rn(v.y, t[3 * c + 1], v.x * t[3 * c]));
             }
         }
     }

@@ -45,7 +45,7 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
             const double v = vals[j];
             const double* xrow = &xv(slot_column(cols, j, row), 0);
 #pragma unroll
-            for (int c = 0; c < K; ++c) sum[c] += v * __ldg(xrow + c);
+            for (int c = 0; c < K; ++c) sum[c] = __fma_rn(v, __ldg(xrow + c), sum[c]);
         }
     }
     warp_reduce_sum<kTpr>(sum);
@@ -92,12 +92,14 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
     for (; j + kTpr <= row_e; j += kTpr) {
 #pragma unroll
         for (int l = 0; l < kTpr; ++l) {
-            part[l] += vals[j + l] * xv(slot_column(cols, j + l, row), c);
+            part[l] = __fma_rn(vals[j + l], xv(slot_column(cols, j + l, row), c), part[l]);
         }
     }
 #pragma unroll
     for (int l = 0; l < kTpr; ++l) {
-        if (j + l < row_e) part[l] += vals[j + l] * xv(slot_column(cols, j + l, row), c);
+        if (j + l < row_e) {
+            part[l] = __fma_rn(vals[j + l], xv(slot_column(cols, j + l, row), c), part[l]);
+        }
     }
 
     // The same pairing warp_reduce_sum performs above, in registers rather than across lanes,
@@ -125,7 +127,7 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
 // operator still decides convergence, through the true-residual check in solver.cpp.
 __device__ __forceinline__ float diff_term(const std::int16_t* __restrict__ cols, int j, float v,
                                            float xc, float xr, float acc) {
-    const float d = (cols[j] == 0) ? xc : __fsub_rn(xc, xr);
+    const float d = (cols[j] == 0) ? xc : xc - xr;
     return __fmaf_rn(v, d, acc);
 }
 
@@ -173,7 +175,7 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
                 if (j + u * kTpr < row_e) {
 #pragma unroll
                     for (int c = 0; c < K; ++c) {
-                        const float d = (raw[u] == 0) ? xc[u][c] : __fsub_rn(xc[u][c], xr[c]);
+                        const float d = (raw[u] == 0) ? xc[u][c] : xc[u][c] - xr[c];
                         sum[c] = __fmaf_rn(v[u], d, sum[c]);
                     }
                 }
@@ -291,9 +293,9 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
     for (int g = seg_ptr[row]; g < seg_ptr[row + 1]; ++g) {
         double part = 0.0;
         for (int j = seg_start[g]; j < seg_start[g + 1]; ++j) {
-            part += vals[j] * xv(slot_column(cols, j, row), c);
+            part = __fma_rn(vals[j], xv(slot_column(cols, j, row), c), part);
         }
-        acc += sig[seg_term[g]] * part;
+        acc = __fma_rn(sig[seg_term[g]], part, acc);
     }
     WidthView<double, K>(y, n)(row, c) = acc;
 }
@@ -350,7 +352,7 @@ __device__ __forceinline__ T fold_mul_add(T a, T b, T acc) {
     if constexpr (cuda::std::is_same_v<T, float>) {
         return __fmaf_rn(a, b, acc);
     } else {
-        return acc + a * b;
+        return __fma_rn(a, b, acc);
     }
 }
 
@@ -413,7 +415,7 @@ __global__ void bcg_partials_kernel(int n, const T* __restrict__ x, const T* __r
                 } else if constexpr (F == Fold::kNorm) {
                     local[c] = fold_mul_add(xc, xc, local[c]);
                 } else {
-                    local[c] = __fadd_rn(local[c], xc);
+                    local[c] += xc;
                 }
             }
         });
@@ -554,7 +556,8 @@ __global__ void bcg_defl_affine_kernel(int n_s, int n_terms, const double* __res
     for (int c = 0; c < kDeflCols; ++c) {
         double s = 0.0;
         for (int term = 0; term < n_terms; ++term) {
-            s += sigma[c * n_terms + term] * aw_t[static_cast<std::int64_t>(term) * n_s + t];
+            const double aw_term = aw_t[static_cast<std::int64_t>(term) * n_s + t];
+            s = __fma_rn(sigma[c * n_terms + term], aw_term, s);
         }
         aw[t * kDeflCols + c] = s;
     }
@@ -582,8 +585,9 @@ __global__ void bcg_deflate_rows_kernel(int n_s, const int* __restrict__ rows,
     const std::int64_t row = rows[t];
 #pragma unroll
     for (int c = 0; c < K; ++c) {
-        r[row * K + c] = static_cast<float>(static_cast<double>(r[row * K + c]) -
-                                            (rsum0[c] * inv_e[c]) * aw[t * kDeflCols + c]);
+        const double delta = rsum0[c] * inv_e[c];
+        r[row * K + c] = static_cast<float>(
+            __fma_rn(-delta, aw[t * kDeflCols + c], static_cast<double>(r[row * K + c])));
     }
 }
 
@@ -615,7 +619,7 @@ __global__ void bcg_deflate_start_kernel(int n, const double* __restrict__ rsum0
 #pragma unroll
         for (int c = 0; c < K; ++c) {
             xv[c] += delta[c];
-            sloc[c] = __fadd_rn(sloc[c], rv[c]);
+            sloc[c] += rv[c];
         }
         store_row<K>(&xrows(i, 0), xv);
     }
@@ -631,8 +635,8 @@ __device__ __forceinline__ double bcg_support_dot(int n_s, const int* __restrict
     __shared__ double sdot[kBlock];
     double local = 0.0;
     for (int t = threadIdx.x; t < n_s; t += kBlock) {
-        local += aw[t * kDeflCols + c] *
-                 static_cast<double>(zf[static_cast<std::int64_t>(rows[t]) * k + c]);
+        const double z = zf[static_cast<std::int64_t>(rows[t]) * k + c];
+        local = __fma_rn(aw[t * kDeflCols + c], z, local);
     }
     return block_tree_sum(local, sdot);
 }
@@ -677,7 +681,7 @@ __global__ void bcg_update_r_kernel(int n, const double* __restrict__ neg_alpha,
             for (int c = 0; c < K; ++c) {
                 rv[t][c] = __fmaf_rn(na[c], apv[t][c], rv[t][c]);
                 rloc[c] = fold_mul_add(rv[t][c], rv[t][c], rloc[c]);
-                rloc[K + c] = __fadd_rn(rloc[K + c], rv[t][c]);
+                rloc[K + c] += rv[t][c];
             }
             store_row<K>(&rrows(i, 0), rv[t]);
         }
@@ -696,7 +700,7 @@ __device__ __forceinline__ void bcg_deflated_rz(const double* __restrict__ parti
     const double awz = bcg_support_dot(defl.n_rows, defl.rows, defl.aw, zf, k, c);
     const double s = rsum[c];
     shift = (s - awz) * defl.inv_e[c];
-    rz = rzt + shift * s;
+    rz = __fma_rn(shift, s, rzt);
 }
 
 __global__ void bcg_reduce_init_kernel(const double* __restrict__ partials, int n_blocks,
@@ -752,9 +756,9 @@ __global__ void bcg_update_p_kernel(int n, const double* __restrict__ alpha,
         load_row<K>(&zfv(i, 0), zv);
 #pragma unroll
         for (int c = 0; c < K; ++c) {
-            xv[c] += __ldg(alpha + c) * static_cast<double>(pv[c]);
+            xv[c] = __fma_rn(__ldg(alpha + c), static_cast<double>(pv[c]), xv[c]);
             pv[c] = __fmaf_rn(static_cast<float>(__ldg(beta + c)), pv[c],
-                              __fadd_rn(zv[c], static_cast<float>(__ldg(shift + c))));
+                              zv[c] + static_cast<float>(__ldg(shift + c)));
         }
         store_row<K>(&xrows(i, 0), xv);
         store_row<K>(&prows(i, 0), pv);
@@ -774,7 +778,7 @@ __global__ void bcg_init_p_kernel(int n, const double* __restrict__ shift,
     bool all = true;
 #pragma unroll
     for (int c = 0; c < K; ++c) {
-        pv[c] = __fadd_rn(pv[c], static_cast<float>(__ldg(shift + c)));
+        pv[c] += static_cast<float>(__ldg(shift + c));
         all = all && marked(mask, c);
     }
     if (all) {
@@ -826,7 +830,7 @@ __global__ void bcg_residual_kernel(int n, const double* __restrict__ b,
 #pragma unroll
             for (int c = 0; c < K; ++c) {
                 const double d = bb[t][c] - aa[t][c];
-                local[c] += d * d;
+                local[c] = __fma_rn(d, d, local[c]);
                 rr[c] = static_cast<float>(d);
             }
             if (all) {

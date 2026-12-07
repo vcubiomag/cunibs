@@ -10,10 +10,6 @@
 //   W = Σ_j w_j m_j
 //   P = Σ_j w_j (m_j × s_j)
 //   dA/dt = didt · kMu0Over4Pi · (W × r - P)
-//
-// Offsets are spelled flat here: this translation unit alone compiles with --use_fast_math, so it
-// must not include device_math.cuh, whose fp64 bodies would pick up contraction rules no other
-// caller gets.
 
 namespace {
 
@@ -37,11 +33,11 @@ __global__ void dadt_planar_kernel(const double* __restrict__ mom, int n_dip,
     const int j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= n_dip) return;
     const double ax = mom[0], ay = mom[1], az = mom[2];
-    const double a2 = ax * ax + ay * ay + az * az;
+    const double a2 = __fma_rn(az, az, __fma_rn(ay, ay, ax * ax));
     const double mx = mom[3 * j + 0], my = mom[3 * j + 1], mz = mom[3 * j + 2];
     const double cx = my * az - mz * ay, cy = mz * ax - mx * az, cz = mx * ay - my * ax;
-    const double c2 = cx * cx + cy * cy + cz * cz;
-    const double m2 = mx * mx + my * my + mz * mz;
+    const double c2 = __fma_rn(cz, cz, __fma_rn(cy, cy, cx * cx));
+    const double m2 = __fma_rn(mz, mz, __fma_rn(my, my, mx * mx));
     if (a2 == 0.0 || c2 > kPlanarTol * kPlanarTol * m2 * a2) atomicAnd(planar, 0);
 }
 
@@ -52,8 +48,6 @@ __global__ void dadt_planar_kernel(const double* __restrict__ mom, int n_dip,
 //
 // General coils stage (s, |s|^2), (m, (m x s).x) and ((m x s).y, (m x s).z). A coil with one moment
 // direction u stages (s, |s|^2) and (mu, mu s) with mu = m . u, which is all the planar loop reads.
-// Every fp64 operation is an explicit round-to-nearest intrinsic: this file compiles with fast
-// math, and contraction left to nvcc would move the staged values by an ulp between architectures.
 //
 // A coil with no dipoles still gets its origins, one thread per column, and stages nothing.
 __global__ void place_dipoles_kernel(const double* __restrict__ pos_m,
@@ -70,7 +64,7 @@ __global__ void place_dipoles_kernel(const double* __restrict__ pos_m,
     const double* R = tf + 16 * c;
     if (j == 0) {
 #pragma unroll
-        for (int i = 0; i < 3; ++i) origin[3 * c + i] = __dmul_rn(R[4 * i + 3], 1e-3);
+        for (int i = 0; i < 3; ++i) origin[3 * c + i] = R[4 * i + 3] * 1e-3;
     }
     if (n_dip == 0) return;
     const double* p = pos_m + 3 * j;
@@ -78,32 +72,26 @@ __global__ void place_dipoles_kernel(const double* __restrict__ pos_m,
     double sp[3], mr[3];
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
-        sp[i] = __dadd_rn(__dadd_rn(__dmul_rn(R[4 * i], p[0]), __dmul_rn(R[4 * i + 1], p[1])),
-                          __dmul_rn(R[4 * i + 2], p[2]));
-        mr[i] = __dadd_rn(__dadd_rn(__dmul_rn(R[4 * i], m[0]), __dmul_rn(R[4 * i + 1], m[1])),
-                          __dmul_rn(R[4 * i + 2], m[2]));
+        sp[i] = R[4 * i] * p[0] + R[4 * i + 1] * p[1] + R[4 * i + 2] * p[2];
+        mr[i] = R[4 * i] * m[0] + R[4 * i + 1] * m[1] + R[4 * i + 2] * m[2];
     }
     const float sx = static_cast<float>(sp[0]), sy = static_cast<float>(sp[1]),
                 sz = static_cast<float>(sp[2]);
-    s4[t] = make_float4(sx, sy, sz,
-                        __fadd_rn(__fadd_rn(__fmul_rn(sx, sx), __fmul_rn(sy, sy)),
-                                  __fmul_rn(sz, sz)));
+    s4[t] = make_float4(sx, sy, sz, sx * sx + sy * sy + sz * sz);
     const auto dot = [](const double* a, const double* b) {
-        return __dadd_rn(__dadd_rn(__dmul_rn(a[0], b[0]), __dmul_rn(a[1], b[1])),
-                         __dmul_rn(a[2], b[2]));
+        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     };
     const auto cross = [&](int a, int b) {
-        return static_cast<float>(__dsub_rn(__dmul_rn(mr[a], sp[b]), __dmul_rn(mr[b], sp[a])));
+        return static_cast<float>(mr[a] * sp[b] - mr[b] * sp[a]);
     };
     if (*planar) {
-        const double un = __dsqrt_rn(dot(mom, mom));
-        const double mu = __ddiv_rn(dot(m, mom), un);
-        m4[t] = make_float4(static_cast<float>(mu), static_cast<float>(__dmul_rn(mu, sp[0])),
-                            static_cast<float>(__dmul_rn(mu, sp[1])),
-                            static_cast<float>(__dmul_rn(mu, sp[2])));
+        const double un = sqrt(dot(mom, mom));
+        const double mu = dot(m, mom) / un;
+        m4[t] = make_float4(static_cast<float>(mu), static_cast<float>(mu * sp[0]),
+                            static_cast<float>(mu * sp[1]), static_cast<float>(mu * sp[2]));
         if (j == 0) {
 #pragma unroll
-            for (int i = 0; i < 3; ++i) axis[3 * c + i] = static_cast<float>(__ddiv_rn(mr[i], un));
+            for (int i = 0; i < 3; ++i) axis[3 * c + i] = static_cast<float>(mr[i] / un);
         }
     } else {
         m4[t] = make_float4(static_cast<float>(mr[0]), static_cast<float>(mr[1]),
@@ -138,10 +126,10 @@ __device__ __forceinline__ void dadt_column(const double* __restrict__ nodes_mm,
         if (node[k] < n_nodes) {
             const double* x = nodes_mm + 3 * static_cast<std::int64_t>(node[k]);
             // In metres about the coil origin, rounded once from fp64.
-            rx[k] = static_cast<float>(__dsub_rn(__dmul_rn(x[0], 1e-3), o[0]));
-            ry[k] = static_cast<float>(__dsub_rn(__dmul_rn(x[1], 1e-3), o[1]));
-            rz[k] = static_cast<float>(__dsub_rn(__dmul_rn(x[2], 1e-3), o[2]));
-            rn[k] = rx[k] * rx[k] + ry[k] * ry[k] + rz[k] * rz[k];
+            rx[k] = static_cast<float>(x[0] * 1e-3 - o[0]);
+            ry[k] = static_cast<float>(x[1] * 1e-3 - o[1]);
+            rz[k] = static_cast<float>(x[2] * 1e-3 - o[2]);
+            rn[k] = __fmaf_rn(rz[k], rz[k], __fmaf_rn(ry[k], ry[k], rx[k] * rx[k]));
         }
         qx[k] = -2.f * rx[k];
         qy[k] = -2.f * ry[k];
@@ -170,13 +158,13 @@ __device__ __forceinline__ void dadt_column(const double* __restrict__ nodes_mm,
                 // The coil-scalp gap keeps d2 positive.
                 const float inv = rsqrtf(d2);
                 const float w = inv * inv * inv;
-                a0[k] += w * ml.x;
-                a1[k] += w * ml.y;
-                a2[k] += w * ml.z;
-                a3[k] += w * ml.w;
+                a0[k] = __fmaf_rn(w, ml.x, a0[k]);
+                a1[k] = __fmaf_rn(w, ml.y, a1[k]);
+                a2[k] = __fmaf_rn(w, ml.z, a2[k]);
+                a3[k] = __fmaf_rn(w, ml.w, a3[k]);
                 if constexpr (!kFlat) {
-                    a4[k] += w * mh.x;
-                    a5[k] += w * mh.y;
+                    a4[k] = __fmaf_rn(w, mh.x, a4[k]);
+                    a5[k] = __fmaf_rn(w, mh.y, a5[k]);
                 }
             }
         }
@@ -188,9 +176,9 @@ __device__ __forceinline__ void dadt_column(const double* __restrict__ nodes_mm,
         if (node[k] >= n_nodes) continue;
         float* const p = out + static_cast<std::int64_t>(node[k]) * out_stride;
         if constexpr (kFlat) {
-            const float cx = a0[k] * rx[k] - a1[k];
-            const float cy = a0[k] * ry[k] - a2[k];
-            const float cz = a0[k] * rz[k] - a3[k];
+            const float cx = __fmaf_rn(a0[k], rx[k], -a1[k]);
+            const float cy = __fmaf_rn(a0[k], ry[k], -a2[k]);
+            const float cz = __fmaf_rn(a0[k], rz[k], -a3[k]);
             p[0] = scale * (u[1] * cz - u[2] * cy);
             p[1] = scale * (u[2] * cx - u[0] * cz);
             p[2] = scale * (u[0] * cy - u[1] * cx);

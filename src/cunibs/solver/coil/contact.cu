@@ -57,20 +57,22 @@ __device__ float line_top(const float (&a)[3], const float (&b)[3], const float 
         // A vertical edge's cylinder tops out at its upper corner's sphere.
         if (!(lat > 0.0f) || !(ee > 0.0f)) continue;
         // With w = (0, 0, z) - p0 and s = z - p0.z: |w|^2 - (w.e)^2 / ee = d^2 is a quadratic in s.
-        const float alpha = -(p0[0] * ex + p0[1] * ey);
+        const float alpha = -__fmaf_rn(p0[1], ey, p0[0] * ex);
         const float beta = fmaf(p0[0], p0[0], p0[1] * p0[1]);
         const float qa = lat / ee;
         const float qb = alpha * ez / ee;
         const float qc = beta - alpha * alpha / ee - d2;
+        // Keep both products unfused: fusing one would round only the other.
         const float disc = qb * qb - qa * qc;
         if (disc < 0.0f) continue;
         const float s = (qb + sqrtf(disc)) / qa;
         // Only where the closest point on the edge's line lies on the segment.
-        const float t = (alpha + s * ez) / ee;
+        const float t = __fmaf_rn(s, ez, alpha) / ee;
         if (t >= 0.0f && t <= 1.0f) best = fmaxf(best, p0[2] + s);
     }
     const float ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
     const float ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    // Keep the cross products unfused: fusing one product would round only the other.
     float n[3] = {ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2],
                   ab[0] * ac[1] - ab[1] * ac[0]};
     const float nn = sqrtf(fmaf(n[0], n[0], fmaf(n[1], n[1], n[2] * n[2])));
@@ -79,7 +81,7 @@ __device__ float line_top(const float (&a)[3], const float (&b)[3], const float 
         n[1] /= nn;
         n[2] /= nn;
         // (p - a) . n for p = (0, 0, z) is c0 + n.z z; the slab is |that| <= d.
-        const float c0 = -(a[0] * n[0] + a[1] * n[1] + a[2] * n[2]);
+        const float c0 = -__fmaf_rn(a[2], n[2], __fmaf_rn(a[1], n[1], a[0] * n[0]));
         const float t1 = (-d - c0) / n[2], t2 = (d - c0) / n[2];
         float lo = fminf(t1, t2), hi = fmaxf(t1, t2);
         // Within the triangle's prism: on the inner side of each edge's plane through n, each
@@ -92,15 +94,16 @@ __device__ float line_top(const float (&a)[3], const float (&b)[3], const float 
             const float e[3] = {p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]};
             float m[3] = {n[1] * e[2] - n[2] * e[1], n[2] * e[0] - n[0] * e[2],
                           n[0] * e[1] - n[1] * e[0]};
-            const float side = m[0] * (p2[0] - p0[0]) + m[1] * (p2[1] - p0[1]) +
-                               m[2] * (p2[2] - p0[2]);
+            const float side =
+                __fmaf_rn(m[2], p2[2] - p0[2],
+                          __fmaf_rn(m[1], p2[1] - p0[1], m[0] * (p2[0] - p0[0])));
             if (side < 0.0f) {
                 m[0] = -m[0];
                 m[1] = -m[1];
                 m[2] = -m[2];
             }
             // m . ((0, 0, z) - p0) >= 0, that is m.z z >= m . p0.
-            const float mp = m[0] * p0[0] + m[1] * p0[1] + m[2] * p0[2];
+            const float mp = __fmaf_rn(m[2], p0[2], __fmaf_rn(m[1], p0[1], m[0] * p0[0]));
             if (m[2] > 0.0f) {
                 lo = fmaxf(lo, mp / m[2]);
             } else if (m[2] < 0.0f) {
@@ -145,8 +148,8 @@ __global__ void __launch_bounds__(kBlock)
     const int count = (i1 - i0 + 1) * ny;
     for (int k = lane; k < count; k += kWarp) {
         const int i = i0 + k / ny, j = j0 + k % ny;
-        const float x = g.x0 + static_cast<float>(i) * g.step;
-        const float y = g.y0 + static_cast<float>(j) * g.step;
+        const float x = __fmaf_rn(static_cast<float>(i), g.step, g.x0);
+        const float y = __fmaf_rn(static_cast<float>(j), g.step, g.y0);
         const float a[3] = {v[0][0] - x, v[0][1] - y, v[0][2]};
         const float b[3] = {v[1][0] - x, v[1][1] - y, v[1][2]};
         const float c[3] = {v[2][0] - x, v[2][1] - y, v[2][2]};
@@ -176,8 +179,8 @@ __global__ void __launch_bounds__(kBlock)
     __shared__ float part[kBlock / kWarp][kSums];
     __shared__ float plane[3];
     const int tile = static_cast<int>(blockIdx.x);
-    const float cx = t.x0 + t.step * static_cast<float>(tile / t.ny);
-    const float cy = t.y0 + t.step * static_cast<float>(tile % t.ny);
+    const float cx = __fmaf_rn(t.step, static_cast<float>(tile / t.ny), t.x0);
+    const float cy = __fmaf_rn(t.step, static_cast<float>(tile % t.ny), t.y0);
     const int ci = static_cast<int>(rintf((cx - g.x0) / g.step));
     const int cj = static_cast<int>(rintf((cy - g.y0) / g.step));
     const int side = 2 * half + 1;
@@ -204,9 +207,15 @@ __global__ void __launch_bounds__(kBlock)
         ++finite;
         top = fmaxf(top, v);
         const float d = v - ref;
-        const float term[kSums] = {1.0f, x, y, x * x, x * y, y * y, d, d * x, d * y};
-#pragma unroll
-        for (int c = 0; c < kSums; ++c) sum[c] += term[c];
+        sum[0] += 1.0f;
+        sum[1] += x;
+        sum[2] += y;
+        sum[3] = __fmaf_rn(x, x, sum[3]);
+        sum[4] = __fmaf_rn(x, y, sum[4]);
+        sum[5] = __fmaf_rn(y, y, sum[5]);
+        sum[6] += d;
+        sum[7] = __fmaf_rn(d, x, sum[7]);
+        sum[8] = __fmaf_rn(d, y, sum[8]);
     }
     for (int off = kWarp / 2; off > 0; off /= 2) {
         top = fmaxf(top, __shfl_xor_sync(kFullWarp, top, off));
@@ -225,13 +234,16 @@ __global__ void __launch_bounds__(kBlock)
         }
         // [q0 q1 q2; q1 q3 q4; q2 q4 q5] p = (q6 q7 q8), kept regular for a sliver of nodes. A
         // rounded plane is as valid a bound as any.
-        const float reg = 1e-3f * (q[3] + q[5]) + 1e-3f;
+        const float reg = __fmaf_rn(1e-3f, q[3] + q[5], 1e-3f);
         const float n = fmaxf(q[0], 1.0f), mx = q[1] / n, my = q[2] / n, mv = q[6] / n;
-        const float xx = q[3] - n * mx * mx + reg, yy = q[5] - n * my * my + reg;
-        const float xy = q[4] - n * mx * my, vx = q[7] - n * mv * mx, vy = q[8] - n * mv * my;
+        const float xx = __fmaf_rn(-(n * mx), mx, q[3]) + reg;
+        const float yy = __fmaf_rn(-(n * my), my, q[5]) + reg;
+        const float xy = __fmaf_rn(-(n * mx), my, q[4]);
+        const float vx = __fmaf_rn(-(n * mv), mx, q[7]), vy = __fmaf_rn(-(n * mv), my, q[8]);
+        // Keep the products of the 2x2 solve unfused: fusing one would round only the other.
         const float det = xx * yy - xy * xy;
         const float gx = (vx * yy - vy * xy) / det, gy = (vy * xx - vx * xy) / det;
-        plane[0] = ref + mv - gx * mx - gy * my;
+        plane[0] = __fmaf_rn(-gy, my, __fmaf_rn(-gx, mx, ref + mv));
         plane[1] = gx;
         plane[2] = gy;
     }
@@ -241,7 +253,7 @@ __global__ void __launch_bounds__(kBlock)
     for (int k = threadIdx.x; k < side * side; k += kBlock) {
         float x, y;
         const float v = node(k, x, y);
-        if (v > -CUDART_INF_F) rise = fmaxf(rise, v - (m0 + gx * x + gy * y));
+        if (v > -CUDART_INF_F) rise = fmaxf(rise, v - __fmaf_rn(gy, y, __fmaf_rn(gx, x, m0)));
     }
     for (int off = kWarp / 2; off > 0; off /= 2) {
         rise = fmaxf(rise, __shfl_xor_sync(kFullWarp, rise, off));
@@ -259,7 +271,7 @@ __global__ void __launch_bounds__(kBlock)
         top = fmaxf(top, part[w][1]);
         n += part[w][2];
     }
-    if (n < static_cast<float>(side * side)) rise += g.step * (fabsf(gx) + fabsf(gy));
+    if (n < static_cast<float>(side * side)) rise = __fmaf_rn(g.step, fabsf(gx) + fabsf(gy), rise);
     // A box that reaches off the map must be read, so that its points report it.
     if (ci < half || cj < half || ci + half >= g.nx || cj + half >= g.ny) {
         rise = top = CUDART_INF_F;
@@ -320,11 +332,13 @@ __device__ __forceinline__ float box_bound(const SeatTiles& T, const float4* __r
     }
     const int k = static_cast<int>(fi) * T.g.ny + static_cast<int>(fj);
     const float4 p = __ldg(T.planes + k);
-    const float dx = u + wx - (T.g.x0 + fi * T.g.step), dy = v + wy - (T.g.y0 + fj * T.g.step);
+    const float dx = u + wx - __fmaf_rn(fi, T.g.step, T.g.x0);
+    const float dy = v + wy - __fmaf_rn(fj, T.g.step, T.g.y0);
     // The box's half extent along the coil-frame vector a.
     auto extent = [&](float a, float b, float c) {
-        return fabsf(a * b0.w + b * b1.x + c * b1.y) + fabsf(a * b1.z + b * b1.w + c * b2.x) +
-               fabsf(a * b2.y + b * b2.z + c * b2.w);
+        return fabsf(__fmaf_rn(c, b1.y, __fmaf_rn(b, b1.x, a * b0.w))) +
+               fabsf(__fmaf_rn(c, b2.x, __fmaf_rn(b, b1.w, a * b1.z))) +
+               fabsf(__fmaf_rn(c, b2.w, __fmaf_rn(b, b2.z, a * b2.y)));
     };
     const float nx = fmaf(p.y, ax[0], fmaf(p.z, ax[1], -ax[2]));
     const float ny = fmaf(p.y, ay[0], fmaf(p.z, ay[1], -ay[2]));
@@ -359,11 +373,12 @@ __device__ __forceinline__ void normal_at(const float* __restrict__ nmap,
 }
 
 __device__ __forceinline__ void rotate_about(const float (&k)[3], float c, float s, float (&v)[3]) {
-    const float kv = k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
+    const float kv = __fmaf_rn(k[2], v[2], __fmaf_rn(k[1], v[1], k[0] * v[0]));
+    // Keep the cross products unfused: fusing one product would round only the other.
     const float x[3] = {k[1] * v[2] - k[2] * v[1], k[2] * v[0] - k[0] * v[2],
                         k[0] * v[1] - k[1] * v[0]};
 #pragma unroll
-    for (int i = 0; i < 3; ++i) v[i] = v[i] * c + x[i] * s + k[i] * kv * (1.0f - c);
+    for (int i = 0; i < 3; ++i) v[i] = __fmaf_rn(k[i] * kv, 1.0f - c, __fmaf_rn(x[i], s, v[i] * c));
 }
 
 // The coil axes in the map frame for pose (u, v, theta, a, b). With zero tilt the coil's z axis
@@ -387,12 +402,13 @@ __device__ __forceinline__ void pose_axes(float u, float v, float theta, float t
     const float kx = -n[1], ky = n[0], inv = 1.0f / (1.0f + n[2]);
     const float h0[3] = {c, s, 0.0f};
     // [k]x h = k x h; [k]x^2 h = k (k.h) - h |k|^2.
-    const float kh = kx * h0[0] + ky * h0[1];
-    const float kk = kx * kx + ky * ky;
+    const float kh = __fmaf_rn(ky, h0[1], kx * h0[0]);
+    const float kk = __fmaf_rn(ky, ky, kx * kx);
+    // Keep each difference of two products unfused: fusing one would round only the other.
     const float kxh[3] = {ky * h0[2] - 0.0f * h0[1], 0.0f * h0[0] - kx * h0[2],
                           kx * h0[1] - ky * h0[0]};
-    y[0] = h0[0] + kxh[0] + (kx * kh - h0[0] * kk) * inv;
-    y[1] = h0[1] + kxh[1] + (ky * kh - h0[1] * kk) * inv;
+    y[0] = __fmaf_rn(kx * kh - h0[0] * kk, inv, h0[0] + kxh[0]);
+    y[1] = __fmaf_rn(ky * kh - h0[1] * kk, inv, h0[1] + kxh[1]);
     y[2] = h0[2] + kxh[2] + (0.0f - h0[2] * kk) * inv;
     z[0] = -n[0];
     z[1] = -n[1];
@@ -400,7 +416,8 @@ __device__ __forceinline__ void pose_axes(float u, float v, float theta, float t
     x[0] = y[1] * z[2] - y[2] * z[1];
     x[1] = y[2] * z[0] - y[0] * z[2];
     x[2] = y[0] * z[1] - y[1] * z[0];
-    const float w[3] = {ta * x[0] + tb * y[0], ta * x[1] + tb * y[1], ta * x[2] + tb * y[2]};
+    const float w[3] = {__fmaf_rn(tb, y[0], ta * x[0]), __fmaf_rn(tb, y[1], ta * x[1]),
+                        __fmaf_rn(tb, y[2], ta * x[2])};
     const float angle = sqrtf(fmaf(w[0], w[0], fmaf(w[1], w[1], w[2] * w[2])));
     if (angle > 0.0f) {
         const float k[3] = {w[0] / angle, w[1] / angle, w[2] / angle};
@@ -616,7 +633,8 @@ __device__ __forceinline__ void pose_functional(const PoseArgs& A, float u, floa
                   __ldg(A.dip_mom + 3 * j + 2), m);
 #pragma unroll
             for (int d = 0; d < D; ++d) {
-                acc[d] += m[0] * qv[3 * d] + m[1] * qv[3 * d + 1] + m[2] * qv[3 * d + 2];
+                acc[d] += __fmaf_rn(m[2], qv[3 * d + 2],
+                                    __fmaf_rn(m[1], qv[3 * d + 1], m[0] * qv[3 * d]));
             }
         }
     }
@@ -656,8 +674,8 @@ template <int D>
 __device__ __forceinline__ double objective_of(const cuda::std::array<double, D>& e,
                                                bool magnitude) {
     if (!magnitude) return e[0];
-    double s = 0.0;
-    for (int d = 0; d < D; ++d) s += e[d] * e[d];
+    double s = e[0] * e[0];
+    for (int d = 1; d < D; ++d) s = __fma_rn(e[d], e[d], s);
     return sqrt(s);
 }
 
@@ -695,10 +713,12 @@ __global__ void __launch_bounds__(kTeam, 6)
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
             const float* a = cols[c];
-            m[r * 4 + c] = frame.t1[r] * a[0] + frame.t2[r] * a[1] + frame.n0[r] * a[2];
+            m[r * 4 + c] =
+                __fma_rn(frame.n0[r], a[2], __fma_rn(frame.t2[r], a[1], frame.t1[r] * a[0]));
         }
-        m[r * 4 + 3] =
-            frame.origin[r] + frame.t1[r] * org[0] + frame.t2[r] * org[1] + frame.n0[r] * org[2];
+        m[r * 4 + 3] = __fma_rn(
+            frame.n0[r], org[2],
+            __fma_rn(frame.t2[r], org[1], __fma_rn(frame.t1[r], org[0], frame.origin[r])));
         m[12 + r] = 0.0;
     }
     m[15] = 1.0;
@@ -845,15 +865,15 @@ __global__ void __launch_bounds__(kTeam, 6)
         float q[kDim];
         for (int i = 0; i < kDim; ++i) {
             float t = 0.0f;
-            for (int j = 0; j <= i; ++j) t += l[i * kDim + j] * z[j];
-            q[i] = S.mean[run * kDim + i] + sigma * t;
+            for (int j = 0; j <= i; ++j) t = __fmaf_rn(l[i * kDim + j], z[j], t);
+            q[i] = __fmaf_rn(sigma, t, S.mean[run * kDim + i]);
         }
-        const float rho = sqrtf(q[0] * q[0] + q[1] * q[1]);
+        const float rho = sqrtf(__fmaf_rn(q[1], q[1], q[0] * q[0]));
         if (rho > K.window) {
             q[0] *= K.window / rho;
             q[1] *= K.window / rho;
         }
-        const float tilt = sqrtf(q[3] * q[3] + q[4] * q[4]) / K.lever;
+        const float tilt = sqrtf(__fmaf_rn(q[4], q[4], q[3] * q[3])) / K.lever;
         if (tilt > K.cap) {
             q[3] *= K.cap / tilt;
             q[4] *= K.cap / tilt;
@@ -861,6 +881,7 @@ __global__ void __launch_bounds__(kTeam, 6)
         const float theta = q[2] / K.lever;
         float sh, ch;
         sincospif(theta * kInvPi, &sh, &ch);
+        // Keep the rotation's products unfused, so that turning by -theta mirrors theta exactly.
         pose[0] = q[0] - (ch * K.hx - sh * K.hy);
         pose[1] = q[1] - (sh * K.hx + ch * K.hy);
         pose[2] = theta;
@@ -936,7 +957,7 @@ __global__ void __launch_bounds__(kEvolveBlock)
         for (int i = 0; i < kDim; ++i) {
             acc[i] += w * y[i];
 #pragma unroll
-            for (int j = i; j < kDim; ++j) acc[at++] += w * y[i] * y[j];
+            for (int j = i; j < kDim; ++j, ++at) acc[at] = __fmaf_rn(w * y[i], y[j], acc[at]);
         }
     }
     warp_reduce_sum<kWarp>(acc);
@@ -965,33 +986,35 @@ __global__ void __launch_bounds__(kEvolveBlock)
     float norm2 = 0.0f;
     for (int i = 0; i < kDim; ++i) {
         float t = sum[i];
-        for (int j = 0; j < i; ++j) t -= l[i * kDim + j] * white[j];
+        for (int j = 0; j < i; ++j) t = __fmaf_rn(-l[i * kDim + j], white[j], t);
         white[i] = t / l[i * kDim + i];
-        ps[i] = (1.0f - K.c_s) * ps[i] + sqrtf(K.c_s * (2.0f - K.c_s) * K.mu_eff) * white[i];
-        norm2 += ps[i] * ps[i];
+        ps[i] = __fmaf_rn(sqrtf(K.c_s * (2.0f - K.c_s) * K.mu_eff), white[i],
+                          (1.0f - K.c_s) * ps[i]);
+        norm2 = __fmaf_rn(ps[i], ps[i], norm2);
     }
     const float norm = sqrtf(norm2);
     const float faded = expf(2.0f * static_cast<float>(gen + 1) * K.log_keep_s);
     const bool grow = norm / sqrtf(1.0f - faded) / K.chi < 1.4f + 2.0f / (kDim + 1.0f);
     for (int i = 0; i < kDim; ++i) {
-        pc[i] = (1.0f - K.c_c) * pc[i] +
-                (grow ? sqrtf(K.c_c * (2.0f - K.c_c) * K.mu_eff) : 0.0f) * sum[i];
+        pc[i] = __fmaf_rn(grow ? sqrtf(K.c_c * (2.0f - K.c_c) * K.mu_eff) : 0.0f, sum[i],
+                          (1.0f - K.c_c) * pc[i]);
     }
     const float keep = 1.0f - K.c_1 - K.c_mu + (grow ? 0.0f : K.c_1 * K.c_c * (2.0f - K.c_c));
     int at = kDim;
     float widest = 0.0f;
     for (int i = 0; i < kDim; ++i) {
         for (int j = i; j < kDim; ++j) {
-            const float c = keep * cov[i * kDim + j] + K.c_1 * pc[i] * pc[j] + K.c_mu * sum[at++];
+            const float c = __fmaf_rn(K.c_mu, sum[at++],
+                                      __fmaf_rn(K.c_1 * pc[i], pc[j], keep * cov[i * kDim + j]));
             cov[i * kDim + j] = cov[j * kDim + i] = c;
         }
         widest = fmaxf(widest, cov[i * kDim + i]);
-        mean[i] += sigma * sum[i];
+        mean[i] = __fmaf_rn(sigma, sum[i], mean[i]);
     }
     for (int i = 0; i < kDim; ++i) {
         for (int j = 0; j <= i; ++j) {
             float t = cov[i * kDim + j];
-            for (int k = 0; k < j; ++k) t -= l[i * kDim + k] * l[j * kDim + k];
+            for (int k = 0; k < j; ++k) t = __fmaf_rn(-l[i * kDim + k], l[j * kDim + k], t);
             // A pivot lost to rounding keeps the factor finite; the covariance's own update
             // restores it.
             l[i * kDim + j] = i == j ? sqrtf(fmaxf(t, 1e-10f * widest)) : t / l[j * kDim + j];
@@ -1122,7 +1145,9 @@ namespace {
 __device__ float seg_seg_d2(const float3 p1, const float3 q1, const float3 p2, const float3 q2,
                             float3& c1, float3& c2) {
     auto sub = [](float3 a, float3 b) { return make_float3(a.x - b.x, a.y - b.y, a.z - b.z); };
-    auto dot = [](float3 a, float3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    auto dot = [](float3 a, float3 b) {
+        return __fmaf_rn(a.z, b.z, __fmaf_rn(a.y, b.y, a.x * b.x));
+    };
     const float3 d1 = sub(q1, p1), d2 = sub(q2, p2), r = sub(p1, p2);
     const float a = dot(d1, d1), e = dot(d2, d2), f = dot(d2, r);
     float s, t;
@@ -1137,9 +1162,10 @@ __device__ float seg_seg_d2(const float3 p1, const float3 q1, const float3 p2, c
             t = 0.0f;
             s = fminf(fmaxf(-c / a, 0.0f), 1.0f);
         } else {
+            // Keep both products of each difference unfused: fusing one would round only the other.
             const float b = dot(d1, d2), denom = a * e - b * b;
             s = denom != 0.0f ? fminf(fmaxf((b * f - c * e) / denom, 0.0f), 1.0f) : 0.0f;
-            t = (b * s + f) / e;
+            t = __fmaf_rn(b, s, f) / e;
             if (t < 0.0f) {
                 t = 0.0f;
                 s = fminf(fmaxf(-c / a, 0.0f), 1.0f);
@@ -1149,8 +1175,10 @@ __device__ float seg_seg_d2(const float3 p1, const float3 q1, const float3 p2, c
             }
         }
     }
-    c1 = make_float3(p1.x + d1.x * s, p1.y + d1.y * s, p1.z + d1.z * s);
-    c2 = make_float3(p2.x + d2.x * t, p2.y + d2.y * t, p2.z + d2.z * t);
+    c1 = make_float3(__fmaf_rn(d1.x, s, p1.x), __fmaf_rn(d1.y, s, p1.y),
+                     __fmaf_rn(d1.z, s, p1.z));
+    c2 = make_float3(__fmaf_rn(d2.x, t, p2.x), __fmaf_rn(d2.y, t, p2.y),
+                     __fmaf_rn(d2.z, t, p2.z));
     const float3 d = sub(c1, c2);
     return dot(d, d);
 }
@@ -1159,13 +1187,16 @@ __device__ float seg_seg_d2(const float3 p1, const float3 q1, const float3 p2, c
 __device__ float pt_tri_d2(const float3 p, const float3 a, const float3 b, const float3 c,
                            float3& q) {
     auto sub = [](float3 x, float3 y) { return make_float3(x.x - y.x, x.y - y.y, x.z - y.z); };
-    auto dot = [](float3 x, float3 y) { return x.x * y.x + x.y * y.y + x.z * y.z; };
+    auto dot = [](float3 x, float3 y) {
+        return __fmaf_rn(x.z, y.z, __fmaf_rn(x.y, y.y, x.x * y.x));
+    };
     const float3 ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
     const float d1 = dot(ab, ap), d2 = dot(ac, ap);
     const float3 bp = sub(p, b);
     const float d3 = dot(ab, bp), d4 = dot(ac, bp);
     const float3 cp = sub(p, c);
     const float d5 = dot(ab, cp), d6 = dot(ac, cp);
+    // Keep both products of each difference unfused: fusing one would round only the other.
     const float vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
     if (d1 <= 0.0f && d2 <= 0.0f) {
         q = a;
@@ -1173,20 +1204,22 @@ __device__ float pt_tri_d2(const float3 p, const float3 a, const float3 b, const
         q = b;
     } else if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
         const float v = d1 / (d1 - d3);
-        q = make_float3(a.x + v * ab.x, a.y + v * ab.y, a.z + v * ab.z);
+        q = make_float3(__fmaf_rn(v, ab.x, a.x), __fmaf_rn(v, ab.y, a.y), __fmaf_rn(v, ab.z, a.z));
     } else if (d6 >= 0.0f && d5 <= d6) {
         q = c;
     } else if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
         const float w = d2 / (d2 - d6);
-        q = make_float3(a.x + w * ac.x, a.y + w * ac.y, a.z + w * ac.z);
+        q = make_float3(__fmaf_rn(w, ac.x, a.x), __fmaf_rn(w, ac.y, a.y), __fmaf_rn(w, ac.z, a.z));
     } else if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
         const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        q = make_float3(b.x + w * (c.x - b.x), b.y + w * (c.y - b.y), b.z + w * (c.z - b.z));
+        q = make_float3(__fmaf_rn(w, c.x - b.x, b.x), __fmaf_rn(w, c.y - b.y, b.y),
+                        __fmaf_rn(w, c.z - b.z, b.z));
     } else {
         const float denom = 1.0f / (va + vb + vc);
         const float v = vb * denom, w = vc * denom;
-        q = make_float3(a.x + ab.x * v + ac.x * w, a.y + ab.y * v + ac.y * w,
-                        a.z + ab.z * v + ac.z * w);
+        q = make_float3(__fmaf_rn(ac.x, w, __fmaf_rn(ab.x, v, a.x)),
+                        __fmaf_rn(ac.y, w, __fmaf_rn(ab.y, v, a.y)),
+                        __fmaf_rn(ac.z, w, __fmaf_rn(ab.z, v, a.z)));
     }
     const float3 d = sub(p, q);
     return dot(d, d);
@@ -1229,14 +1262,17 @@ __device__ float tri_tri_d2(const float3 (&s)[3], const float3 (&t)[3], float3& 
     auto pierces = [](float3 p, float3 q, const float3 (&tr)[3]) {
         const float3 e1 = make_float3(tr[1].x - tr[0].x, tr[1].y - tr[0].y, tr[1].z - tr[0].z);
         const float3 e2 = make_float3(tr[2].x - tr[0].x, tr[2].y - tr[0].y, tr[2].z - tr[0].z);
+        // Keep the cross products unfused: fusing one product would round only the other.
         const float3 n = make_float3(e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z,
                                      e1.x * e2.y - e1.y * e2.x);
-        const float dp = n.x * (p.x - tr[0].x) + n.y * (p.y - tr[0].y) + n.z * (p.z - tr[0].z);
-        const float dq = n.x * (q.x - tr[0].x) + n.y * (q.y - tr[0].y) + n.z * (q.z - tr[0].z);
+        const float dp = __fmaf_rn(n.z, p.z - tr[0].z,
+                                   __fmaf_rn(n.y, p.y - tr[0].y, n.x * (p.x - tr[0].x)));
+        const float dq = __fmaf_rn(n.z, q.z - tr[0].z,
+                                   __fmaf_rn(n.y, q.y - tr[0].y, n.x * (q.x - tr[0].x)));
         if ((dp > 0.0f) == (dq > 0.0f) || dp == dq) return false;
         const float t = dp / (dp - dq);
-        const float3 x = make_float3(p.x + t * (q.x - p.x), p.y + t * (q.y - p.y),
-                                     p.z + t * (q.z - p.z));
+        const float3 x = make_float3(__fmaf_rn(t, q.x - p.x, p.x), __fmaf_rn(t, q.y - p.y, p.y),
+                                     __fmaf_rn(t, q.z - p.z, p.z));
         float3 unused;
         return pt_tri_d2(x, tr[0], tr[1], tr[2], unused) <= 1e-12f;
     };
@@ -1349,7 +1385,7 @@ __device__ __forceinline__ float4 triangle_clearance(const float3 (&s)[3], const
     }
     const float vx = __shfl_sync(kFullWarp, va.x, win), vy = __shfl_sync(kFullWarp, va.y, win),
                 vz = __shfl_sync(kFullWarp, va.z, win);
-    const float len = sqrtf(vx * vx + vy * vy + vz * vz);
+    const float len = sqrtf(__fmaf_rn(vz, vz, __fmaf_rn(vy, vy, vx * vx)));
     return bd <= reach && len > 0.0f ? make_float4(bd, vx / len, vy / len, vz / len)
                                      : make_float4(CUDART_INF_F, 0.0f, 0.0f, 0.0f);
 }
@@ -1372,9 +1408,10 @@ __device__ __forceinline__ void place_casing(const double* frame, const float* c
         float w[3];
 #pragma unroll
         for (int r = 0; r < 3; ++r) {
-            w[r] = static_cast<float>(frame[4 * r]) * p[0] +
-                   static_cast<float>(frame[4 * r + 1]) * p[1] +
-                   static_cast<float>(frame[4 * r + 2]) * p[2] + org[r];
+            w[r] = __fmaf_rn(static_cast<float>(frame[4 * r + 2]), p[2],
+                             __fmaf_rn(static_cast<float>(frame[4 * r + 1]), p[1],
+                                       static_cast<float>(frame[4 * r]) * p[0])) +
+                   org[r];
             lo[r] = fminf(lo[r], w[r]);
             hi[r] = fmaxf(hi[r], w[r]);
         }
@@ -1419,9 +1456,9 @@ __global__ void __launch_bounds__(kBlock)
     }
     const float3 gc = make_float3(0.5f * (lo[0] + hi[0]), 0.5f * (lo[1] + hi[1]),
                                   0.5f * (lo[2] + hi[2]));
-    const float gr = 0.5f * sqrtf((hi[0] - lo[0]) * (hi[0] - lo[0]) +
-                                  (hi[1] - lo[1]) * (hi[1] - lo[1]) +
-                                  (hi[2] - lo[2]) * (hi[2] - lo[2]));
+    const float gr = 0.5f * sqrtf(__fmaf_rn(hi[2] - lo[2], hi[2] - lo[2],
+                                            __fmaf_rn(hi[1] - lo[1], hi[1] - lo[1],
+                                                      (hi[0] - lo[0]) * (hi[0] - lo[0]))));
     int c0[3], c1[3];
 #pragma unroll
     for (int r = 0; r < 3; ++r) {
@@ -1505,8 +1542,10 @@ __device__ __forceinline__ bool push_solve(const double (&ns)[3][3], const doubl
     double g[3][3];
     for (int i = 0; i < s; ++i)
         for (int j = 0; j < s; ++j)
-            g[i][j] = ns[i][0] * ns[j][0] + ns[i][1] * ns[j][1] + ns[i][2] * ns[j][2];
+            g[i][j] =
+                __fma_rn(ns[i][2], ns[j][2], __fma_rn(ns[i][1], ns[j][1], ns[i][0] * ns[j][0]));
     double lam[3] = {0.0, 0.0, 0.0};
+    // Keep the 2x2 minors unfused: fusing one product would round only the other.
     if (s == 1) {
         if (!(fabs(g[0][0]) >= 1e-10)) return false;
         lam[0] = b[0] / g[0][0];
@@ -1519,15 +1558,15 @@ __device__ __forceinline__ bool push_solve(const double (&ns)[3][3], const doubl
         const double c00 = g[1][1] * g[2][2] - g[1][2] * g[2][1];
         const double c01 = g[1][2] * g[2][0] - g[1][0] * g[2][2];
         const double c02 = g[1][0] * g[2][1] - g[1][1] * g[2][0];
-        const double det = g[0][0] * c00 + g[0][1] * c01 + g[0][2] * c02;
+        const double det = __fma_rn(g[0][2], c02, __fma_rn(g[0][1], c01, g[0][0] * c00));
         if (!(fabs(det) >= 1e-10)) return false;
         for (int k = 0; k < 3; ++k) {
             double m[3][3];
             for (int i = 0; i < 3; ++i)
                 for (int j = 0; j < 3; ++j) m[i][j] = j == k ? b[i] : g[i][j];
-            lam[k] = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
-                      m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
-                      m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])) /
+            lam[k] = __fma_rn(m[0][2], m[1][0] * m[2][1] - m[1][1] * m[2][0],
+                              __fma_rn(-m[0][1], m[1][0] * m[2][2] - m[1][2] * m[2][0],
+                                       m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]))) /
                      det;
         }
     }
@@ -1535,7 +1574,7 @@ __device__ __forceinline__ bool push_solve(const double (&ns)[3][3], const doubl
     for (int i = 1; i < s; ++i) lam_min = fmin(lam_min, lam[i]);
     for (int c = 0; c < 3; ++c) {
         t[c] = 0.0;
-        for (int i = 0; i < s; ++i) t[c] += ns[i][c] * lam[i];
+        for (int i = 0; i < s; ++i) t[c] = __fma_rn(ns[i][c], lam[i], t[c]);
     }
     return true;
 }
@@ -1676,10 +1715,11 @@ __global__ void __launch_bounds__(kBlock)
             bool good = true;
             for (int q = 0; q < ng && good; ++q) {
                 const PushRow& row = rows[idx[q]];
-                good = row.n[0] * t[0] + row.n[1] * t[1] + row.n[2] * t[2] >= row.need - 1e-9;
+                good = __fma_rn(row.n[2], t[2], __fma_rn(row.n[1], t[1], row.n[0] * t[0])) >=
+                       row.need - 1e-9;
             }
             if (!good) continue;
-            const double len = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+            const double len = __fma_rn(t[2], t[2], __fma_rn(t[1], t[1], t[0] * t[0]));
             if (len < best || (len == best && r < best_rank)) {
                 best = len;
                 best_rank = r;

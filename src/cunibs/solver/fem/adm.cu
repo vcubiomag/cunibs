@@ -60,9 +60,8 @@ __device__ __forceinline__ int roi_find(const int* __restrict__ roi_elems, int n
 
 //   node_w[n,k] = ¼ Σ_{c ∋ n} w_e[c>>2, k],   w_e = (−neg_vc[e]) · (G_e λ) − α_e ê
 // with α_e the ROI weight of e, or no term outside the ROI. Each corner recomputes its element's
-// weight, so no per-element array is stored. Every product and sum is rounded on its own: the
-// weight is a difference of comparable terms, and the result must not depend on what the compiler
-// chooses to fuse.
+// weight, so no per-element array is stored. Both products round before the subtraction: the
+// weight is a difference of comparable terms, and fusing one would round only the other.
 __global__ void node_weight_kernel(const double* __restrict__ lam,
                                    const int* __restrict__ tet_nodes, const float* __restrict__ g,
                                    const float* __restrict__ neg_vc, int n_tet,
@@ -85,22 +84,22 @@ __global__ void node_weight_kernel(const double* __restrict__ lam,
         const int e = idx[p] >> 2;
         const Vec3 grad = tet_grad4(lam, tets, grads, e);
         const double s = -static_cast<double>(neg_vc[e]);
-        double wx = __dmul_rn(s, grad[0]);
-        double wy = __dmul_rn(s, grad[1]);
-        double wz = __dmul_rn(s, grad[2]);
+        double wx = s * grad[0];
+        double wy = s * grad[1];
+        double wz = s * grad[2];
         if (const int r = roi_find(roi_elems, n_roi, e); r >= 0) {
             const double a = roi_alpha[r];
-            wx = __dsub_rn(wx, __dmul_rn(a, dir_x));
-            wy = __dsub_rn(wy, __dmul_rn(a, dir_y));
-            wz = __dsub_rn(wz, __dmul_rn(a, dir_z));
+            wx -= a * dir_x;
+            wy -= a * dir_y;
+            wz -= a * dir_z;
         }
-        ax = __dadd_rn(ax, wx);
-        ay = __dadd_rn(ay, wy);
-        az = __dadd_rn(az, wz);
+        ax += wx;
+        ay += wy;
+        az += wz;
     }
-    out(node, 0) = __dmul_rn(0.25, ax);
-    out(node, 1) = __dmul_rn(0.25, ay);
-    out(node, 2) = __dmul_rn(0.25, az);
+    out(node, 0) = 0.25 * ax;
+    out(node, 1) = 0.25 * ay;
+    out(node, 2) = 0.25 * az;
 }
 
 // A candidate's coil frame mapped straight into fractional grid indices. The translation is taken
@@ -117,7 +116,7 @@ __device__ __forceinline__ CandidateMap candidate_map(const double* __restrict__
     CandidateMap c;
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
-        c.a[i] = static_cast<float>((frame[i * 4 + 3] * 1e-3 - g.origin[i]) / g.spacing[i]);
+        c.a[i] = static_cast<float>(__fma_rn(frame[i * 4 + 3], 1e-3, -g.origin[i]) / g.spacing[i]);
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
             c.rot[i][j] = static_cast<float>(frame[i * 4 + j]);
@@ -169,6 +168,7 @@ __device__ __forceinline__ void add_source(float (&out)[D * 3], float dx, float 
 #pragma unroll
     for (int d = 0; d < D; ++d) {
         const float wx = w[3 * d], wy = w[3 * d + 1], wz = w[3 * d + 2];
+        // Keep the cross products unfused: fusing one would round only the other.
         out[3 * d + 0] = fmaf(g, wy * dz - wz * dy, out[3 * d + 0]);
         out[3 * d + 1] = fmaf(g, wz * dx - wx * dz, out[3 * d + 1]);
         out[3 * d + 2] = fmaf(g, wx * dy - wy * dx, out[3 * d + 2]);
@@ -282,12 +282,12 @@ __global__ void __launch_bounds__(kBlock)
             float m[3];
 #pragma unroll
             for (int i = 0; i < 3; ++i) {
-                m[i] = c.rot[i][0] * mx + c.rot[i][1] * my + c.rot[i][2] * mz;
+                m[i] = __fmaf_rn(c.rot[i][2], mz, __fmaf_rn(c.rot[i][1], my, c.rot[i][0] * mx));
             }
 #pragma unroll
             for (int d = 0; d < D; ++d) {
-                e[d] += static_cast<double>(m[0] * qv[3 * d] + m[1] * qv[3 * d + 1] +
-                                            m[2] * qv[3 * d + 2]);
+                e[d] += static_cast<double>(__fmaf_rn(
+                    m[2], qv[3 * d + 2], __fmaf_rn(m[1], qv[3 * d + 1], m[0] * qv[3 * d])));
             }
         }
     }
@@ -375,16 +375,18 @@ __global__ void __launch_bounds__(kBlock)
     if (p >= g.points()) return;
     int ip[3];
     decode_point(p, g, ip);
-    const double x = g.origin[0] + ip[0] * g.spacing[0];
-    const double y = g.origin[1] + ip[1] * g.spacing[1];
-    const double z = g.origin[2] + ip[2] * g.spacing[2];
+    const double x = __fma_rn(ip[0], g.spacing[0], g.origin[0]);
+    const double y = __fma_rn(ip[1], g.spacing[1], g.origin[1]);
+    const double z = __fma_rn(ip[2], g.spacing[2], g.origin[2]);
     unsigned char hit = 0;
     for (int c = 0; c < n_centers && !hit; ++c) {
         const double dx = x - origins[3 * c];
         const double dy = y - origins[3 * c + 1];
         const double dz = z - origins[3 * c + 2];
-        const double h = dx * axes[3 * c] + dy * axes[3 * c + 1] + dz * axes[3 * c + 2];
-        const double rho = sqrt(fmax(dx * dx + dy * dy + dz * dz - h * h, 0.0));
+        const double h =
+            __fma_rn(dz, axes[3 * c + 2], __fma_rn(dy, axes[3 * c + 1], dx * axes[3 * c]));
+        const double rho = sqrt(
+            fmax(__fma_rn(-h, h, __fma_rn(dz, dz, __fma_rn(dy, dy, dx * dx))), 0.0));
         const int ir = static_cast<int>(rho / cell);
         const int ih = static_cast<int>(floor((h - h0) / cell));
         if (ir < n_rho && ih >= 0 && ih < n_h) {
@@ -547,6 +549,7 @@ __global__ void __launch_bounds__(kSampleBlock)
                 for (int d = 0; d < D; ++d) {
                     const float* a = aw[k] + 3 * d;
                     const float* m = am[k] + 3 * d;
+                    // Keep the cross products unfused: fusing one would round only the other.
                     sum[k][3 * d] += static_cast<double>(a[1] * pz[k] - a[2] * py[k] - m[0]);
                     sum[k][3 * d + 1] += static_cast<double>(a[2] * px[k] - a[0] * pz[k] - m[1]);
                     sum[k][3 * d + 2] += static_cast<double>(a[0] * py[k] - a[1] * px[k] - m[2]);

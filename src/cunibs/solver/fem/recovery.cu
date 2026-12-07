@@ -110,33 +110,34 @@ __device__ bool solve_spd4_e0(const double a[4][4], double out[4]) {
     const double floor_pivot = 1e-12 * a[0][0];
     for (int j = 0; j < N; ++j) {
         double d = a[j][j];
-        for (int k = 0; k < j; ++k) d -= l[j][k] * l[j][k];
+        for (int k = 0; k < j; ++k) d = __fma_rn(-l[j][k], l[j][k], d);
         if (!(d > floor_pivot)) return false;
         l[j][j] = sqrt(d);
         for (int i = j + 1; i < N; ++i) {
             double s = a[i][j];
-            for (int k = 0; k < j; ++k) s -= l[i][k] * l[j][k];
+            for (int k = 0; k < j; ++k) s = __fma_rn(-l[i][k], l[j][k], s);
             l[i][j] = s / l[j][j];
         }
     }
     double y[N];
     for (int i = 0; i < N; ++i) {
         double s = (i == 0) ? 1.0 : 0.0;
-        for (int k = 0; k < i; ++k) s -= l[i][k] * y[k];
+        for (int k = 0; k < i; ++k) s = __fma_rn(-l[i][k], y[k], s);
         y[i] = s / l[i][i];
     }
     for (int i = N - 1; i >= 0; --i) {
         double s = y[i];
-        for (int k = i + 1; k < N; ++k) s -= l[k][i] * out[k];
+        for (int k = i + 1; k < N; ++k) s = __fma_rn(-l[k][i], out[k], s);
         out[i] = s / l[i][i];
     }
     return true;
 }
 
-__device__ __forceinline__ void tet_barycentre(Vec3View<const double> nodes_mm,
-                                               Tet4View<const int> tet_nodes, int e,
-                                               double b[3]) {
-    b[0] = b[1] = b[2] = 0.0;
+// d = b_e - x_n, the element's barycentre relative to the patch node.
+__device__ __forceinline__ void barycentre_offset(Vec3View<const double> nodes_mm,
+                                                  Tet4View<const int> tet_nodes, int e,
+                                                  const double xn[3], double d[3]) {
+    double b[3] = {0.0, 0.0, 0.0};
     const cuda::std::array<int, 4> t = load_tet_nodes(tet_nodes, e);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -145,17 +146,17 @@ __device__ __forceinline__ void tet_barycentre(Vec3View<const double> nodes_mm,
         b[1] += nodes_mm(n, 1);
         b[2] += nodes_mm(n, 2);
     }
-    b[0] *= 0.25;
-    b[1] *= 0.25;
-    b[2] *= 0.25;
+    d[0] = 0.25 * b[0] - xn[0];
+    d[1] = 0.25 * b[1] - xn[1];
+    d[2] = 0.25 * b[2] - xn[2];
 }
 
 // w_c = z . p~(b_e), the fit evaluated at one patch element in the node-centred, radius-scaled
-// frame p~ = [1, (b_e - x_n)/h], given inv_h = 1/h.
-__device__ __forceinline__ double spr_corner_weight(const double z[4], const double b[3],
-                                                    const double xn[3], double inv_h) {
-    return z[0] + z[1] * (b[0] - xn[0]) * inv_h + z[2] * (b[1] - xn[1]) * inv_h +
-           z[3] * (b[2] - xn[2]) * inv_h;
+// frame p~ = [1, (b_e - x_n)/h], given d = b_e - x_n and inv_h = 1/h.
+__device__ __forceinline__ double spr_corner_weight(const double z[4], const double d[3],
+                                                    double inv_h) {
+    return __fma_rn(z[3] * d[2], inv_h,
+                    __fma_rn(z[2] * d[1], inv_h, __fma_rn(z[1] * d[0], inv_h, z[0])));
 }
 
 // Fitting in p~ rather than SimNIBS's absolute [1, x, y, z] is an affine change of basis, so the
@@ -194,10 +195,10 @@ __global__ void spr_weights_kernel(const double* __restrict__ nodes_mm,
     if (fit) {
         h = 0.0;
         for (int p = begin; p < end; ++p) {
-            double b[3];
-            tet_barycentre(nodes, tn, idx[p] >> 2, b);
+            double d[3];
+            barycentre_offset(nodes, tn, idx[p] >> 2, xn, d);
 #pragma unroll
-            for (int c = 0; c < 3; ++c) h = fmax(h, fabs(b[c] - xn[c]));
+            for (int c = 0; c < 3; ++c) h = fmax(h, fabs(d[c]));
         }
         fit = h > 0.0;
     }
@@ -205,14 +206,13 @@ __global__ void spr_weights_kernel(const double* __restrict__ nodes_mm,
     if (fit) {
         double a[4][4] = {};
         for (int p = begin; p < end; ++p) {
-            double b[3];
-            tet_barycentre(nodes, tn, idx[p] >> 2, b);
-            const double q[4] = {1.0, (b[0] - xn[0]) * inv_h, (b[1] - xn[1]) * inv_h,
-                                 (b[2] - xn[2]) * inv_h};
+            double d[3];
+            barycentre_offset(nodes, tn, idx[p] >> 2, xn, d);
+            const double q[4] = {1.0, d[0] * inv_h, d[1] * inv_h, d[2] * inv_h};
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
 #pragma unroll
-                for (int j = 0; j < 4; ++j) a[i][j] += q[i] * q[j];
+                for (int j = 0; j < 4; ++j) a[i][j] = __fma_rn(q[i], q[j], a[i][j]);
             }
         }
         fit = solve_spd4_e0(a, z);
@@ -226,9 +226,9 @@ __global__ void spr_weights_kernel(const double* __restrict__ nodes_mm,
     if (fit) {
         double lebesgue = 0.0;
         for (int p = begin; p < end; ++p) {
-            double b[3];
-            tet_barycentre(nodes, tn, idx[p] >> 2, b);
-            lebesgue += fabs(spr_corner_weight(z, b, xn, inv_h));
+            double d[3];
+            barycentre_offset(nodes, tn, idx[p] >> 2, xn, d);
+            lebesgue += fabs(spr_corner_weight(z, d, inv_h));
         }
         fit = lebesgue <= kMaxLebesgue;
     }
@@ -251,9 +251,9 @@ __global__ void spr_weights_kernel(const double* __restrict__ nodes_mm,
     }
 
     for (int p = begin; p < end; ++p) {
-        double b[3];
-        tet_barycentre(nodes, tn, idx[p] >> 2, b);
-        w[p] = static_cast<float>(spr_corner_weight(z, b, xn, inv_h));
+        double d[3];
+        barycentre_offset(nodes, tn, idx[p] >> 2, xn, d);
+        w[p] = static_cast<float>(spr_corner_weight(z, d, inv_h));
     }
 }
 
@@ -273,6 +273,7 @@ struct HarmonicBasis {
         p[1] = u;
         p[2] = v;
         p[3] = t;
+        // Leave these unfused: an FMA would round one square and not the other.
         p[4] = u * u - v * v;
         p[5] = v * v - t * t;
         p[6] = u * v;
@@ -297,13 +298,13 @@ struct CubicHarmonicBasis {
     __device__ __forceinline__ static void eval(double u, double v, double t, double p[kTerms]) {
         HarmonicBasis::eval(u, v, t, p);
         const double uu = u * u, vv = v * v, tt = t * t;
-        p[9] = t * (2.0 * tt - 3.0 * uu - 3.0 * vv);
+        p[9] = t * __fma_rn(-3.0, vv, __fma_rn(-3.0, uu, 2.0 * tt));
         p[10] = u * (4.0 * tt - uu - vv);
         p[11] = v * (4.0 * tt - uu - vv);
         p[12] = t * (uu - vv);
         p[13] = u * v * t;
-        p[14] = u * (uu - 3.0 * vv);
-        p[15] = v * (3.0 * uu - vv);
+        p[14] = u * __fma_rn(-3.0, vv, uu);
+        p[15] = v * __fma_rn(3.0, uu, -vv);
     }
 };
 
@@ -429,7 +430,7 @@ __device__ bool fit_gradient_weights(Vec3View<const double> nodes_m,
     for (int j = 0; j < N; ++j) {
         if (lane == j) {
             double d = s.a[j * Ld + j];
-            for (int k = 0; k < j; ++k) d -= s.a[j * Ld + k] * s.a[j * Ld + k];
+            for (int k = 0; k < j; ++k) d = __fma_rn(-s.a[j * Ld + k], s.a[j * Ld + k], d);
             if (!(d > floor_pivot)) {
                 *s.singular = 1;
             } else {
@@ -443,7 +444,7 @@ __device__ bool fit_gradient_weights(Vec3View<const double> nodes_m,
         const double inv_ljj = s.a[j * Ld + N];
         if (lane > j && lane < N) {
             double v = s.a[lane * Ld + j];
-            for (int k = 0; k < j; ++k) v -= s.a[lane * Ld + k] * s.a[j * Ld + k];
+            for (int k = 0; k < j; ++k) v = __fma_rn(-s.a[lane * Ld + k], s.a[j * Ld + k], v);
             s.a[lane * Ld + j] = v * inv_ljj;
         }
         __syncwarp();
@@ -458,12 +459,12 @@ __device__ bool fit_gradient_weights(Vec3View<const double> nodes_m,
         const int rhs_row = lane + 1;
         for (int i = 0; i < N; ++i) {
             double v = (i == rhs_row) ? 1.0 : 0.0;
-            for (int k = 0; k < i; ++k) v -= s.a[i * Ld + k] * y[k];
+            for (int k = 0; k < i; ++k) v = __fma_rn(-s.a[i * Ld + k], y[k], v);
             y[i] = v * s.a[i * Ld + N];
         }
         for (int i = N - 1; i >= 0; --i) {
             double v = y[i];
-            for (int k = i + 1; k < N; ++k) v -= s.a[k * Ld + i] * zc[k];
+            for (int k = i + 1; k < N; ++k) v = __fma_rn(-s.a[k * Ld + i], zc[k], v);
             zc[i] = v * s.a[i * Ld + N];
         }
     }
@@ -591,8 +592,8 @@ __device__ __forceinline__ float two_sum(float a, float b, float& e) {
 // runs. A thread walking a whole patch alone would touch a line of its own on every load, and the
 // kernel would move several times the bytes it reads.
 //
-// Every operation is an explicit round-to-nearest intrinsic. nvcc may otherwise fuse a multiply
-// into the add after it in one instantiation and not another, and the result would depend on K.
+// Every operation is an explicit round-to-nearest intrinsic, so no build flag can fuse a step of
+// the compensated sums.
 constexpr int kHprLanes = 8;
 template <int K>
 __global__ void hpr_grad_kernel(const float* __restrict__ v_hi, const float* __restrict__ v_lo,
