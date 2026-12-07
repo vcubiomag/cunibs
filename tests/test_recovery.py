@@ -1159,3 +1159,23 @@ def test_apply_recovery_takes_the_potential_solve_grounded_returns(cp, cube_subj
     column = apply_recovery(op, n_tet, potential=v[:, None], dadt_nodes=dadt)
     assert len(one.magnE) == 1
     np.testing.assert_array_equal(cp.asnumpy(one.magnE[0]), cp.asnumpy(column.magnE[0]))
+
+
+def test_recovery_refuses_inputs_shorter_than_the_mesh(cp, cube_op, harmonic_op):
+    """The patches index elements and nodes, and nothing on the device bounds them."""
+    from cunibs.fem import apply_recovery
+
+    ctx, op = cube_op
+    n_tet = ctx.mesh.n_tets
+    with pytest.raises(ValueError, match=f"one row for each of the mesh's {n_tet} tetrahedra"):
+        apply_recovery(op, n_tet, elements=[cp.zeros((n_tet - 1, 3), dtype=cp.float32)])
+    ctx, op = harmonic_op
+    n = ctx.mesh.n_nodes
+    for rows_v, rows_a in ((n - 1, n), (n, n - 1)):
+        with pytest.raises(ValueError, match=f"one row for each of the mesh's {n} nodes"):
+            apply_recovery(
+                op,
+                ctx.mesh.n_tets,
+                potential=cp.zeros((rows_v, 1)),
+                dadt_nodes=cp.zeros((rows_a, 3), dtype=cp.float32),
+            )

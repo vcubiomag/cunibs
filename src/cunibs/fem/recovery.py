@@ -326,6 +326,7 @@ class RecoveryOperator:
     slot_of_corner: cp.ndarray
     slot_node: cp.ndarray
     n_slots: int
+    n_nodes: int
     slot_tag: cp.ndarray | None = None
     status: cp.ndarray | None = None
     spr_fallbacks: int = 0
@@ -390,6 +391,7 @@ def _build_harmonic_operator(
             slot_node=arena.keep(slots.slot_node),
             slot_tag=arena.keep(slots.slot_tag),
             n_slots=n_slots,
+            n_nodes=int(ctx.n_nodes),
             status=status,
             fitted=set(),
             tags=frozenset(int(t) for t in cp.asnumpy(cp.unique(slots.slot_tag))),
@@ -476,6 +478,7 @@ def _build_spr_operator(ctx: SolverContext, mode: Recovery) -> RecoveryOperator:
         slot_node=slot_node,
         slot_tag=slot_tag,
         n_slots=int(slot_node.shape[0]),
+        n_nodes=n_nodes,
         spr_fallbacks=n_fallback,
     )
 
@@ -605,10 +608,16 @@ def apply_recovery_into(
                 f"{missing}=. Pass the solve's v block and the nodal dA/dt it was built from."
             )
         dadt = dadt_nodes.reshape(dadt_nodes.shape[0], -1, 3)
+        # The patches index nodes, and nothing on the device bounds them.
+        if potential.shape[0] != op.n_nodes or dadt.shape[0] != op.n_nodes:
+            raise ValueError(
+                f"potential and dadt_nodes must have one row for each of the mesh's "
+                f"{op.n_nodes} nodes, got {potential.shape[0]} and {dadt.shape[0]}."
+            )
         if dadt.shape[1] != 1:
             _check_width(int(dadt.shape[1]), out, op.mode)
-        n_nodes, k = int(potential.shape[0]), len(out.E_slots)
-        work = cp.empty(hpr_grad_work_size(n_nodes, k), dtype=cp.float32)
+        k = len(out.E_slots)
+        work = cp.empty(hpr_grad_work_size(op.n_nodes, k), dtype=cp.float32)
         hpr_grad(
             potential,
             op.w,
@@ -628,6 +637,12 @@ def apply_recovery_into(
                 "elements=."
             )
         _check_width(len(elements), out, op.mode)
+        n_tet = int(op.slot_of_corner.shape[0]) // 4
+        if any(e.shape[0] != n_tet for e in elements):
+            raise ValueError(
+                f"Each of elements must have one row for each of the mesh's {n_tet} "
+                f"tetrahedra, got {[int(e.shape[0]) for e in elements]}."
+            )
         recover_nodes(list(elements), op.w, op.ptr, op.idx, out.E_slots, stream)
     recover_elements(out.E_slots, op.slot_of_corner, out.E, out.magnE, stream, elements_out)
 
