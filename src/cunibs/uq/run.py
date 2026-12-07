@@ -339,9 +339,10 @@ class _ReducedBasis:
     ``std(s_s) std(s_t) |rhs|``, weighted by how often the pair appears in the Taylor series.
 
     Every per-placement quantity is a function of the mesh, the placement, and the draws' centre
-    and spread, and a draw's guess reads nothing else but its own sigma. Keep it that way. x0 cannot move a draw outside ``pre.tolerance``, but it does decide
-    where inside it the draw lands, so anything reaching x0 from the ensemble (a basis grown from
-    earlier draws, a size-dependent batched solve) makes a draw's last digits depend on the batch.
+    and spread, and a draw's guess reads nothing else but its own sigma. Keep it that way. x0
+    cannot move a draw outside ``pre.tolerance``, but it does decide where inside it the draw
+    lands, so anything reaching x0 from the ensemble (a basis grown from earlier draws, a
+    size-dependent batched solve) makes a draw's last digits depend on the batch.
     """
 
     def __init__(
@@ -498,8 +499,9 @@ def run_conductivity_uq(
 
     The coil field and the per-tissue RHS/stiffness components are σ-independent and built once.
     Each draw's operator is applied from the stiffness components with its own conductivities and
-    its RHS is a small GEMV, solved against a preconditioner built at ``draws.center``. A draw that misses tolerance falls back to a per-draw preconditioner rebuild,
-    so accuracy never depends on the preconditioner tracking the sample.
+    its RHS is a small GEMV, solved against a preconditioner built at ``draws.center``. A draw
+    that misses tolerance falls back to a per-draw preconditioner rebuild, so accuracy never
+    depends on the preconditioner tracking the sample.
 
     Every draw records the gray-matter ``percentiles`` of ``|E|``, the volume at or above half the
     99.9th percentile, and the centre of gravity of that volume. ``record_rois``, a

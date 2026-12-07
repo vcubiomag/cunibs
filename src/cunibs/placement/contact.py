@@ -388,8 +388,8 @@ _normal_cols = cp.ElementwiseKernel(
 )
 
 
-# Points (..., 3) into a frame given as its origin then its three axes, written in fp32: an fp64
-# matrix product would run on the consumer GPUs' slow fp64 units.
+# Points (..., 3) into a frame given as its origin then its three axes, as fp32. The difference
+# from the origin is taken in fp64, where the head's coordinates would cost fp32 its low digits.
 _into_frame = cp.ElementwiseKernel(
     "raw float64 p, raw float64 f",
     "float32 out",
