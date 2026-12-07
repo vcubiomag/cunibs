@@ -11,14 +11,13 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import numpy.typing as npt
 
-from cunibs import metrics
-
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping
     from pathlib import Path
 
     import h5py
 
+    from cunibs import metrics
     from cunibs.adm.target import ResolvedTarget
 
 # Root attributes that describe the run rather than the result, read back as a unit. Additive, so
@@ -97,15 +96,15 @@ def write_metrics(grp: h5py.Group, m: metrics.FieldMetrics) -> None:
 
 
 def read_metrics(grp: h5py.Group) -> metrics.FieldMetrics:
-    return metrics.FieldMetrics(
-        region=cast("metrics.Region", str(grp.attrs["region"])),
-        peak_magnE=float(grp.attrs["peak_magnE"]),
-        peak_location_mm=np.asarray(grp["peak_location_mm"]),
-        center_of_gravity_mm=np.asarray(grp["center_of_gravity_mm"]),
-        region_volume_m3=float(grp.attrs["region_volume_m3"]),
-        focality_m3={k: float(v) for k, v in grp["focality_m3"].attrs.items()},
-        distribution={k: float(v) for k, v in grp["distribution"].attrs.items()},
-    )
+    return {
+        "region": cast("metrics.Region", str(grp.attrs["region"])),
+        "peak_magnE": float(grp.attrs["peak_magnE"]),
+        "peak_location_mm": np.asarray(grp["peak_location_mm"]),
+        "center_of_gravity_mm": np.asarray(grp["center_of_gravity_mm"]),
+        "region_volume_m3": float(grp.attrs["region_volume_m3"]),
+        "focality_m3": {k: float(v) for k, v in grp["focality_m3"].attrs.items()},
+        "distribution": {k: float(v) for k, v in grp["distribution"].attrs.items()},
+    }
 
 
 def check_format_version(h5f: h5py.File, path: str | Path, expected: int) -> None:

@@ -7,15 +7,14 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn
+from typing import Any, Literal, NamedTuple, NoReturn
 
 import cupy as cp
 import h5py
 import numpy as np
 import numpy.typing as npt
 
-if TYPE_CHECKING:
-    from collections.abc import Sequence
+from cunibs._common import check_format_version, corrupt_as_value_error
 
 _ELEM_TYPE_TRIANGLE = 2
 _ELEM_TYPE_TET = 4
@@ -417,27 +416,18 @@ def _shape_problem(arrays: MeshArrays) -> str | None:
 
 def parse_h5(mesh_file: Path) -> MeshArrays:
     """Read a mesh written by :meth:`HeadMesh.save`, applying the checks the .msh parser makes."""
-    try:
-        with h5py.File(mesh_file, "r") as f:
-            stored = int(f.attrs.get("format_version", 0))
-            if stored != _H5_FORMAT_VERSION:
-                raise ValueError(
-                    f"{mesh_file}: mesh format version {stored} is not readable by this version "
-                    f"of cuNIBS (expected {_H5_FORMAT_VERSION})"
-                )
-            missing = [name for name in _H5_DTYPES if name not in f]
-            if missing:
-                raise ValueError(f"{mesh_file}: no {', '.join(missing)} dataset")
-            arrays = MeshArrays(
-                f["nodes_mm"][...].astype(np.float64, copy=False),
-                f["tet_nodes"][...].astype(np.int32, copy=False),
-                f["tet_tags"][...].astype(np.int32),
-                f["surf_tris"][...].astype(np.int32, copy=False),
-                f["surf_tags"][...].astype(np.int32),
-            )
-    # h5py reports damage inside a valid file as whichever of these its failing step raises.
-    except (RuntimeError, KeyError, TypeError) as exc:
-        raise ValueError(f"{mesh_file}: corrupt HDF5 file: {exc}") from exc
+    with corrupt_as_value_error(mesh_file), h5py.File(mesh_file, "r") as f:
+        check_format_version(f, mesh_file, _H5_FORMAT_VERSION)
+        missing = [name for name in _H5_DTYPES if name not in f]
+        if missing:
+            raise ValueError(f"{mesh_file}: no {', '.join(missing)} dataset")
+        arrays = MeshArrays(
+            f["nodes_mm"][...].astype(np.float64, copy=False),
+            f["tet_nodes"][...].astype(np.int32, copy=False),
+            f["tet_tags"][...].astype(np.int32),
+            f["surf_tris"][...].astype(np.int32, copy=False),
+            f["surf_tags"][...].astype(np.int32),
+        )
 
     if (problem := _shape_problem(arrays)) is not None:
         raise ValueError(f"{mesh_file}: {problem}")
