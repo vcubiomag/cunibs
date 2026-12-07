@@ -204,38 +204,15 @@ class TreeField:
     theta: float
 
     def at(self, points_mm: npt.ArrayLike, group_mm: float = GROUP_MM) -> cp.ndarray:
-        """``Q`` at world points ``(N, 3)`` in mm, as ``(N, D, 3)`` float32 in SI units."""
-        return self.at_sets([(points_mm, group_mm)])[0]
-
-    def at_sets(self, sets: list[tuple[npt.ArrayLike, float]]) -> list[cp.ndarray]:
-        """``Q`` at several point sets, each grouped in cubes of its own size, in one pass."""
-        pts = [cp.asarray(p, dtype=cp.float64).reshape(-1, 3) for p, _ in sets]
-        sizes = [int(p.shape[0]) for p in pts]
-        d = self.n_directions
-        if sum(sizes) == 0:
-            return [cp.empty((n, d, 3), dtype=cp.float32) for n in sizes]
-        res = self.at_grouped(
-            cp.concatenate(pts),
-            cp.concatenate(
-                [cp.full(n, g, dtype=cp.float64) for n, (_, g) in zip(sizes, sets, strict=True)]
-            ),
-            cp.concatenate([cp.full(n, k, dtype=cp.int64) for k, n in enumerate(sizes)]),
-        )
-        bounds = np.cumsum([0, *sizes])
-        return [res[bounds[k] : bounds[k + 1]].reshape(-1, d, 3) for k in range(len(sets))]
-
-    def at_grouped(
-        self, points_mm: cp.ndarray, group_mm: cp.ndarray, set_id: cp.ndarray
-    ) -> cp.ndarray:
-        """``Q`` at world points ``(N, 3)`` as ``(N, D * 3)``, each point grouped with those of its
-        set in its cube of side ``group_mm``. A point's value depends only on its cube."""
+        """``Q`` at world points ``(N, 3)`` in mm, as ``(N, D, 3)`` float32 in SI units. Each point
+        is grouped with those in its cube of side ``group_mm``, and its value depends only on that
+        cube."""
         tree = self.tree
-        n = int(points_mm.shape[0])
-        out = cp.empty((n, 3 * self.n_directions), dtype=cp.float32)
+        points = cp.ascontiguousarray(cp.asarray(points_mm, dtype=cp.float64).reshape(-1, 3))
+        out = cp.empty((int(points.shape[0]), 3 * self.n_directions), dtype=cp.float32)
         qtree_at(
-            cp.ascontiguousarray(points_mm, dtype=cp.float64),
-            cp.ascontiguousarray(group_mm, dtype=cp.float64),
-            cp.ascontiguousarray(set_id, dtype=cp.int64),
+            points,
+            float(group_mm),
             cp.asarray(np.asarray(tree.center, dtype=np.float64)),
             tree.box,
             tree.pt_lo,
@@ -252,7 +229,7 @@ class TreeField:
             out,
             cp.cuda.get_current_stream().ptr,
         )
-        return out
+        return out.reshape(-1, self.n_directions, 3)
 
 
 def _records(tree: SourceTree, n_dir: int, order: int) -> cp.ndarray:

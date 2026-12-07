@@ -320,13 +320,12 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
                                    cudaStream_t stream);
 
 // The tree field at points (n, 3) (world mm), out (n, 3 n_dir) = scale * Q: each point grouped
-// with those of its set (set_id, below 2^15) in its cube of side group_mm about the tree's
-// centre, so that its value depends on that cube alone.
-void launch_qtree_at(const double* points, const double* group_mm, const std::int64_t* set_id,
-                     int n, const double* center, const float* box, const int* pt_lo,
-                     const int* pt_hi, const int* child_lo, const int* child_hi, const int* slot,
-                     float theta, int n_src, int order, const float* rec, int n_dir,
-                     double scale, float* out, cudaStream_t stream);
+// with those in its cube of side group_mm about the tree's centre, so that its value depends on
+// that cube alone.
+void launch_qtree_at(const double* points, double group_mm, int n, const double* center,
+                     const float* box, const int* pt_lo, const int* pt_hi, const int* child_lo,
+                     const int* child_hi, const int* slot, float theta, int n_src, int order,
+                     const float* rec, int n_dir, double scale, float* out, cudaStream_t stream);
 
 // The tree's point records (see qtree_record_floats) of the adjoint weights of the potentials lam
 // (n_dir, n_nodes): record p is node order[p] at src[p] (fp32, 3 floats), with each set's 1/4 sum

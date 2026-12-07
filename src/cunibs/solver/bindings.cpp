@@ -1406,27 +1406,26 @@ NB_MODULE(_solver_ext, m) {
 
     m.def(
         "qtree_at",
-        [](const In<Rows3d>& points, const In<f64_1d>& group_mm, const In<i64_1d>& set_id,
-           const In<f64_1d>& center, const In<Rows4f>& box, const In<i32_1d>& pt_lo,
+        [](const In<Rows3d>& points, double group_mm, const In<f64_1d>& center,
+           const In<Rows4f>& box, const In<i32_1d>& pt_lo,
            const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo, const In<i32_1d>& child_hi,
            const In<i32_1d>& slot, float theta, int n_src, int order, const In<f32_1d>& rec,
            int n_dir, double scale, const f32_2d& out, Stream stream) {
             const std::size_t n = points.shape(0);
-            require(group_mm.shape(0) == n && set_id.shape(0) == n && center.shape(0) == 3 &&
-                        out.shape(0) == n && extent(out, 1) == 3 * n_dir &&
-                        slot.shape(0) == box.shape(0),
+            require(group_mm > 0.0 && center.shape(0) == 3 && out.shape(0) == n &&
+                        extent(out, 1) == 3 * n_dir && slot.shape(0) == box.shape(0),
                     "qtree_at: shape mismatch");
-            launch_qtree_at(points.data(), group_mm.data(), set_id.data(), narrow(n),
-                            center.data(), box.data(), pt_lo.data(), pt_hi.data(),
+            launch_qtree_at(points.data(), group_mm, narrow(n), center.data(), box.data(),
+                            pt_lo.data(), pt_hi.data(),
                             child_lo.data(), child_hi.data(), slot.data(), theta, n_src, order,
                             rec.data(), n_dir, scale, out.data(), stream);
         },
-        native_call, dev("points"), dev("group_mm"), dev("set_id"), dev("center"), dev("box"),
+        native_call, dev("points"), nb::arg("group_mm"), dev("center"), dev("box"),
         dev("pt_lo"), dev("pt_hi"), dev("child_lo"), dev("child_hi"), dev("slot"),
         nb::arg("theta"), nb::arg("n_src"), nb::arg("order"), dev("rec"), nb::arg("n_dir"),
         nb::arg("scale"), dev("out"), nb::arg("stream"),
-        "The tree field (n, 3 n_dir) at world points, each grouped with its set's points in its "
-        "cube of side group_mm.");
+        "The tree field (n, 3 n_dir) at world points, each grouped with the points in its cube "
+        "of side group_mm.");
 
     m.def(
         "contact_evaluate",

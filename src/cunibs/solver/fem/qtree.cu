@@ -1201,22 +1201,22 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
 
 namespace {
 
-// Each point's group key: its set, then its cube of side group_mm about the tree centre, 16 bits
-// a coordinate, so that sorting the keys gathers every group.
+// Each point's group key: its cube of side group_mm about the tree centre, 16 bits a coordinate,
+// so that sorting the keys gathers every group.
 constexpr std::int64_t kKeyBias = 1 << 15;
+constexpr int kKeyBits = 48;
 
-__global__ void at_key_kernel(const double* __restrict__ points, const double* __restrict__ gmm,
-                              const std::int64_t* __restrict__ set_id, int n,
+__global__ void at_key_kernel(const double* __restrict__ points, double group_mm, int n,
                               const double* __restrict__ center,
                               unsigned long long* __restrict__ key, int* __restrict__ index,
                               int* __restrict__ fault) {
     const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= n) return;
-    unsigned long long k = static_cast<unsigned long long>(set_id[i]);
-    bool bad = set_id[i] < 0 || set_id[i] >= kKeyBias;
+    unsigned long long k = 0;
+    bool bad = false;
     for (int c = 0; c < 3; ++c) {
         const std::int64_t cell =
-            static_cast<std::int64_t>(floor((points[3 * i + c] - center[c]) / gmm[i])) + kKeyBias;
+            static_cast<std::int64_t>(floor((points[3 * i + c] - center[c]) / group_mm)) + kKeyBias;
         bad |= cell < 0 || cell >= 2 * kKeyBias;
         k = (k << 16) | static_cast<unsigned long long>(cell & 0xffff);
     }
@@ -1235,7 +1235,7 @@ __global__ void at_head_kernel(const unsigned long long* __restrict__ key, int n
 
 // Points in sorted order about the tree centre (fp32), and each group's cube (centre, radius)
 // and range; totals = (groups, points).
-__global__ void at_group_kernel(const double* __restrict__ points, const double* __restrict__ gmm,
+__global__ void at_group_kernel(const double* __restrict__ points, double group_mm,
                                 const int* __restrict__ perm, const int* __restrict__ head,
                                 const int* __restrict__ gid, int n,
                                 const double* __restrict__ center, float* __restrict__ pts,
@@ -1257,7 +1257,7 @@ __global__ void at_group_kernel(const double* __restrict__ points, const double*
     }
     if (!head[j]) return;
     const int g = gid[j];
-    const double s = gmm[i];
+    const double s = group_mm;
     groups[g] = make_float4(static_cast<float>((floor(rel[0] / s) + 0.5) * s),
                             static_cast<float>((floor(rel[1] / s) + 0.5) * s),
                             static_cast<float>((floor(rel[2] / s) + 0.5) * s),
@@ -1276,8 +1276,8 @@ __global__ void at_scatter_kernel(const float* __restrict__ res, const int* __re
 
 }  // namespace
 
-void launch_qtree_at(const double* points, const double* group_mm, const std::int64_t* set_id,
-                     int n, const double* center, const float* box, const int* pt_lo,
+void launch_qtree_at(const double* points, double group_mm, int n, const double* center,
+                     const float* box, const int* pt_lo,
                      const int* pt_hi, const int* child_lo, const int* child_hi, const int* slot,
                      float theta, int n_src, int order, const float* rec, int n_dir,
                      double scale, float* out, cudaStream_t stream) {
@@ -1295,17 +1295,17 @@ void launch_qtree_at(const double* points, const double* group_mm, const std::in
     zero_async(fault.get(), 1, stream, kOrigin, "fault");
     std::size_t sort_bytes = 0, scan_bytes = 0;
     check_cuda(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, key.get(), key_sorted.get(),
-                                               index.get(), perm.get(), n, 0, 64, stream),
+                                               index.get(), perm.get(), n, 0, kKeyBits, stream),
                kOrigin, "sort size");
     check_cuda(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, head.get(), gid.get(), n + 1,
                                              stream),
                kOrigin, "scan size");
     const ScratchBuffer<std::byte> temp =
         scratch_alloc<std::byte>(std::max(sort_bytes, scan_bytes), stream, kOrigin, "temp");
-    at_key_kernel<<<grid_for(n), kBlock, 0, stream>>>(points, group_mm, set_id, n, center,
-                                                      key.get(), index.get(), fault.get());
+    at_key_kernel<<<grid_for(n), kBlock, 0, stream>>>(points, group_mm, n, center, key.get(),
+                                                      index.get(), fault.get());
     check_cuda(cub::DeviceRadixSort::SortPairs(temp.get(), sort_bytes, key.get(), key_sorted.get(),
-                                               index.get(), perm.get(), n, 0, 64, stream),
+                                               index.get(), perm.get(), n, 0, kKeyBits, stream),
                kOrigin, "sort");
     at_head_kernel<<<grid_for(n + 1), kBlock, 0, stream>>>(key_sorted.get(), n, head.get());
     check_cuda(cub::DeviceScan::ExclusiveSum(temp.get(), scan_bytes, head.get(), gid.get(), n + 1,
