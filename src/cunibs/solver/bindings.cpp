@@ -226,7 +226,7 @@ BlockResult as_tuple(PcgBlockResult r) {
 
 // The seat arrays a pose's kernels read, from the arrays its fields point into: geometries are
 // (x0, y0, step), shapes (nx, ny), and the two tile lattices follow each other in planes and tops.
-SeatArgs seat_args(const In<f32_1d>& height, const std::array<float, 3>& geom,
+SeatArgs make_seat_args(const In<f32_1d>& height, const std::array<float, 3>& geom,
                    const std::array<int, 2>& shape, const In<Rows4f>& planes,
                    const In<f32_1d>& tops, const std::array<float, 6>& tile_geom,
                    const std::array<int, 4>& tile_shape, const In<f32_1d>& nmap,
@@ -298,7 +298,7 @@ PoseArgs pose_args(const SeatArgs& seat, const In<Rows3f>& dip_pos, const In<Row
     return a;
 }
 
-TreeField tree_field(const In<f64_1d>& center, const In<Rows4f>& box, const In<i32_1d>& pt_lo,
+TreeField make_tree_field(const In<f64_1d>& center, const In<Rows4f>& box, const In<i32_1d>& pt_lo,
                      const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo,
                      const In<i32_1d>& child_hi, const In<i32_1d>& slot, float theta, int n_src,
                      int order, const In<f32_1d>& rec, int n_dir, double scale) {
@@ -1278,17 +1278,35 @@ NB_MODULE(_solver_ext, m) {
         "The map's bounds over tiles of half nodes about each centre: planes (T, 4) = (height at "
         "the centre, slopes, rise above the plane), tops (T,) the largest height.");
 
+    // The two packs point into device arrays, which the pack keeps alive.
+    nb::class_<SeatArgs>(m, "SeatArgs",
+                         "A contact map and a coil's contact points, as the pose kernels read "
+                         "them.");
+    m.def("seat_args", &make_seat_args, dev("height"), nb::arg("geom"), nb::arg("shape"),
+          dev("planes"), dev("tops"), nb::arg("tile_geom"), nb::arg("tile_shape"), dev("nmap"),
+          nb::arg("ngeom"), nb::arg("nshape"), dev("clusters"), dev("cl_ptr"), dev("points"),
+          dev("supers"), dev("sup_ptr"), dev("sup_rep"), nb::keep_alive<0, 1>(),
+          nb::keep_alive<0, 4>(), nb::keep_alive<0, 5>(), nb::keep_alive<0, 8>(),
+          nb::keep_alive<0, 11>(), nb::keep_alive<0, 12>(), nb::keep_alive<0, 13>(),
+          nb::keep_alive<0, 14>(), nb::keep_alive<0, 15>(), nb::keep_alive<0, 16>(),
+          "The seat arrays of a contact map (height, planes, tops, nmap and their lattices) and "
+          "a coil's contact clusters.");
+
+    nb::class_<TreeField>(m, "TreeField", "A source tree and one field's records over it.");
+    m.def("tree_field", &make_tree_field, dev("center"), dev("box"), dev("pt_lo"), dev("pt_hi"),
+          dev("child_lo"), dev("child_hi"), dev("slot"), nb::arg("theta"), nb::arg("n_src"),
+          nb::arg("order"), dev("rec"), nb::arg("n_dir"), nb::arg("scale"),
+          nb::keep_alive<0, 1>(), nb::keep_alive<0, 2>(), nb::keep_alive<0, 3>(),
+          nb::keep_alive<0, 4>(), nb::keep_alive<0, 5>(), nb::keep_alive<0, 6>(),
+          nb::keep_alive<0, 7>(), nb::keep_alive<0, 11>(),
+          "A tree centred at center (world mm) with the records rec of n_src sources, opened "
+          "at theta; scale multiplies the field.");
+
     m.def(
         "contact_pose",
         [](const In<Dev<double, -1, 5>>& params, const std::array<double, 12>& frame,
-           const In<f32_1d>& height, const std::array<float, 3>& geom,
-           const std::array<int, 2>& shape, const In<Rows4f>& planes, const In<f32_1d>& tops,
-           const std::array<float, 6>& tile_geom, const std::array<int, 4>& tile_shape,
-           const In<f32_1d>& nmap, const std::array<float, 3>& ngeom,
-           const std::array<int, 2>& nshape, const In<Dev<float, -1, 12>>& clusters,
-           const In<i32_1d>& cl_ptr, const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
-           const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep, const Frames& frames,
-           const f32_1d& seat, const i32_1d& flags, Stream stream) {
+           const SeatArgs& seat_args, const Frames& frames, const f32_1d& seat,
+           const i32_1d& flags, Stream stream) {
             const std::size_t n = params.shape(0);
             require(frames.shape(0) == n && seat.shape(0) == n && flags.shape(0) == n,
                     "contact_pose: frames, seat and flags must be per pose");
@@ -1299,17 +1317,11 @@ NB_MODULE(_solver_ext, m) {
                 f.t2[i] = frame[6 + i];
                 f.n0[i] = frame[9 + i];
             }
-            launch_contact_pose(
-                params.data(), narrow(n), f,
-                seat_args(height, geom, shape, planes, tops, tile_geom, tile_shape, nmap, ngeom,
-                          nshape, clusters, cl_ptr, points, supers, sup_ptr, sup_rep),
-                frames.data(), seat.data(), flags.data(), stream);
+            launch_contact_pose(params.data(), narrow(n), f, seat_args, frames.data(), seat.data(),
+                                flags.data(), stream);
         },
-        native_call, dev("params"), nb::arg("frame"), dev("height"), nb::arg("geom"),
-        nb::arg("shape"), dev("planes"), dev("tops"), nb::arg("tile_geom"), nb::arg("tile_shape"),
-        dev("nmap"), nb::arg("ngeom"), nb::arg("nshape"), dev("clusters"), dev("cl_ptr"),
-        dev("points"), dev("supers"), dev("sup_ptr"), dev("sup_rep"), dev("frames"), dev("seat"),
-        dev("flags"), nb::arg("stream"),
+        native_call, dev("params"), nb::arg("frame"), nb::arg("seat_args"), dev("frames"),
+        dev("seat"), dev("flags"), nb::arg("stream"),
         "World frames (P, 4, 4), seats (P,) and fault flags (P,) of poses (P, 5) = (u, v, theta, "
         "a, b) resting on a contact map. frame is the map frame: origin, t1, t2, n0.");
 
@@ -1349,51 +1361,36 @@ NB_MODULE(_solver_ext, m) {
         "lattice_sample",
         [](const u8_1d& need, const u8_1d& sampled, const In<FieldLevels>& levels,
            std::int64_t n_blocks, int group_nodes, int dilate, const In<f64_1d>& origin,
-           const In<f64_1d>& basis, const In<f64_1d>& center, const In<Rows4f>& box,
-           const In<i32_1d>& pt_lo, const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo,
-           const In<i32_1d>& child_hi, const In<i32_1d>& slot, float theta, int n_src, int order,
-           const In<f32_1d>& rec, int n_dir, double scale, const f32_1d& q, int nf,
+           const In<f64_1d>& basis, const TreeField& tree, const f32_1d& q, int nf,
            const f32_1d& fine, Stream stream) {
             const std::size_t n_all = need.shape(0);
             require(sampled.shape(0) == n_all &&
                         q.shape(0) == n_all * static_cast<std::size_t>(nf) &&
-                        origin.shape(0) == 3 && basis.shape(0) == 9 && nf >= 3 * n_dir &&
+                        origin.shape(0) == 3 && basis.shape(0) == 9 && nf >= 3 * tree.n_dir &&
                         nf <= 12 && nf % 4 == 0,
                     "lattice_sample: shape mismatch");
             return launch_lattice_sample(
                 need.data(), sampled.data(), static_cast<std::int64_t>(n_all),
                 field_levels(levels), extent(levels), narrow(n_blocks), group_nodes, dilate,
-                origin.data(), basis.data(),
-                tree_field(center, box, pt_lo, pt_hi, child_lo, child_hi, slot, theta, n_src,
-                           order, rec, n_dir, scale),
-                q.data(), nf, fine.data(), stream);
+                origin.data(), basis.data(), tree, q.data(), nf, fine.data(), stream);
         },
-        native_call, dev("need"), dev("sampled"), dev("levels"), nb::arg("n_blocks"), nb::arg("group_nodes"), nb::arg("dilate"), dev("origin"), dev("basis"),
-        dev("center"), dev("box"), dev("pt_lo"), dev("pt_hi"), dev("child_lo"), dev("child_hi"),
-        dev("slot"), nb::arg("theta"), nb::arg("n_src"), nb::arg("order"), dev("rec"),
-        nb::arg("n_dir"), nb::arg("scale"), dev("q"), nb::arg("nf"), dev("fine"), nb::arg("stream"),
+        native_call, dev("need"), dev("sampled"), dev("levels"), nb::arg("n_blocks"),
+        nb::arg("group_nodes"), nb::arg("dilate"), dev("origin"), dev("basis"), nb::arg("tree"),
+        dev("q"), nb::arg("nf"), dev("fine"), nb::arg("stream"),
         "Sample the tree field at the wanted nodes of graded lattices into q, in the lattices' "
         "frame; returns how many.");
 
     m.def(
         "qtree_at",
-        [](const In<Rows3d>& points, double group_mm, const In<f64_1d>& center,
-           const In<Rows4f>& box, const In<i32_1d>& pt_lo,
-           const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo, const In<i32_1d>& child_hi,
-           const In<i32_1d>& slot, float theta, int n_src, int order, const In<f32_1d>& rec,
-           int n_dir, double scale, const f32_2d& out, Stream stream) {
+        [](const In<Rows3d>& points, double group_mm, const TreeField& tree, const f32_2d& out,
+           Stream stream) {
             const std::size_t n = points.shape(0);
-            require(group_mm > 0.0 && out.shape(0) == n && extent(out, 1) == 3 * n_dir,
+            require(group_mm > 0.0 && out.shape(0) == n && extent(out, 1) == 3 * tree.n_dir,
                     "qtree_at: shape mismatch");
-            launch_qtree_at(points.data(), group_mm, narrow(n),
-                            tree_field(center, box, pt_lo, pt_hi, child_lo, child_hi, slot, theta,
-                                       n_src, order, rec, n_dir, scale),
-                            out.data(), stream);
+            launch_qtree_at(points.data(), group_mm, narrow(n), tree, out.data(), stream);
         },
-        native_call, dev("points"), nb::arg("group_mm"), dev("center"), dev("box"),
-        dev("pt_lo"), dev("pt_hi"), dev("child_lo"), dev("child_hi"), dev("slot"),
-        nb::arg("theta"), nb::arg("n_src"), nb::arg("order"), dev("rec"), nb::arg("n_dir"),
-        nb::arg("scale"), dev("out"), nb::arg("stream"),
+        native_call, dev("points"), nb::arg("group_mm"), nb::arg("tree"), dev("out"),
+        nb::arg("stream"),
         "The tree field (n, 3 n_dir) at world points, each grouped with the points in its cube "
         "of side group_mm.");
 
@@ -1404,15 +1401,8 @@ NB_MODULE(_solver_ext, m) {
            const Dev<float, -1, 5>& path_s, const Dev<float, -1, 5>& best_x, const f64_1d& best_f,
            const i32_1d& gen, const i32_1d& done, const i32_1d& flags,
            const Dev<int32_t, -1, kHints>& contact, const Dev<float, -1, -1, 5>& cand,
-           const f64_2d& score, const Dev<int32_t, -1, -1>& cand_contact, const In<f32_1d>& height,
-           const std::array<float, 3>& geom, const std::array<int, 2>& shape,
-           const In<Rows4f>& planes, const In<f32_1d>& tops, const std::array<float, 6>& tile_geom,
-           const std::array<int, 4>& tile_shape, const In<f32_1d>& nmap,
-           const std::array<float, 3>& ngeom, const std::array<int, 2>& nshape,
-           const In<Dev<float, -1, 12>>& clusters, const In<i32_1d>& cl_ptr,
-           const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
-           const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep, const In<Rows3f>& dip_pos,
-           const In<Rows3f>& dip_mom, const In<FieldLevels>& levels, float r0,
+           const f64_2d& score, const Dev<int32_t, -1, -1>& cand_contact,
+           const SeatArgs& seat_args, const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom, const In<FieldLevels>& levels, float r0,
            const In<f32_1d>& fine, const u8_1d& need, int n_dir, double didt, bool magnitude,
            double lever, double cap, const std::array<double, 3>& window, double sigma_stop,
            int max_gen, unsigned seed, unsigned search, int n_gen, bool mark, Stream stream) {
@@ -1426,10 +1416,8 @@ NB_MODULE(_solver_ext, m) {
                     "contact_evolve: state arrays must be per run");
             require(cand.shape(1) == lam && cand_contact.shape(1) == lam,
                     "contact_evolve: cand, score and cand_contact must hold one generation");
-            const SeatArgs sa =
-                seat_args(height, geom, shape, planes, tops, tile_geom, tile_shape, nmap, ngeom,
-                          nshape, clusters, cl_ptr, points, supers, sup_ptr, sup_rep);
-            const PoseArgs a = pose_args(sa, dip_pos, dip_mom, levels, r0, fine, need, n_dir, didt);
+            const PoseArgs a =
+                pose_args(seat_args, dip_pos, dip_mom, levels, r0, fine, need, n_dir, didt);
             launch_contact_evolve(
                 mean.data(), sigma.data(), cov.data(), factor.data(), width.data(), path_c.data(),
                 path_s.data(), best_x.data(), best_f.data(), gen.data(), done.data(), flags.data(),
@@ -1439,11 +1427,8 @@ NB_MODULE(_solver_ext, m) {
         },
         native_call, dev("mean"), dev("sigma"), dev("cov"), dev("factor"), dev("width"),
         dev("path_c"), dev("path_s"), dev("best_x"), dev("best_f"), dev("gen"), dev("done"),
-        dev("flags"), dev("contact"), dev("cand"), dev("score"), dev("cand_contact"), dev("height"),
-        nb::arg("geom"), nb::arg("shape"), dev("planes"), dev("tops"), nb::arg("tile_geom"),
-        nb::arg("tile_shape"), dev("nmap"), nb::arg("ngeom"), nb::arg("nshape"), dev("clusters"),
-        dev("cl_ptr"), dev("points"), dev("supers"), dev("sup_ptr"), dev("sup_rep"), dev("dip_pos"),
-        dev("dip_mom"), dev("levels"), nb::arg("r0"), dev("fine"), dev("need"), nb::arg("n_dir"),
+        dev("flags"), dev("contact"), dev("cand"), dev("score"), dev("cand_contact"),
+        nb::arg("seat_args"), dev("dip_pos"), dev("dip_mom"), dev("levels"), nb::arg("r0"), dev("fine"), dev("need"), nb::arg("n_dir"),
         nb::arg("didt"), nb::arg("magnitude"), nb::arg("lever"), nb::arg("cap"), nb::arg("window"),
         nb::arg("sigma_stop"), nb::arg("max_gen"), nb::arg("seed"), nb::arg("search"),
         nb::arg("n_gen"), nb::arg("mark"), nb::arg("stream"),

@@ -21,7 +21,7 @@ import cupy as cp
 import numpy as np
 
 from cunibs._common import weak_cache
-from cunibs.placement.contact import seat_arrays
+from cunibs.placement.contact import native_seat
 from cunibs.placement.equivalent import equivalent_dipoles
 from cunibs.solver import (
     CONTACT_HINTS,
@@ -116,7 +116,7 @@ class GradedField:
             _DILATE,
             self._origin,
             self._basis.ravel(),
-            *self.tree.native(THETA),
+            self.tree.native(THETA),
             self.q,
             field_node_floats(self.n_directions),
             self.fine,
@@ -250,7 +250,7 @@ def coil_arrays(coil: Coil) -> CoilArrays:
 
 def _pose_args(fld: GradedField, clusters: ContactClusters, dipoles: CoilArrays, didt: float):
     return (
-        *seat_arrays(fld.cmap, clusters),
+        native_seat(fld.cmap, clusters),
         dipoles.pos,
         dipoles.mom,
         fld.levels,

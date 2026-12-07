@@ -30,12 +30,14 @@ from cunibs._common import weak_cache
 from cunibs.fem.solve import morton_key
 from cunibs.head.geometry import _project_to_scalp
 from cunibs.solver import (
+    SeatArgs,
     casing_clearance,
     casing_push,
     contact_map,
     contact_pose,
     contact_tiles,
     disc_normals,
+    seat_args,
 )
 
 if TYPE_CHECKING:
@@ -499,9 +501,9 @@ def build_contact_map(
     )
 
 
-def seat_arrays(cmap: ContactMap, clusters: ContactClusters) -> tuple:
-    """What the solver's pose kernels take of a map and a coil, in their order."""
-    return (
+def native_seat(cmap: ContactMap, clusters: ContactClusters) -> SeatArgs:
+    """A map and a coil as the solver's pose kernels take them."""
+    return seat_args(
         cmap.height,
         list(cmap.geom),
         list(cmap.shape),
@@ -533,7 +535,7 @@ def contact_frames(
     contact_pose(
         params,
         cmap.frame.rows,
-        *seat_arrays(cmap, clusters),
+        native_seat(cmap, clusters),
         frames,
         seat,
         flags,

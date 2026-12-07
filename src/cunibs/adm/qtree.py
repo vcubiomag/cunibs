@@ -23,11 +23,13 @@ from cunibs.solver import (
     qtree_at,
     qtree_equiv,
     qtree_record_floats,
+    tree_field,
 )
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
+    from cunibs import solver
     from cunibs.adm.target import ResolvedTarget
     from cunibs.fem.solve import SolverContext
 
@@ -193,16 +195,16 @@ class TreeField:
         qtree_at(
             points,
             float(group_mm),
-            *self.native(self.theta),
+            self.native(self.theta),
             out,
             cp.cuda.get_current_stream().ptr,
         )
         return out.reshape(-1, self.n_directions, 3)
 
-    def native(self, theta: float) -> tuple:
+    def native(self, theta: float) -> solver.TreeField:
         """The tree and these records as the native calls take them, to be opened at ``theta``."""
         tree = self.tree
-        return (
+        return tree_field(
             tree.center,
             tree.box,
             tree.pt_lo,
