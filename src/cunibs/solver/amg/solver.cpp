@@ -306,6 +306,16 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
     if (n_zero) copy(d_ref_sq, h_ref, k, s, "block:copy(ref_norms)");
     std::vector<double> rel(k, 0.0);
 
+    // A-DEF2 is a CG preconditioner only from the deflated pair, whose residual is orthogonal to
+    // the constant. Every stage starts here, the first with all columns (`mask` null) and a
+    // restart with the columns it marks: a stage begun from the true residual alone need not
+    // converge. zf is dead between iterations, so every column's may be overwritten.
+    const auto start_stage = [&](const double* mask) {
+        launch_bcg_deflate_start(n_, k, defl, mask, X_int, R, partials, d_rsum, s);
+        preconditioner.apply_block(n_, k, R, ZF, s);
+        launch_bcg_dot_init(n_, k, ZF, R, defl, d_rsum, mask, partials, d_rz, d_shift, P, s);
+    };
+
     if (X0 != nullptr) {
         copy(X_int, X0, nk, s, "block:copy(X0)");
         for (int c = 0; c < k; ++c) {
@@ -346,9 +356,7 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
         launch_bcg_residual(n_, k, B, nullptr, nullptr, R, partials, d_true_sq, s);
     }
 
-    launch_bcg_deflate_start(n_, k, defl, X_int, R, partials, d_rsum, s);
-    preconditioner.apply_block(n_, k, R, ZF, s);
-    launch_bcg_dot_init(n_, k, ZF, R, defl, d_rsum, partials, d_rz, d_shift, P, s);
+    start_stage(nullptr);
 
     auto run_body = [&]() {
         apply_operator(k, terms, P, AP, s);
@@ -442,10 +450,7 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
             if (restart) {
                 copy(d_write, write.data(), k, s, "block:copy(write)");
                 launch_bcg_residual(n_, k, B, AP64, d_write, R, partials, d_true_sq, s);
-                // zf is dead between iterations, so every column's may be overwritten here.
-                preconditioner.apply_block(n_, k, R, ZF, s);
-                launch_bcg_restart(n_, k, ZF, R, defl, d_write, partials, d_rsum, d_rz, d_shift,
-                                   P, s);
+                start_stage(d_write);
                 for (int c = 0; c < k; ++c) {
                     if (write[c] == 0.0) continue;
                     copy(d_converged + c, &kUnfrozen, 1, s, "block:copy(unfreeze)");

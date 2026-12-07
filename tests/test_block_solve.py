@@ -679,3 +679,43 @@ def test_a_column_settled_above_its_recurrence_stops_moving(cp):
             b[:, 0]
         )
         assert actual == pytest.approx(rels[0], rel=1e-3)
+
+
+@pytest.mark.realmesh
+def test_a_restart_is_a_warm_start_from_the_same_iterate(cp, fresh_subject, patch_mesh):
+    """Below the fp32 stage a solve restarts from its fp64 residual, and that restart has to begin
+    as a solve does. The deflation is a preconditioner only from its own start, and a stage begun
+    without it stalled on a head mesh with degenerate elements.
+
+    The two right-hand sides end their first stage at different iterations, so in the block each
+    restarts while the other is mid-stage and must leave it alone.
+    """
+    solver = fresh_subject(patch_mesh).context.solver
+    n = int(solver.idx.shape[0])
+    b = np.zeros((n, 2))
+    b[n // 3, 0] = 1.0
+    b[2 * n // 3, 0] = -1.0
+    b[:, 1] = np.sin(np.arange(n) * (2 * np.pi / n))
+    stream = cp.cuda.get_current_stream().ptr
+
+    def solve(columns, tolerance, x0=None):
+        rhs = cp.asarray(np.ascontiguousarray(b[:, columns]))
+        x = cp.empty_like(rhs)
+        _, rels, col_iters = solver.pcg.solve_mixed_block(
+            solver.precond, rhs, x, tolerance, solver.max_iters, stream, x0
+        )
+        return x, rels, col_iters
+
+    block, _, block_iters = solve([0, 1], 1e-11)
+    stage_ends = []
+    for c in range(2):
+        staged, rels, staged_iters = solve([c], 1e-11)
+        assert rels[0] <= 1e-11
+        first, _, first_iters = solve([c], 1e-6)
+        resumed, _, resumed_iters = solve([c], 1e-11, first)
+        assert staged_iters[0] == first_iters[0] + resumed_iters[0]
+        np.testing.assert_array_equal(cp.asnumpy(staged), cp.asnumpy(resumed))
+        assert block_iters[c] == staged_iters[0]
+        np.testing.assert_array_equal(cp.asnumpy(block[:, c]), cp.asnumpy(staged[:, 0]))
+        stage_ends.append(first_iters[0])
+    assert stage_ends[0] != stage_ends[1], "the columns must restart at different iterations"

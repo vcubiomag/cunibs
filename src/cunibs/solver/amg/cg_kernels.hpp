@@ -59,9 +59,11 @@ void launch_bcg_defl_from_values(int n_s, const int* rows, const int* row_ptr,
 // [column][term] for kMaxStageBlock columns.
 void launch_bcg_defl_affine(int n_s, int n_terms, const double* aw_t, const double* sigma,
                             double* aw, double* inv_e, cudaStream_t stream);
-// x <- x + Q r and r <- r - A Q r for the starting pair; also writes the new sum(r).
-void launch_bcg_deflate_start(int n, int k, Deflation defl, double* x, float* r,
-                              double* partials, double* rsum, cudaStream_t stream);
+// x <- x + Q r and r <- r - A Q r for the starting pair; also writes the new sum(r). A solve
+// starts every column this way (`mask` null) and a restart the columns `mask` marks; the other
+// columns are untouched.
+void launch_bcg_deflate_start(int n, int k, Deflation defl, const double* mask, double* x,
+                              float* r, double* partials, double* rsum, cudaStream_t stream);
 // converged is a k-wide 0/1 device mask the caller initialises and launch_bcg_update_r_norm
 // rewrites each iteration. A frozen column gets alpha = beta = 0, which leaves its x and r exactly where they
 // were.
@@ -76,18 +78,13 @@ void launch_bcg_update_r_norm(int n, int k, const double* neg_alpha, const float
                               double* partials, double* norms_sums, const double* ref_sq,
                               const double* tolerance, double* converged, cudaStream_t stream);
 // The preconditioned residual is z = zf + shift per column; these write that shift and the
-// deflated r . z, and the init form also sets p0 = z0.
+// deflated r . z, and the init form also sets p0 = z0, for the columns `mask` marks.
 void launch_bcg_dot_beta(int n, int k, const float* zf, const float* r, Deflation defl,
                          const double* converged, const double* rsum, double* partials,
                          double* rz, double* beta, double* shift, cudaStream_t stream);
 void launch_bcg_dot_init(int n, int k, const float* zf, const float* r, Deflation defl,
-                         const double* rsum, double* partials, double* rz, double* shift,
-                         float* p, cudaStream_t stream);
-// Restarts the columns `mask` marks from the residual already in r and its preconditioned zf:
-// their sum(r), r . z, shift and p = z, as at the start of a solve. Other columns are untouched.
-void launch_bcg_restart(int n, int k, const float* zf, const float* r, Deflation defl,
-                        const double* mask, double* partials, double* rsum, double* rz,
-                        double* shift, float* p, cudaStream_t stream);
+                         const double* rsum, const double* mask, double* partials, double* rz,
+                         double* shift, float* p, cudaStream_t stream);
 // x += alpha p, then p = beta p + z, in one pass over p.
 void launch_bcg_update_p(int n, int k, const double* alpha, const double* beta,
                          const double* shift, const float* zf, float* p, double* x,

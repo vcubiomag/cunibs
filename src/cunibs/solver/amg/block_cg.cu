@@ -527,12 +527,14 @@ template <int K>
 __global__ void bcg_deflate_rows_kernel(int n_s, const int* __restrict__ rows,
                                         const double* __restrict__ rsum0,
                                         const double* __restrict__ inv_e,
-                                        const double* __restrict__ aw, float* __restrict__ r) {
+                                        const double* __restrict__ aw,
+                                        const double* __restrict__ mask, float* __restrict__ r) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n_s) return;
     const std::int64_t row = rows[t];
 #pragma unroll
     for (int c = 0; c < K; ++c) {
+        if (!marked(mask, c)) continue;
         const double delta = rsum0[c] * inv_e[c];
         r[row * K + c] = static_cast<float>(
             __fma_rn(-delta, aw[t * kDeflCols + c], static_cast<double>(r[row * K + c])));
@@ -543,16 +545,19 @@ __global__ void bcg_deflate_rows_kernel(int n_s, const int* __restrict__ rows,
 // preconditioned residual needs.
 template <int K>
 __global__ void bcg_deflate_start_kernel(int n, const double* __restrict__ rsum0,
-                                         const double* __restrict__ inv_e, double* __restrict__ x,
+                                         const double* __restrict__ inv_e,
+                                         const double* __restrict__ mask, double* __restrict__ x,
                                          const float* __restrict__ r,
                                          double* __restrict__ partials, int n_blocks) {
     const WidthView<double, K> xrows(x, n);
     const WidthView<const float, K> rrows(r, n);
     cuda::std::array<double, K> delta;
+    cuda::std::array<bool, K> keep;
     cuda::std::array<float, K> sloc;
 #pragma unroll
     for (int c = 0; c < K; ++c) {
         delta[c] = rsum0[c] * inv_e[c];
+        keep[c] = marked(mask, c);
         sloc[c] = 0.f;
     }
     const int stride = gridDim.x * blockDim.x;
@@ -566,7 +571,7 @@ __global__ void bcg_deflate_start_kernel(int n, const double* __restrict__ rsum0
         load_row<K>(&rrows(i, 0), rv);
 #pragma unroll
         for (int c = 0; c < K; ++c) {
-            xv[c] += delta[c];
+            if (keep[c]) xv[c] += delta[c];
             sloc[c] += rv[c];
         }
         store_row<K>(&xrows(i, 0), xv);
@@ -937,18 +942,18 @@ void launch_bcg_defl_affine(int n_s, int n_terms, const double* aw_t, const doub
     bcg_defl_energy_kernel<<<1, kDeflCols, 0, stream>>>(n_s, aw, inv_e);
 }
 
-void launch_bcg_deflate_start(int n, int k, Deflation defl, double* x, float* r,
-                              double* partials, double* rsum, cudaStream_t stream) {
+void launch_bcg_deflate_start(int n, int k, Deflation defl, const double* mask, double* x,
+                              float* r, double* partials, double* rsum, cudaStream_t stream) {
     const int n_blocks = bcg_partials_blocks(n);
     launch_partials<Fold::kSum, float>(n, k, r, nullptr, partials, n_blocks, stream);
-    bcg_reduce_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, rsum);
+    bcg_reduce_masked_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, mask, rsum);
     dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
         launch_threads(defl.n_rows, bcg_deflate_rows_kernel<K>, stream, defl.n_rows, defl.rows,
-                       rsum, defl.inv_e, defl.aw, r);
-        bcg_deflate_start_kernel<K><<<n_blocks, kBlock, 0, stream>>>(n, rsum, defl.inv_e, x, r,
-                                                                     partials, n_blocks);
+                       rsum, defl.inv_e, defl.aw, mask, r);
+        bcg_deflate_start_kernel<K><<<n_blocks, kBlock, 0, stream>>>(n, rsum, defl.inv_e, mask, x,
+                                                                     r, partials, n_blocks);
     });
-    bcg_reduce_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, rsum);
+    bcg_reduce_masked_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, mask, rsum);
 }
 
 void launch_bcg_dot_alpha(int n, int k, const float* p, const float* ap, const double* rz,
@@ -982,21 +987,9 @@ void launch_bcg_dot_beta(int n, int k, const float* zf, const float* r, Deflatio
 }
 
 void launch_bcg_dot_init(int n, int k, const float* zf, const float* r, Deflation defl,
-                         const double* rsum, double* partials, double* rz, double* shift,
-                         float* p, cudaStream_t stream) {
+                         const double* rsum, const double* mask, double* partials, double* rz,
+                         double* shift, float* p, cudaStream_t stream) {
     const int n_blocks = bcg_partials_blocks(n);
-    launch_partials<Fold::kDot>(n, k, r, zf, partials, n_blocks, stream);
-    bcg_reduce_init_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, defl, zf, k, rsum,
-                                                     nullptr, rz, shift);
-    launch_init_p(n, k, shift, zf, nullptr, p, stream);
-}
-
-void launch_bcg_restart(int n, int k, const float* zf, const float* r, Deflation defl,
-                        const double* mask, double* partials, double* rsum, double* rz,
-                        double* shift, float* p, cudaStream_t stream) {
-    const int n_blocks = bcg_partials_blocks(n);
-    launch_partials<Fold::kSum, float>(n, k, r, nullptr, partials, n_blocks, stream);
-    bcg_reduce_masked_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, mask, rsum);
     launch_partials<Fold::kDot>(n, k, r, zf, partials, n_blocks, stream);
     bcg_reduce_init_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, defl, zf, k, rsum, mask,
                                                      rz, shift);
