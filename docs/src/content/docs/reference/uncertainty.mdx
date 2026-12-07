@@ -151,7 +151,7 @@ The gray-matter outputs are empty or `None` on a mesh without gray matter. Per-d
 
 The intervals come from refitting the chosen expansion to `n_bootstrap` resamples of the draws, seeded by the config's seed. An output that does not vary has indices of zero. Sobol indices assume independent tissues, so a result from supplied draws has none.
 
-`uq.fit_sobol(prior, tags, sigma, outputs, *, n_bootstrap=1000, seed=0)` fits several outputs at once, where `sigma` is `(n, P)` and `outputs` is `(n, K)`. It returns a `SobolFit` with `first` and `total` of shape `(P, K)`, `interactions`, `r2` and `degree` of shape `(K,)`, and the replicates `first_replicates`, `total_replicates` of shape `(n_bootstrap, P, K)` and `interactions_replicates`. Every output sees the same resamples. Results that solved the same draws, such as several placements or subjects under one config, are not independent, so take the interval of a statistic over them, such as a cohort median, from the replicates of that statistic.
+`uq.fit_sobol(prior, tags, sigma, outputs, *, n_bootstrap=1000, seed=0)` fits several outputs at once, where `sigma` is `(n, P)` and `outputs` is `(n, K)`. It returns a `SobolFit` with `first` and `total` of shape `(P, K)`, `interactions`, `r2` and `degree` of shape `(K,)`, and the replicates `first_replicates`, `total_replicates` of shape `(n_bootstrap, P, K)` and `interactions_replicates`. Every output sees the same resamples. The outputs must be finite. Results that solved the same draws, such as several placements or subjects under one config, are not independent, so take the interval of a statistic over them, such as a cohort median, from the replicates of that statistic.
 
 ### Sobol maps
 
