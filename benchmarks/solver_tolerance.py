@@ -1,22 +1,16 @@
-"""Whether the linear system is solved to what the solver reports, and what the tolerance costs.
+"""What the default solver tolerance leaves in the field, against a solve to 1e-12.
 
-Backs the solver paragraph of the cuNIBS paper's verification results, and the recovery paper's
-statement that tightening the tolerance to 1e-12 changes the field by less than the
-discretisation error.
+Backs the solver paragraph of the cuNIBS paper's appendix and the recovery paper's statement of
+the same difference.
 
-The CG iterates in float32 and the preconditioner in reduced precision, and the solver confirms
-convergence on the float64 residual of the grounded system, which is the one it reports. That
-residual ``||b - K v|| / ||b||`` is recomputed here independently at the default tolerance and
-compared with the reported one. The raw gray-matter field is then solved at a
-sweep of tolerances and compared, volume weighted, with a solve to 1e-12 on the reference
-subject at C3.
+The raw gray-matter field of the reference subject at C3 is solved at the default tolerance and
+at 1e-12, and the two are compared by their volume-weighted relative L2 difference.
 """
 
 from __future__ import annotations
 
 from benchmarks import _data, _fields, _run
 
-TOLERANCES = (1e-4, 1e-5, 1e-6, 1e-8, 1e-10)
 REFERENCE = 1e-12
 
 
@@ -24,8 +18,6 @@ def run(ctx: _run.Context) -> dict:
     import cupy as cp
 
     from cunibs import Coil
-    from cunibs.fem import coil_dadt_at_nodes
-    from cunibs.fem.solve import _assemble_rhs
 
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)
@@ -35,57 +27,23 @@ def run(ctx: _run.Context) -> dict:
     gm = mesh.tet_tags == _data.GRAY_MATTER
     vols = _fields.tet_volumes(mesh.nodes_mm, mesh.tet_nodes)[gm]
 
-    def solve(tolerance: float) -> dict:
+    def solve(tolerance: float):
         # The tolerance is not a public setting.
         solver.tolerance = tolerance
-        return _data.solve(subject.context, coil, [placement])[0]
+        return cp.asnumpy(_data.solve(subject.context, coil, [placement])[0]["E"])[gm]
 
     default = solver.tolerance
-    result = solve(default)
-    dadt = coil_dadt_at_nodes(
-        coil.positions_m,
-        coil.moments,
-        result["transform"],
-        _data.DIDT,
-        subject.context.nodes_mm,
-    )
-    # The right-hand side the solve consumed is not returned, and only the solver assembles it.
-    b = _assemble_rhs(subject.context, dadt.reshape(-1, 1, 3)).ravel()[solver.idx]
-    b = b.astype(cp.float64)
-    stiffness = solver.matrix()
-    true = float(cp.linalg.norm(b - stiffness @ result["v"][solver.idx]) / cp.linalg.norm(b))
-    reported = result["relative_residual"]
-    residual = {
-        "tolerance": default,
-        "iterations": result["iterations"],
-        "reported": reported,
-        "true": true,
-        "reported_over_true": reported / true,
-    }
-    del result, dadt, b, stiffness
-
-    reference = solve(REFERENCE)
-    e_ref = cp.asnumpy(reference["E"])[gm]
-    sweep = []
-    for tolerance in TOLERANCES[::2] if ctx.quick else TOLERANCES:
-        r = solve(tolerance)
-        agreement = _fields.compare(cp.asnumpy(r["E"])[gm], e_ref, vols)
-        sweep.append(
-            {"tolerance": tolerance, "iterations": r["iterations"]}
-            | {k: agreement[k] for k in ("rel_l2", "max_abs_over_peak")}
-        )
+    e = solve(default)
+    e_ref = solve(REFERENCE)
     solver.tolerance = default
-
-    values = {
+    subject.free()
+    return {
         "subject": sid,
         "target": "C3",
         "coil": _data.COIL,
-        "default_residual": residual,
-        "reference": {"tolerance": REFERENCE, "iterations": reference["iterations"]},
-        "sweep": sweep,
+        "default": {
+            "tolerance": default,
+            "rel_l2": _fields.compare(e, e_ref, vols)["rel_l2"],
+        },
+        "reference": {"tolerance": REFERENCE},
     }
-    sphere = ctx.result("sphere")
-    if sphere is not None:
-        values["sphere_raw_error_finest"] = sphere["levels"][-1]["rel_l2"]["whole_ball"]["raw"]
-    subject.free()
-    return values

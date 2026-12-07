@@ -1,6 +1,6 @@
 """The harmonic constraint ablated: the same patch fits with and without it.
 
-Backs the recovery paper's ablation table and the text around it. The shipped harmonic operator
+Backs tab:ablation of the recovery paper and the text around it. The shipped harmonic operator
 fixes the slots, the node patches and the frame, centred on the node and scaled by the patch's
 half-width in the infinity norm. This benchmark refits the potential on exactly those patches in
 numpy, with four ladders of bases: the shipped one (16 harmonic cubics, then 9 harmonic
@@ -25,7 +25,6 @@ from benchmarks import _exact, _measure, _run
 
 PIVOT_FLOOR = 1e-12
 MAX_AMPLIFICATION = 50.0
-THRESHOLDS = (5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0)
 REASONS = ("taken", "patch_too_small", "not_positive_definite", "amplified", "degenerate")
 _BATCH = 8192
 
@@ -152,41 +151,29 @@ def _rung(problem) -> dict:
             r: int((reason[iface] == i).sum()) for i, r in enumerate(REASONS)
         }
         a = amp[iface][np.isfinite(amp[iface])]
-        row["amplification"][name] = {
-            "min": float(a.min()),
-            "median": float(np.median(a)),
-            "max": float(a.max()),
-        }
-        if name == "unconstrained":
-            row["unconstrained_rejected_at"] = {
-                f"{t:g}": float((a > t).mean()) for t in THRESHOLDS
-            }
+        row["amplification"][name] = {"min": float(a.min()), "max": float(a.max())}
         if name == "constrained":
             shipped = cp.asnumpy(op.w).astype(np.float64)
             row["gate"] = {
                 "max_abs_weight_diff_over_peak": float(
                     np.abs(weights - shipped).max() / np.abs(shipped).max()
-                ),
-                "n_rung_disagreements": int((rung != cp.asnumpy(op.status)).sum()),
+                )
             }
     matched = iface & (rungs["unconstrained"] == 0)
-    err = {
-        n: _exact.rel_rms(fields[n], s.truth, matched) for n in ("constrained", "unconstrained")
-    }
     row["matched_degree"] = {
         "n_slots": int(matched.sum()),
         "n_interface_slots": int(iface.sum()),
-        "error": err,
-        "error_ratio": err["unconstrained"] / err["constrained"],
-        "whole_interface_ratio": row["interface"]["unconstrained"]
-        / row["interface"]["constrained"],
+        "error": {
+            n: _exact.rel_rms(fields[n], s.truth, matched)
+            for n in ("constrained", "unconstrained")
+        },
     }
     del s, op, fields
     _measure.free_pools()
     return row
 
 
-def _spr_tissue(ctx: _run.Context, geometry: str, rows: list[dict]) -> dict | None:
+def _spr_tissue(ctx: _run.Context, geometry: str, rows: list[dict]) -> list[float] | None:
     """``interface_mms``'s ``spr_tissue`` interface errors on these rungs, if it has them all."""
     other = ctx.result("interface_mms")
     if other is None:
@@ -194,14 +181,14 @@ def _spr_tissue(ctx: _run.Context, geometry: str, rows: list[dict]) -> dict | No
     theirs = {r["label"]: r for r in other["ladders"][f"{_exact.JITTER:g}"][geometry]["rungs"]}
     if any(r["label"] not in theirs for r in rows):
         return None
-    return {r["label"]: theirs[r["label"]]["interface"] for r in rows}
+    return [theirs[r["label"]]["interface"]["spr_tissue"] for r in rows]
 
 
 def _arm(h, errors, fell_back=None) -> dict:
     fit = _exact.order(h, errors)
-    out = {"order": fit["order"], "order_se": fit["order_se"], "finest_error": errors[-1]}
+    out = {"order": fit["order"], "finest_error": errors[-1]}
     if "tail" in fit:
-        out |= {"tail_order": fit["tail"]["order"], "tail_order_se": fit["tail"]["order_se"]}
+        out["tail_order"] = fit["tail"]["order"]
     return out if fell_back is None else out | {"fell_back": fell_back}
 
 
@@ -210,25 +197,25 @@ def _geometry(ctx: _run.Context, geometry: str) -> dict:
     h = [r["h_mm"] for r in rows]
     finest = rows[-1]
     orders = {
-        section: {n: _exact.order(h, [r[section][n] for r in rows]) for n in LADDERS}
-        for section in ("interface", "interior")
+        "interior": {
+            n: _exact.order(h, [r["interior"][n] for r in rows])
+            for n in ("constrained", "unconstrained")
+        }
     }
     arms = {
         n: _arm(h, [r["interface"][n] for r in rows], finest["fell_back"][n]) for n in LADDERS
     }
     reference = _spr_tissue(ctx, geometry, rows)
     if reference is not None:
-        arms["spr_tissue"] = _arm(h, [reference[r["label"]]["spr_tissue"] for r in rows])
+        arms["spr_tissue"] = _arm(h, reference)
     error = {n: a["finest_error"] for n, a in arms.items()}
     steps = (
         ("target", "spr_tissue", "unconstrained_quadratic"),
         ("constraint", "unconstrained_quadratic", "constrained_quadratic"),
         ("degree", "constrained_quadratic", "constrained"),
-        ("degree_unconstrained", "unconstrained_quadratic", "unconstrained"),
-        ("constraint_at_cubic", "unconstrained", "constrained"),
     )
     con, unc = finest["amplification"]["constrained"], finest["amplification"]["unconstrained"]
-    out = {
+    return {
         "rungs": rows,
         "orders": orders,
         "arms": arms,
@@ -241,19 +228,12 @@ def _geometry(ctx: _run.Context, geometry: str) -> dict:
         "gate": {
             "max_abs_weight_diff_over_peak": max(
                 r["gate"]["max_abs_weight_diff_over_peak"] for r in rows
-            ),
-            "n_rung_disagreements": sum(r["gate"]["n_rung_disagreements"] for r in rows),
+            )
         },
         "max_interface_patch_too_small": max(
             r["top_rung_missed"][n]["patch_too_small"] for r in rows for n in LADDERS
         ),
     }
-    if reference is not None:
-        out["max_rel_diff_from_interface_mms_harmonic"] = max(
-            abs(r["interface"]["constrained"] / reference[r["label"]]["harmonic"] - 1)
-            for r in rows
-        )
-    return out
 
 
 def run(ctx: _run.Context) -> dict:

@@ -1,7 +1,7 @@
 """How far each recovery rule violates the interface conditions, on known solutions and on heads.
 
-Backs the recovery paper's interface-condition results and its jump table. Across a jump in
-conductivity the normal component of ``sigma E`` and the tangential component of ``E`` are
+Backs the recovery paper's interface-condition results, tab:jump and tab:coherence. Across a
+jump in conductivity the normal component of ``sigma E`` and the tangential component of ``E`` are
 continuous. No rule imposes either, so the residual in them measures a rule against physics and
 needs no exact solution. At each node on a face between tissues A and B, the area-weighted normal
 ``n`` of those faces is formed and
@@ -16,10 +16,10 @@ tetrahedra; ``spr_global`` has one value per node, so its tangential residual is
 construction.
 
 The residual is first checked against the true interface error on the manufactured ladders of
-``_exact``, where it should order the rules as the true error does. On the heads, each node pair
-is also grouped by how many tissues meet at the node and by the coherence deficit
-``1 - |sum A_f n_f| / sum A_f`` of its faces, which is zero on a flat interface; each group is
-normalised by its own scale.
+``_exact``, where it should order the rules as the true error does. On the heads, the node pairs
+of ``harmonic`` and ``spr_tissue`` are also grouped by how many tissues meet at the node and by
+the coherence deficit ``1 - |sum A_f n_f| / sum A_f`` of its faces, which is zero on a flat
+interface; each group is normalised by its own scale.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from benchmarks import _data, _exact, _measure, _run
 from benchmarks.recovery_in_practice import median_ci
 
 NODAL = ("harmonic", "spr_tissue", "spr_global")
+STRATIFIED = NODAL[:2]
 DEFICIT_EDGES = (1e-3, 1e-2, 1e-1)
 DEFICIT_BINS = ("(0, 0.001]", "(0.001, 0.01]", "(0.01, 0.1]", "> 0.1")
 _FACES = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])
@@ -143,6 +144,10 @@ def _score(g: dict, e: np.ndarray, mode: str, strata: bool = False) -> dict:
             b: block(g["deficit_bin"] == i) for i, b in enumerate(DEFICIT_BINS)
         }
         out["frac_three_or_more"] = float((g["tissues"][g["keep"]] >= 3).mean())
+        out["frac_by_coherence_deficit"] = {
+            b: float((g["deficit_bin"][g["keep"]] == i).mean())
+            for i, b in enumerate(DEFICIT_BINS)
+        }
     return out
 
 
@@ -154,13 +159,11 @@ def _manufactured(geometry: str, quick: bool) -> dict:
         fields = {m: s.recover(m) for m in NODAL}
         rows.append(
             {
-                "label": problem.label,
                 "h_mm": problem.h_mm,
                 "residual": {
                     m: _score(g, f, m)["normal_current"]["rel_rms"] for m, f in fields.items()
                 }
-                | {"exact": _score(g, s.truth, "exact")["normal_current"]["rel_rms"]}
-                | {"raw": _score(g, s.e_raw, "raw")["normal_current"]["rel_rms"]},
+                | {"exact": _score(g, s.truth, "exact")["normal_current"]["rel_rms"]},
                 "error": {
                     m: _exact.rel_rms(f, s.truth, s.at_interface) for m, f in fields.items()
                 },
@@ -175,10 +178,10 @@ def _manufactured(geometry: str, quick: bool) -> dict:
     ]
     ratio = [r["residual"][m] / r["error"][m] for r in rows for m in NODAL]
     return {
-        "rungs": rows,
         "orderings_agreeing": sum(agree),
         "orderings": len(agree),
         "residual_over_error": [min(ratio), max(ratio)],
+        "h_mm": [r["h_mm"] for r in rows],
         "exact_floor": [r["residual"]["exact"] for r in rows],
     }
 
@@ -209,7 +212,7 @@ def _subject(sid: str, path, coil) -> list[dict]:
                 e = r.E_slots.astype(np.float64)[g["slot_key"] // _TAGS]
             else:
                 e = r.E_slots.astype(np.float64)
-            case[mode] = _score(g, e, mode, strata=nodal)
+            case[mode] = _score(g, e, mode, strata=mode in STRATIFIED)
     subject.free()
     return cases
 
@@ -249,19 +252,16 @@ def _cohort(cases: list[dict]) -> dict:
                 strict=True,
             )
         )
-        for m in ("spr_tissue", "spr_global", "raw")
+        for m in ("spr_tissue", "spr_global")
     }
     strata = {"by_tissue_count": ("two", "three_or_more"), "by_coherence_deficit": DEFICIT_BINS}
     out["strata"] = {
         group: {
             m: {
-                b: {
-                    f: float(np.median(column(m, f, group, b)))
-                    for f in ("normal_current", "tangential_field")
-                }
+                b: {"normal_current": float(np.median(column(m, "normal_current", group, b)))}
                 for b in bins
             }
-            for m in NODAL
+            for m in STRATIFIED
         }
         for group, bins in strata.items()
     }
@@ -274,6 +274,10 @@ def _cohort(cases: list[dict]) -> dict:
     out["frac_three_or_more"] = float(
         np.median([c["harmonic"]["frac_three_or_more"] for c in cases])
     )
+    out["frac_by_coherence_deficit"] = {
+        b: float(np.median([c["harmonic"]["frac_by_coherence_deficit"][b] for c in cases]))
+        for b in DEFICIT_BINS
+    }
     return out
 
 
@@ -285,9 +289,9 @@ def run(ctx: _run.Context) -> dict:
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
     cases = [c for sid in subjects for c in _subject(sid, ctx.data.mesh(sid), coil)]
     cohort = _cohort(cases)
-    floor = {r["h_mm"]: r["residual"]["exact"] for r in mms["sphere"]["rungs"]}
+    floor = dict(zip(mms["sphere"]["h_mm"], mms["sphere"]["exact_floor"], strict=True))
     if 1.25 in floor:
         cohort["sphere_floor_at_1.25mm_over_harmonic"] = (
             floor[1.25] / cohort["normal_current"]["harmonic"]["median"]
         )
-    return {"coil": _data.COIL, "manufactured": mms, "cases": cases, "cohort": cohort}
+    return {"coil": _data.COIL, "manufactured": mms, "cohort": cohort}

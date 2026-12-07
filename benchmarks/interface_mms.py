@@ -1,7 +1,7 @@
 """Convergence of each recovery rule at a planar and a spherical conductivity interface.
 
-Backs the recovery paper's convergence table and figure and the text around them. Both
-manufactured problems of ``_exact`` are solved on five-rung ladders at node jitters of 0.25, 0.1
+Backs the recovery paper's convergence table, fig_convergence and the text around them. Both
+manufactured problems of ``_exact`` are solved on refinement ladders at node jitters of 0.25, 0.1
 and 0, and every rule is applied to the same P1 solution.
 
 ``spr_global``, ``spr_tissue`` and ``harmonic`` are scored on the (node, tissue) slots against
@@ -12,7 +12,7 @@ every rule treats them alike. Errors are relative RMS, and orders are log-log sl
 the element size with their standard errors.
 
 At jitter 0.25, SimNIBS's ``elm_data2node_data`` is scored on the same slots from the same raw
-field.
+field, and its largest relative difference from ``spr_global`` is reported.
 """
 
 from __future__ import annotations
@@ -63,11 +63,8 @@ def _rung(problem, simnibs) -> dict:
     row = {
         "label": problem.label,
         "h_mm": problem.h_mm,
-        "n_nodes": len(s.nodes),
-        "n_tets": len(s.tets),
         "n_slots": len(s.slot_node),
         "n_interface_slots": int(s.at_interface.sum()),
-        "solve_residual": s.solve_residual,
         "interface": {m: _exact.rel_rms(f, s.truth, s.at_interface) for m, f in fields.items()}
         | {"raw": raw["interface"]},
         "interior": {m: _exact.rel_rms(f, s.truth, s.interior) for m, f in fields.items()}
@@ -88,12 +85,7 @@ def _ladder(geometry: str, jitter: float, ctx: _run.Context) -> dict:
     rows = [_rung(p, simnibs) for p in _exact.ladder(geometry, ctx.quick, jitter)]
     h = [r["h_mm"] for r in rows]
     orders = {
-        # SimNIBS may have answered only some rungs so far.
-        section: {
-            m: _exact.order(h, [r[section][m] for r in rows])
-            for m in rows[0][section]
-            if all(m in r[section] for r in rows)
-        }
+        section: {m: _exact.order(h, [r[section][m] for r in rows]) for m in (*MODES, "raw")}
         for section in ("interface", "interior")
     }
     return {"rungs": rows, "orders": orders}
@@ -117,14 +109,6 @@ def _summary(ladders: dict) -> dict:
         },
         "spr_tissue_interface_order_by_jitter": {
             g: {j: ladders[j][g]["orders"]["interface"]["spr_tissue"]["order"] for j in ladders}
-            for g in GEOMETRIES
-        },
-        "max_order_change_jitter_0_vs_shipped": {
-            g: max(
-                abs(shipped[g]["orders"][s][m]["order"] - regular[g]["orders"][s][m]["order"])
-                for s in ("interface", "interior")
-                for m in (*MODES, "raw")
-            )
             for g in GEOMETRIES
         },
         "harmonic_quadratic_fallback": {
@@ -154,7 +138,10 @@ def run(ctx: _run.Context) -> dict:
         "ladders": ladders,
         "summary": _summary(ladders),
         "figure": {
-            g: [{"h_mm": r["h_mm"]} | r["interface"] for r in shipped[g]["rungs"]]
+            g: [
+                {"h_mm": r["h_mm"]} | {m: r["interface"][m] for m in MODES}
+                for r in shipped[g]["rungs"]
+            ]
             for g in GEOMETRIES
         },
     }

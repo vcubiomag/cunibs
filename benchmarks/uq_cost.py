@@ -1,10 +1,11 @@
 """What a conductivity draw costs, against rebuilding everything per draw.
 
-Backs fig_uq(a) and the conductivity rows of the cuNIBS cost table. An ensemble of each size is
-run end to end through ``run_conductivity_uq`` with harmonic recovery, so the per-placement setup
-is spread over the draws, and its median over a few repeats is reported. The baseline does in this
-library what a draw costs without reuse: assemble the stiffness matrix at the draw's conductivities,
-build its hierarchy and RHS operator, then solve, reconstruct and recover the field.
+Backs fig_uq_cost, the conductivity rows of the cuNIBS cost tables and the draw costs quoted in
+its conductivity results and appendix. An ensemble of each size is run end to end through
+``run_conductivity_uq`` with harmonic recovery, so the per-placement setup is spread over the
+draws, and its median over a few repeats is reported. The baseline does in this library what a
+draw costs without reuse: assemble the stiffness matrix at the draw's conductivities, build its
+hierarchy and RHS operator, then solve, reconstruct and recover the field.
 
 SimNIBS has no conductivity-sampling mode, so its draw is a full rebuild and solve, as timed by
 ``simnibs_timing``. The hierarchy is built once at the prior's mean conductivities; the number of
@@ -67,7 +68,6 @@ def _naive_draw(subject, coil, placement, operator, tags):
 
 
 def run(ctx: _run.Context) -> dict:
-
     from cunibs import Coil
     from cunibs.adm import resolve_target
     from cunibs.fem import ensure_recovery
@@ -80,7 +80,7 @@ def run(ctx: _run.Context) -> dict:
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)
     (placement,) = _data.placements(subject, path, labels=("C3",))
-    roi = resolve_target(subject, _objective.cortical_target(subject, placement))
+    roi = resolve_target(subject, _objective.cortical_target(subject, path, "C3"))
     operator = ensure_recovery(subject.context, "harmonic")
     mesh_tags = np.unique(subject.mesh.tet_tags).tolist()
     tags = ConductivityUQConfig(n_samples=1).draw(mesh_tags).tags
@@ -108,12 +108,15 @@ def run(ctx: _run.Context) -> dict:
         # A seed's smaller ensembles are prefixes of its larger ones, so each size takes its own
         # and every draw counted below is a different draw.
         config = ConductivityUQConfig(n_samples=n, seed=n)
-        wall = _measure.stats(
-            _measure.timed(lambda c=config: ensemble(c), 2 if ctx.quick else REPEATS, warmup=0)
+        ms = float(
+            np.median(
+                _measure.timed(
+                    lambda c=config: ensemble(c), 2 if ctx.quick else REPEATS, warmup=0
+                )
+            )
         )
-        ms = wall["median"]
         sigmas = config.draw(mesh_tags).sigma
-        sweep.append({"n": n, "wall_s": ms / 1e3, "ms_per_draw": ms / n, "wall_ms": wall})
+        sweep.append({"n": n, "wall_s": ms / 1e3, "ms_per_draw": ms / n})
         contrast.append(float((sigmas.max(axis=1) / sigmas.min(axis=1)).max()))
         print(f"{n:>5} draws: {ms / n:.2f} ms/draw", flush=True)
     per_draw_ms = min(s["ms_per_draw"] for s in sweep)
@@ -134,7 +137,6 @@ def run(ctx: _run.Context) -> dict:
         "per_draw": sweep,
         "ms_per_draw": per_draw_ms,
         "naive_ms_per_draw": _measure.stats(naive),
-        "speedup_vs_naive": float(np.median(naive)) / per_draw_ms,
         "hierarchy_rebuilds": {"n": len(rebuilds), "draws": sum(s["n"] for s in sweep)},
         "contrast": {"center": float(center.max() / center.min()), "max": max(contrast)},
     }

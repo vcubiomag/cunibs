@@ -39,7 +39,7 @@ HANDLE_ANGLE_DEG = 45.0
 # prefrontal sites, a parietal one, and a temporal one where the coil tilts most.
 TARGETS = ("C3", "F3", "P3", "T7")
 # Every ROI quantity is read over the gray matter within ROI_RADIUS_MM of a point ROI_DEPTH_MM
-# below the scalp under the coil, along the inward normal.
+# below the scalp at the target electrode, along the inward normal.
 ROI_DEPTH_MM = 20.0
 ROI_RADIUS_MM = 10.0
 
@@ -129,16 +129,25 @@ def solve(context, coil, placements, didt: float = DIDT, **kwargs) -> list:
     )
 
 
-def roi_centers(subject, placements) -> np.ndarray:
-    """A point ``ROI_DEPTH_MM`` below each coil's origin, along the inward normal of the scalp
-    point nearest it."""
-    origins, inward = project_to_scalp(subject, np.array([p.center_mm for p in placements]))
-    return origins + ROI_DEPTH_MM * inward
+def roi_centers(subject, cap_path: Path, labels=TARGETS) -> np.ndarray:
+    """A point ``ROI_DEPTH_MM`` below the scalp point nearest each electrode of ``cap_path``'s
+    cap, along the inward normal there.
+
+    A target's ROI belongs to the electrode and not to a coil pose, so every coil and clearance
+    at a target is read over the same elements, and a SimNIBS request that names the target
+    outlives any change to how coils are placed."""
+    cap = read_cap(cap_path)
+    origins, inward = project_to_scalp(subject, np.stack([cap[label] for label in labels]))
+    # Rounded to 10 um so the centre a SimNIBS request names does not hang on the projection's
+    # last bits, which a GPU or a build may change: one answer then serves every machine.
+    return np.round(origins + ROI_DEPTH_MM * inward, 2)
 
 
-def rois(subject, placements) -> list:
-    """Each placement's ROI, resolved on ``subject``'s mesh."""
-    return [subject.roi(c, radius_mm=ROI_RADIUS_MM) for c in roi_centers(subject, placements)]
+def rois(subject, cap_path: Path, labels=TARGETS) -> list:
+    """Each target's ROI, resolved on ``subject``'s mesh."""
+    return [
+        subject.roi(c, radius_mm=ROI_RADIUS_MM) for c in roi_centers(subject, cap_path, labels)
+    ]
 
 
 def frames(_subject, placements) -> np.ndarray:

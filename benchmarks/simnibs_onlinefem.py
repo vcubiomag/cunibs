@@ -1,19 +1,20 @@
 """SimNIBS's pre-factorised path for repeated placements (Cao et al. 2025), per stage and thread count.
 
-Backs the OnlineFEM rows of the cuNIBS cost table and every speedup against SimNIBS for a sweep.
-SimNIBS 4.6 ships it as ``simnibs.simulation.onlinefem.OnlineFEM``: the stiffness matrix is
-factorised once with PARDISO and the right-hand-side force integrals are kept, so a placement
-costs a source evaluation, a right-hand side, one back-substitution and the field at the points
-asked for. Two outputs are priced from the same factorisation: every tetrahedron's own |E|, which
-is what a cuNIBS sweep returns, and the ROI's tetrahedra alone, the use Cao et al. designed for.
+Backs the pre-factorised column of the cuNIBS workflow and cost tables, the pre-factorised
+paragraph of its cost appendix, and every speedup against that solver. SimNIBS 4.6 ships it as
+``simnibs.simulation.onlinefem.OnlineFEM``: the stiffness matrix is factorised once with PARDISO
+and the right-hand-side force integrals are kept, so a placement costs a source evaluation, a
+right-hand side, one back-substitution and the field at the points asked for. Two outputs are
+priced from the same factorisation: every tetrahedron's own |E|, which is what a cuNIBS sweep
+returns, and the ROI's tetrahedra alone, the use Cao et al. designed for.
 
 As in Cao et al., the coil's dA/dt is sampled once on the coil file's own grid and interpolated
 for each placement. The source is interpolated at the nodes and averaged onto elements, as the
 standard SimNIBS solve and cuNIBS both do, and at the element centroids, OnlineFEM's own default.
-Evaluating every dipole directly is timed too, as the variant with no sampling error. The field of
-the first placement is checked against cuNIBS's unrecovered field on the same mesh, frame and
-conductivities for both the sampled and the direct coil, so a speedup can only be quoted against a
-solve of the same problem, and the cost of the sampling is stated beside it.
+Evaluating every dipole directly is timed too, as the variant with no sampling error. The sampled
+coil's field of the first placement is compared in gray matter with cuNIBS's unrecovered field on
+the same mesh, frame and conductivities, which evaluates every dipole directly, so the error of
+the sampling is stated beside its speed.
 
 Conductivities enter the factorisation, so a conductivity draw costs a new setup plus one
 placement, timed under the fastest configuration. The result is filed under the CPU that ran
@@ -47,18 +48,12 @@ def _summary(meta: dict) -> dict:
     setup = meta["setup_s"]
     common = setup["conductivity_s"] + setup["coil_s"] + setup["factorise_s"]
     return {
-        "setup_s": setup,
         "steady_placement_phases_s": steady,
         "steady_placement_s": {n: per_output(steady, n) for n in ("volume", "roi")},
         "cold_s": {
             n: common + setup[f"cloud_{n}_s"] + per_output(first, n) for n in ("volume", "roi")
         },
     }
-
-
-def _agreement(test: np.ndarray, ref: np.ndarray, vols: np.ndarray) -> dict:
-    c = _fields.compare(test, ref, vols)
-    return {"relative_l2": c["rel_l2"], "max_abs_over_peak": c["max_abs_over_peak"]}
 
 
 def run(ctx: _run.Context) -> dict | None:
@@ -75,7 +70,7 @@ def run(ctx: _run.Context) -> dict | None:
         angles_deg=_data.HANDLE_ANGLE_DEG + np.arange(PLACEMENTS) * 30,
     )
     frames = _data.frames(subject, placements)
-    (roi,) = _data.rois(subject, placements[:1])
+    (roi,) = _data.rois(subject, path, ("C3",))
     roi_tets = cp.asnumpy(roi.elem_idx).astype(np.int64)
 
     # (threads, source at element centroids, sampled coil). The thread sweep runs on Cao et al.'s
@@ -84,9 +79,9 @@ def run(ctx: _run.Context) -> dict | None:
     variants = [(n, False, True) for n in threads] + [(0, True, True), (0, False, False)]
     configs = []
     host = None
-    fields = {}
+    sampled_field = None
     for n, use_elements, sampled in variants:
-        reference = n == 0 and not use_elements
+        compared = n == 0 and not use_elements and sampled
         response = ctx.simnibs.call(
             "onlinefem",
             {
@@ -95,7 +90,7 @@ def run(ctx: _run.Context) -> dict | None:
                 "threads": n,
                 "use_elements": use_elements,
                 "sampled_coil": sampled,
-                "field": reference,
+                "field": compared,
             },
             frames=frames,
             roi_tets=roi_tets,
@@ -113,27 +108,24 @@ def run(ctx: _run.Context) -> dict | None:
                 **_summary(meta),
             }
         )
-        if reference:
-            fields["sampled_coil" if sampled else "direct_coil"] = arrays["magnE"]
+        if compared:
+            sampled_field = arrays["magnE"].reshape(-1).astype(np.float64)
     if not configs:
         return None
 
-    agreement = {}
-    if fields:
+    sampling_error = None
+    if sampled_field is not None:
         result = subject.simulate(
             Coil.load(_data.COIL), placements[0], _data.DIDT, magnitude=True, recovery="raw"
         )
-        vols = cp.asnumpy(subject.context.vols)
-        ref = result.magnE.astype(np.float64)
-        # The sampled coil's interpolation error sits next to the windings, in the scalp, so the
-        # gray matter, where a study reads the field, is reported apart from the whole head.
+        # The sampled coil's interpolation error sits next to the windings, in the scalp, so it is
+        # measured in gray matter, where a study reads the field.
         gm = subject.mesh.tet_tags == _data.GRAY_MATTER
-        for k, f in fields.items():
-            f = f.reshape(-1).astype(np.float64)
-            agreement[k] = {
-                "volume": _agreement(f, ref, vols),
-                "gray_matter": _agreement(f[gm], ref[gm], vols[gm]),
-            }
+        sampling_error = _fields.compare(
+            sampled_field[gm],
+            result.magnE.astype(np.float64)[gm],
+            cp.asnumpy(subject.context.vols)[gm],
+        )["rel_l2"]
 
     def best(key: str, output: str) -> dict:
         return min(configs, key=lambda c: c[key][output])
@@ -160,13 +152,11 @@ def run(ctx: _run.Context) -> dict | None:
         **mesh,
     )
     if response is not None:
-        phases = medians(response[0]["draws"])
         uq = {
             "threads": winner["threads"],
             "use_elements": winner["use_elements"],
             "sampled_coil": winner["sampled_coil"],
-            "draw_s": sum(phases.values()),
-            "draw_phases_s": phases,
+            "draw_s": sum(medians(response[0]["draws"]).values()),
         }
 
     def pick(c: dict, key: str, output: str) -> dict:
@@ -181,7 +171,6 @@ def run(ctx: _run.Context) -> dict | None:
         "subject": sid,
         "coil": _data.COIL,
         "n_tets": subject.mesh.n_tets,
-        "n_roi_tets": int(roi_tets.size),
         "host": host,
         "configs": configs,
         "best": {
@@ -189,5 +178,5 @@ def run(ctx: _run.Context) -> dict | None:
             "cold": {o: pick(c, "cold_s", o) for o, c in cold.items()},
         },
         "uq": uq,
-        "agreement_with_cunibs_raw": agreement,
+        "sampled_coil_gray_matter_rel_l2": sampling_error,
     }

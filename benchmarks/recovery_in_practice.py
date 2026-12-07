@@ -1,26 +1,27 @@
 """How the recovery rule moves the quantities a TMS study reports, over the cohort and 25 coils.
 
-Backs the recovery paper's payoff table and the results around it. Every subject-target pair is
-solved under each of the four rules, and each rule is compared with ``harmonic``: the median
-change in peak |E|, the 99th and 99.9th percentiles, the ROI mean and focality; the median peak
-displacement with 95% bootstrap intervals; the share of pairs whose peak stays in the same element
-and the largest displacement. Every pair of rules is reported, not only pairs with ``harmonic``.
+Backs the recovery paper's payoff table, fig_budget, fig_displacement(a) and the results around
+them. Every subject-target pair is solved under each of the four rules, and each rule is compared
+with ``harmonic``: the median change in peak |E|, the 99.9th percentile, the ROI mean and
+focality, and in how many pairs the rule's peak is the lower one; the median peak displacement
+with 95% bootstrap intervals; the share of pairs whose peak stays in the same element, the number
+whose peak moves more than ``FAR_MM`` and the largest displacement. The displacements are reported
+for every pair of rules, not only pairs with ``harmonic``.
 
 All quantities are over gray matter, volume weighted. The center of gravity is the volume- and
 |E|-weighted centroid of elements above half the 99.9th percentile, and focality the volume above
-that threshold. The ROI is a 10 mm ball centred 20 mm inward from the scalp projection of the
-target. Intervals resample subjects, not pairs, because a subject's four targets share a mesh.
+that threshold. The ROI is a 10 mm ball centred 20 mm inward from the scalp point nearest
+the target electrode. Intervals resample subjects, not pairs, because a subject's four targets
+share a mesh.
 
-``roi_by_mode`` is the median ratio of each rule's ROI mean to ``harmonic``'s, which the
-error-in-context table places beside the cross-code, mesh and conductivity terms.
+``roi_by_mode`` is the relative change of each rule's median ROI mean from ``harmonic``'s, which
+the error-in-context table places beside the cross-code, mesh and conductivity terms.
 
-``coils`` repeats the displacement comparison with each of the 25 bundled coils (skipped in quick
-mode). A coil's footprint is the larger in-plane extent of its dipole set. A coil dependence is
-only shown when the interquartile range of the per-coil medians exceeds the width of one coil's
-own bootstrap interval, which ``iqr_over_ci_width`` measures.
-
-``ladder`` is how each rule's peak and percentiles move across the resolution ladder, with the
-coil frame of the finest rung that fits used on every rung.
+``coils`` repeats the displacement from ``harmonic`` with each of the 25 bundled coils, each at
+its own resting placement (skipped in quick mode). A coil's footprint is the larger in-plane
+extent of its dipole set. A coil dependence is only shown when the interquartile range of the
+per-coil medians exceeds the width of one coil's own bootstrap interval, which
+``iqr_over_ci_width`` measures.
 """
 
 from __future__ import annotations
@@ -33,8 +34,9 @@ from benchmarks import _data, _fields, _measure, _run
 from cunibs import RECOVERY_MODES as MODES
 
 PAIRS = tuple(combinations(MODES, 2))
-QUANTITIES = ("peak", "p99", "p99.9", "roi_mean", "focality")
+QUANTITIES = ("peak", "p99.9", "roi_mean", "focality")
 RESAMPLES = 10_000
+FAR_MM = 10.0
 
 
 def _metrics(result, roi: str) -> dict:
@@ -45,7 +47,6 @@ def _metrics(result, roi: str) -> dict:
     w = (m * result.vols[gm])[above]
     return {
         "peak": s["peak_magnE"],
-        "p99": s["distribution"]["p99"],
         "p99.9": s["distribution"]["p99.9"],
         "roi_mean": result.roi_means[roi],
         "focality": s["focality_m3"]["0.5"],
@@ -64,7 +65,7 @@ def _subject(sid, path, coils):
 
     subject = Subject.from_mesh(path)
     placements = _data.placements(subject, path)
-    rois = dict(zip(_data.TARGETS, _data.rois(subject, placements), strict=True))
+    rois = dict(zip(_data.TARGETS, _data.rois(subject, path), strict=True))
     primary = coils[_data.COIL]
     cases = [{"subject": sid, "target": t, "modes": {}} for t in _data.TARGETS]
     for mode in MODES:
@@ -78,9 +79,10 @@ def _subject(sid, path, coils):
     for name, coil in coils.items():
         if name == _data.COIL:
             continue
-        peaks = [{} for _ in placements]
+        rests = _data.placements(subject, path, coil=coil)
+        peaks = [{} for _ in rests]
         for mode in MODES:
-            results = subject.iter_simulate(coil, placements, recovery=mode)
+            results = subject.iter_simulate(coil, rests, recovery=mode)
             for p, r in zip(peaks, results, strict=True):
                 p[mode] = r.summary["peak_location_mm"]
         sweep[name] = peaks
@@ -110,6 +112,7 @@ def _displacements(cases, groups) -> dict:
         out[f"{a}__vs__{b}"] = {
             "peak_shift_mm": _fields.quantiles(peak) | median_ci(peak, groups),
             "frac_same_element": float(np.mean(peak == 0)),
+            "n_peak_far": int(np.sum(peak > FAR_MM)),
             "cog_shift_mm": _fields.quantiles(cog) | median_ci(cog, groups),
         }
     return out
@@ -117,22 +120,19 @@ def _displacements(cases, groups) -> dict:
 
 def _coil_invariance(sweep, groups, footprints) -> dict:
     pairs = {}
-    for a, b in PAIRS:
+    for mode in MODES[:3]:
         stats = {
-            coil: median_ci([_dist(p[a], p[b]) for p in peaks], groups)
+            coil: median_ci([_dist(p[mode], p["harmonic"]) for p in peaks], groups)
             for coil, peaks in sweep.items()
         }
         medians = np.array([s["median"] for s in stats.values()])
         width = float(np.median([s["ci95"][1] - s["ci95"][0] for s in stats.values()]))
         iqr = float(np.subtract(*np.percentile(medians, [75, 25])))
-        pairs[f"{a}__vs__{b}"] = {
+        pairs[f"{mode}__vs__harmonic"] = {
             "per_coil": stats,
             "min": float(medians.min()),
             "max": float(medians.max()),
-            "range_mm": float(np.ptp(medians)),
             "median_over_coils": float(np.median(medians)),
-            "iqr_mm": iqr,
-            "ci_width_mm": width,
             "iqr_over_ci_width": iqr / width,
         }
     raw = [pairs["raw__vs__harmonic"]["per_coil"][c]["median"] for c in footprints]
@@ -144,78 +144,6 @@ def _coil_invariance(sweep, groups, footprints) -> dict:
             list(footprints.values()), raw
         ),
     }
-
-
-def _ladder_rung(rung, coil, cap_path, pose) -> tuple[dict, tuple]:
-    """One rung's row, and the placement and frame every coarser rung shares.
-
-    A function of its own so that nothing of this rung's is alive while the next one builds.
-    """
-    from cunibs import Subject
-    from cunibs.fem import solve_placements_block
-    from cunibs.fem.recovery import build_recovery_operator
-    from cunibs.metrics import region_slice
-
-    subject = Subject.from_mesh(rung.path)
-    try:
-        if pose is None:
-            (placement,) = _data.placements(subject, cap_path, labels=("C3",))
-            pose = placement, _data.frames(subject, [placement])[0]
-        placement, frame = pose
-        c = subject.context
-        gm = region_slice(c.vols, c.tet_barycenters_mm, c.tet_tags, "gray_matter")
-        site = _data.sites([placement])
-        row = {}
-        for mode in MODES:
-            # Built uncached, so one operator at a time is resident on the finest rungs.
-            op = None if mode == "raw" else build_recovery_operator(c, mode)
-            (out,) = solve_placements_block(
-                c,
-                coil.positions_m,
-                coil.moments,
-                site,
-                _data.DIDT,
-                recovery=op,
-                transforms=frame[None],
-                vectors=False,
-                potential=False,
-            )
-            s = gm.summarize(out["magnE"])
-            row[mode] = {"peak": s["peak_magnE"]} | {
-                q: s["distribution"][q] for q in ("p99", "p99.9")
-            }
-            del op, out
-        return row, pose
-    finally:
-        subject.free()
-
-
-def _ladder(ctx, coil) -> dict:
-    rungs = ctx.data.ladder[:2] if ctx.quick else ctx.data.ladder
-    cap_path = ctx.data.mesh(rungs[0].subject)
-    pose, rows, skipped = None, {}, []
-    for rung in reversed(rungs):
-        try:
-            rows[rung.path.stem], pose = _ladder_rung(rung, coil, cap_path, pose)
-        except MemoryError as exc:
-            skipped.append({"rung": rung.path.stem, "error": str(exc)})
-        _measure.free_pools()
-    names = list(reversed(rows))
-    spread = {
-        mode: {
-            q: {
-                "relative_to_finest": [
-                    rows[n][mode][q] / rows[names[-1]][mode][q] for n in names
-                ],
-                "range_over_finest": float(
-                    np.ptp([rows[n][mode][q] for n in names]) / rows[names[-1]][mode][q]
-                ),
-            }
-            for q in ("peak", "p99", "p99.9")
-        }
-        for mode in MODES
-    }
-    return {"rungs": names, "skipped": skipped, "values": rows, "spread": spread}
 
 
 def run(ctx: _run.Context) -> dict:
@@ -248,27 +176,27 @@ def run(ctx: _run.Context) -> dict:
         values = [key(displacement[k]) for k in among]
         return [min(values), max(values)]
 
-    roi_ratio = {m: 1 + sensitivity[m]["roi_mean"] / 100 for m in MODES[:3]}
-    largest = max(roi_ratio, key=lambda m: abs(roi_ratio[m] - 1))
+    roi_change = {m: abs(sensitivity[m]["roi_mean"]) / 100 for m in MODES[:3]}
     values = {
         "coil": _data.COIL,
         "subjects": subjects,
         "n_pairs": len(cases),
+        "far_mm": FAR_MM,
         "cases": cases,
         "sensitivity_pct": sensitivity,
+        "n_peak_below_harmonic": {
+            mode: sum(c["modes"][mode]["peak"] < c["modes"]["harmonic"]["peak"] for c in cases)
+            for mode in MODES[:3]
+        },
         "displacement": displacement,
         "headline": {
             "peak_shift_median_mm_recovered": span(
                 lambda d: d["peak_shift_mm"]["median"], recovered
             ),
-            "peak_shift_median_mm_all": span(lambda d: d["peak_shift_mm"]["median"]),
             "peak_change_pct_recovered": max(abs(sensitivity[m]["peak"]) for m in MODES[1:3]),
             "p999_roi_mean_max_abs_change_pct": max(
                 abs(sensitivity[m][q]) for m in MODES[:3] for q in ("p99.9", "roi_mean")
             ),
-            "focality_abs_change_pct": [
-                f(abs(sensitivity[m]["focality"]) for m in MODES[:3]) for f in (min, max)
-            ],
             "frac_same_element": span(lambda d: d["frac_same_element"]),
             "max_peak_shift_mm": span(lambda d: d["peak_shift_mm"]["max"]),
             "cog_shift_median_mm": span(lambda d: d["cog_shift_mm"]["median"]),
@@ -277,12 +205,9 @@ def run(ctx: _run.Context) -> dict:
             ),
         },
         "roi_by_mode": {
-            "median_ratio": roi_ratio,
-            "relative_change": {m: abs(r - 1) for m, r in roi_ratio.items()},
-            "largest_mode": largest,
-            "largest_relative_change": abs(roi_ratio[largest] - 1),
+            "relative_change": roi_change,
+            "largest_relative_change": max(roi_change.values()),
         },
-        "ladder": _ladder(ctx, coils[_data.COIL]),
     }
     if len(coils) > 1:
         footprints = {

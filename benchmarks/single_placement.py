@@ -1,19 +1,23 @@
 """What one coil placement costs, split by what each piece of work is reused across.
 
-Backs the forward-solve rows of the cuNIBS cost table. Work is split by what it depends on: the
-mesh (import, solver setup, recovery operator), the coil, and the placement. That split is the
-only one where a ratio against SimNIBS compares like with like. Dividing one code's "evaluate"
-by the other's measures which side happened to do the work earlier.
+Backs the forward-solve rows of the cuNIBS cost and workflow tables, the setup time quoted
+throughout that paper, and the recovery operator's build time and size and the reference head's
+gray-matter edge length quoted in the recovery paper. Work is split by
+what it depends on: the mesh (import, solver setup, recovery operator), the coil, and the
+placement. That split is the only one where a ratio against SimNIBS compares like with like.
+Dividing one code's "evaluate" by the other's measures which side happened to do the work earlier.
 
 "Cold" is the first subject in this process, so it includes the library's one-time CUDA module
 loads, and it happens once. The same path is then repeated on further subjects, and its median is
-what every subject after the first costs. A warm placement is timed at two tiers:
-``Subject.simulate`` with |E| for every element returned to the host, the output the SimNIBS solves
-it is compared with also produce, and ``fem.solve_placements_block``, which leaves everything on the
-device.
+what every subject after the first costs. A warm placement is timed through ``Subject.simulate``
+with |E| for every element returned to the host, the output the SimNIBS solves it is compared with
+also produce.
 """
 
 from __future__ import annotations
+
+import dataclasses
+import itertools
 
 import numpy as np
 
@@ -44,6 +48,24 @@ def _cold(path) -> tuple[dict[str, float], object, object, object]:
     return ms, subject, coil, placement
 
 
+def _operator_gib(operator) -> float:
+    import cupy as cp
+
+    arrays = (getattr(operator, f.name) for f in dataclasses.fields(operator))
+    return sum(a.nbytes for a in arrays if isinstance(a, cp.ndarray)) / 2**30
+
+
+def _gray_matter_edge_mm(mesh) -> float:
+    """The median length of the edges of the gray-matter tetrahedra, each edge counted once."""
+    nodes = np.asarray(mesh.nodes_mm, np.float64)
+    tets = np.asarray(mesh.tet_nodes, np.int64)[np.asarray(mesh.tet_tags) == _data.GRAY_MATTER]
+    ends = np.concatenate([tets[:, [i, j]] for i, j in itertools.combinations(range(4), 2)])
+    ends.sort(axis=1)
+    edges = np.unique(ends[:, 0] * len(nodes) + ends[:, 1])
+    a, b = np.divmod(edges, len(nodes))
+    return float(np.median(np.linalg.norm(nodes[a] - nodes[b], axis=1)))
+
+
 def run(ctx: _run.Context) -> dict:
     from cunibs.fem import ensure_recovery
 
@@ -63,18 +85,18 @@ def run(ctx: _run.Context) -> dict:
     user = _measure.timed(
         lambda: subject.simulate(coil, placement, _data.DIDT, magnitude=True), n
     )
-    operator = ensure_recovery(subject.context, "harmonic")
-    device = _measure.timed(
-        lambda: _data.solve(subject.context, coil, [placement], recovery=operator),
-        n,
-    )
+    next_total = float(np.median([r["total"] for r in later]))
     values = {
         "subject": ctx.data.reference_subject,
         "n_tets": subject.mesh.n_tets,
+        "gm_median_edge_mm": _gray_matter_edge_mm(subject.mesh),
+        "recovery_operator_gib": _operator_gib(ensure_recovery(subject.context, "harmonic")),
         "coil": _data.COIL,
         "cold_ms": first,
-        "next_subject_ms": {k: float(np.median([r[k] for r in later])) for k in first},
-        "placement_ms": {"simulate": _measure.stats(user), "device": _measure.stats(device)},
+        "head_setup_ms": first["mesh_import"] + first["setup"] + first["recovery_operator"],
+        "next_subject_ms": {"total": next_total},
+        "one_time_share": 1 - next_total / first["total"],
+        "placement_ms": {"simulate": _measure.stats(user)},
         "peak_device_mib": peak.peak_mib,
     }
 

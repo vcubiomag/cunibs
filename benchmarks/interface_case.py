@@ -1,10 +1,10 @@
 """What each recovery rule does at a gray-matter/CSF interface, in one typical subject-target pair.
 
-Backs the recovery paper's interface figure and the numbers around it: the median ratio of each
+Backs fig_interface of the recovery paper and the numbers around it: the median ratio of each
 rule's normal field to ``harmonic``'s on each side of gray-matter/CSF nodes, which for
-``spr_global``, holding one value per node, is the figure's dashed slope; the share of gray matter
-in interface tetrahedra; and the 5th to 95th percentile of each rule's |E| difference from
-``harmonic`` in interface and interior gray-matter tetrahedra.
+``spr_global``, holding one value per node, is the figure's dashed slope; and the median and 5th
+to 95th percentile of each rule's |E| difference from ``harmonic`` in interface and interior
+gray-matter tetrahedra.
 
 The pair is the one from ``recovery_in_practice`` whose ``spr_global``-to-``harmonic`` peak
 displacement is nearest the cohort median, so the case is typical rather than chosen to make the
@@ -108,15 +108,9 @@ def run(ctx: _run.Context) -> dict:
         rel = 100 * (magn[mode] - magn["harmonic"]) / magn["harmonic"]
         row = [f"{y + 0.16:.2f}", f"{y - 0.16:.2f}"]
         for bucket, sel in (("interface", at_interface), ("interior", ~at_interface)):
-            p5, q1, med, q3, p95 = np.percentile(rel[sel], [5, 25, 50, 75, 95])
-            effect.setdefault(mode, {})[bucket] = {
-                "p5": p5,
-                "q1": q1,
-                "median": med,
-                "q3": q3,
-                "p95": p95,
-            }
-            row += [f"{v:.6g}" for v in (med, q1, q3, p5, p95)]
+            p5, med, p95 = np.percentile(rel[sel], [5, 50, 95])
+            effect.setdefault(mode, {})[bucket] = {"p5": p5, "median": med, "p95": p95}
+            row += [f"{v:.6g}" for v in (med, p5, p95)]
         rows.append(" ".join(row))
 
     contrast = TISSUE_CONDUCTIVITY[CSF] / TISSUE_CONDUCTIVITY[_data.GRAY_MATTER]
@@ -127,7 +121,7 @@ def run(ctx: _run.Context) -> dict:
             f"{where}; gray-matter tetrahedra vs harmonic recovery",
             "rows: raw, spr_global, spr_tissue",
         ],
-        "y_if y_in med_if q1_if q3_if p5_if p95_if med_in q1_in q3_in p5_in p95_in",
+        "y_if y_in med_if p5_if p95_if med_in p5_in p95_in",
         rows,
     )
     # Thinned by rank of the harmonic value, so every decade of the log-log plot keeps the
@@ -137,20 +131,15 @@ def run(ctx: _run.Context) -> dict:
     _write(
         ctx.artifact("interface_normal.dat"),
         [f"{where}; gray-matter/CSF node pairs", f"|E.n| in V/m; sigma ratio {contrast:.4g}"],
-        " ".join([f"gm_{m}" for m in NODAL] + [f"csf_{m}" for m in NODAL]),
-        [" ".join(f"{abs(side[m][i][j]):.6g}" for i in (0, 1) for m in NODAL) for j in sample],
+        " ".join(f"gm_{m}" for m in NODAL),
+        [" ".join(f"{abs(side[m][0][j]):.6g}" for m in NODAL) for j in sample],
     )
     return {
         "subject": case["subject"],
         "target": case["target"],
         "coil": _data.COIL,
         "conductivity_ratio": contrast,
-        "n_node_pairs": int(idx.size),
         "normal_field_ratio_to_harmonic": ratios,
         "slope": ratios["spr_global"]["gray_matter"],
-        "spr_global_sign_flips": float(
-            np.mean(np.sign(side["spr_global"][0][idx]) != np.sign(side["harmonic"][0][idx]))
-        ),
-        "gm_tets_at_interface": float(at_interface.mean()),
         "effect_pct": effect,
     }

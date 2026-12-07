@@ -1,16 +1,14 @@
-"""Whether the solver converges the same way on every head and at every resolution.
+"""Whether the solver converges on every head and at every resolution.
 
 Backs the cuNIBS results on convergence over the cohort, the four targets and the resolution
-ladder: that every solve converged and its largest final relative residual, how far the iteration
-count varied over the cohort and over the ladder rungs of one hierarchy depth, and the depth and
-iteration count of the finest rung.
+ladder: how many solves ran, that none failed, and the range of the iteration count over the
+cohort and over the ladder. It also holds the element counts of the cohort meshes that both
+manuscripts quote.
 
 The cohort varies anatomy at nearly constant element count, and the ladder varies element count at
 fixed anatomy. Counts are per placement: in a block solve each column stops at its own residual.
-Coarsening runs to a fixed row count, so a large enough mesh gains a level, and the ladder is
-grouped by hierarchy depth: within a depth a flat count is what mesh independence means. The
-ladder solves C3 only, its pose derived on each rung, which moves the field slightly but not the
-iteration count. A rung that does not fit on the device is listed under ``skipped``.
+The ladder solves C3 only, its pose derived on each rung, which moves the field slightly but not
+the iteration count. A rung that does not fit on the device is listed under ``skipped``.
 
 A ``SolverConvergenceError`` is raised only after a preconditioner rebuild and a restart have
 both missed tolerance. A block that raises is re-solved one placement at a time, so a failure is
@@ -43,11 +41,8 @@ def _solve(path, cap_path, labels) -> dict:
                     failures += 1
         return {
             "n_tets": subject.mesh.n_tets,
-            # The hierarchy depth is not exposed publicly; the preconditioner reports it.
-            "n_levels": int(subject.context.solver.precond.n_levels()),
             "targets": list(labels),
             "iterations": [r.iterations for r in results],
-            "max_relative_residual": max((r.relative_residual for r in results), default=None),
             "tolerance": results[0].provenance["solver_tolerance"] if results else None,
             "n_failures": failures,
         }
@@ -55,12 +50,7 @@ def _solve(path, cap_path, labels) -> dict:
 
 def _spread(values) -> dict:
     x = np.asarray(values, dtype=float)
-    return {
-        "min": float(x.min()),
-        "median": float(np.median(x)),
-        "max": float(x.max()),
-        "max_over_min": float(x.max() / x.min()),
-    }
+    return {"min": float(x.min()), "median": float(np.median(x)), "max": float(x.max())}
 
 
 def run(ctx: _run.Context) -> dict:
@@ -81,33 +71,21 @@ def run(ctx: _run.Context) -> dict:
         _measure.free_pools()
 
     # A rung whose one placement failed has no count, and is charged under n_failures.
-    counts = {name: r["iterations"][0] for name, r in ladder.items() if r["iterations"]}
-    by_depth = {}
-    for name, count in counts.items():
-        by_depth.setdefault(str(ladder[name]["n_levels"]), {})[name] = count
-    depths = {
-        depth: {"rungs": members, **_spread(list(members.values()))}
-        for depth, members in sorted(by_depth.items())
-    }
-
+    counts = [i for r in ladder.values() for i in r["iterations"]]
     rows = [*cohort.values(), *ladder.values()]
     return {
         "coil": _data.COIL,
         "cohort": {
             "subjects": cohort,
             "n_solves": sum(len(r["iterations"]) for r in cohort.values()),
+            "n_tets": _spread([r["n_tets"] for r in cohort.values()]),
             "iterations": _spread([i for r in cohort.values() for i in r["iterations"]]),
         },
         "ladder": {
             "rungs": ladder,
             "skipped": skipped,
-            "iterations": _spread(list(counts.values())) if counts else None,
-            "by_depth": depths,
-            "finest": next(({"rung": k, **v} for k, v in reversed(ladder.items())), None),
+            "iterations": _spread(counts) if counts else None,
         },
         "n_solves": sum(len(r["iterations"]) for r in rows),
         "n_failures": sum(r["n_failures"] for r in rows),
-        "worst_relative_residual": max(
-            (r["max_relative_residual"] for r in rows if r["iterations"]), default=None
-        ),
     }

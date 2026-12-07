@@ -29,7 +29,7 @@ BALL_TAGS = (2, 7, 5)
 INNER, OUTER = 2, 3
 BOX_MM, Z0, K = 100.0, 50.0, 0.02
 R_IN, R_MID, R_OUT, DEGREE = 30.0, 50.0, 70.0, 4
-PLANAR_CELLS = (10, 14, 20, 28, 40)
+PLANAR_CELLS = (10, 14, 20, 28, 40, 56)
 SPHERE_RUNGS = ((1, 4), (2, 8), (3, 16), (4, 32), (5, 64))
 JITTER = 0.25
 
@@ -50,13 +50,6 @@ def induced_e(points_mm, dipole_pos_mm, dipole_moment, didt: float) -> np.ndarra
         m_grad_f = np.sum(m * grad_f, axis=1)[:, None]
         e += -didt * MU0_OVER_4PI / f**2 * (f * np.cross(r1, m) - np.cross(m_grad_f * r1, r2))
     return e
-
-
-def radial_ratio(points_mm: np.ndarray, e: np.ndarray) -> float:
-    """``max |E . r_hat| / max |E|``, which is zero for the exact field."""
-    norms = np.linalg.norm(points_mm, axis=1)[:, None]
-    radial = np.abs(np.sum(e * points_mm / norms, axis=1))
-    return float(radial.max() / np.linalg.norm(e, axis=1).max())
 
 
 def icosphere(subdivisions: int) -> tuple[np.ndarray, np.ndarray]:
@@ -117,11 +110,11 @@ def _untangle(nodes: np.ndarray, rest: np.ndarray, tets: np.ndarray) -> None:
         nodes[moved] = rest[moved]
 
 
-def ball_mesh(subdivisions: int, tags=BALL_TAGS) -> HeadMesh:
+def ball_mesh(subdivisions: int) -> HeadMesh:
     """A solid ball of concentric shells, with conforming interfaces at ``BALL_RADII_MM``.
 
     Each shell gets as many radial layers as keep its elements near isotropic. Nodes between
-    interfaces are jittered. ``tags=(2, 2, 2)`` gives the same nodes and elements, homogeneous.
+    interfaces are jittered.
     """
     sphere, tris = icosphere(subdivisions)
     n_v = len(sphere)
@@ -130,7 +123,7 @@ def ball_mesh(subdivisions: int, tags=BALL_TAGS) -> HeadMesh:
     rng = np.random.default_rng(0)
     nodes, rest, tets, tet_tags = [np.zeros((1, 3))], [np.zeros((1, 3))], [], []
     inner, start = 0.0, 1
-    for shell, (outer, tag) in enumerate(zip(BALL_RADII_MM, tags, strict=True)):
+    for shell, (outer, tag) in enumerate(zip(BALL_RADII_MM, BALL_TAGS, strict=True)):
         n_layers = max(1, round((outer - inner) / (edge * outer)))
         radii = np.linspace(inner, outer, n_layers + 1)[1:]
         rings = (radii[:, None, None] * sphere).reshape(-1, 3)
@@ -329,8 +322,8 @@ def p1_gradients(nodes_mm: np.ndarray, tets: np.ndarray) -> tuple[np.ndarray, np
     return g, np.abs(np.linalg.det(edges)) / 6
 
 
-def p1_dirichlet(nodes_mm, tets, tags, fixed, values) -> tuple[np.ndarray, float]:
-    """The P1 potential with ``values`` held at the ``fixed`` nodes, and its relative residual.
+def p1_dirichlet(nodes_mm, tets, tags, fixed, values) -> np.ndarray:
+    """The P1 potential with ``values`` held at the ``fixed`` nodes.
 
     The solve runs to 1e-13 so that the algebraic error stays far below the discretisation
     error a convergence order measures.
@@ -365,9 +358,10 @@ def p1_dirichlet(nodes_mm, tets, tags, fixed, values) -> tuple[np.ndarray, float
     inv_diag = cp.where(free > 0, 1.0 / a.diagonal(), 1.0)
     op = csl.LinearOperator((n, n), lambda x: free * (a @ (free * x)), dtype=cp.float64)
     precond = csl.LinearOperator((n, n), lambda x: inv_diag * x, dtype=cp.float64)
-    x, _ = csl.cg(op, b, rtol=1e-13, atol=0.0, maxiter=50_000, M=precond)
-    residual = float(cp.linalg.norm(op.matvec(x) - b) / cp.linalg.norm(b))
-    return np.where(fixed, values, cp.asnumpy(x)), residual
+    x, info = csl.cg(op, b, rtol=1e-13, atol=0.0, maxiter=50_000, M=precond)
+    if info != 0:
+        raise RuntimeError("the manufactured-solution solve did not converge")
+    return np.where(fixed, values, cp.asnumpy(x))
 
 
 @dataclass
@@ -387,7 +381,6 @@ class Solved:
     on_surface: np.ndarray
     v: np.ndarray
     e_raw: np.ndarray
-    solve_residual: float
     slot_node: np.ndarray = field(init=False)
     slot_tag: np.ndarray = field(init=False)
     truth: np.ndarray = field(init=False)
@@ -441,9 +434,9 @@ def solve(problem: Planar | Shell) -> Solved:
         ctx.mesh.tet_tags,
     )
     on_surface = cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, len(nodes))).astype(bool)
-    v, residual = p1_dirichlet(nodes, tets, tags, on_surface, problem.potential(nodes))
+    v = p1_dirichlet(nodes, tets, tags, on_surface, problem.potential(nodes))
     e_raw = -np.einsum("ei,eik->ek", v[tets], p1_gradients(nodes, tets)[0])
-    return Solved(problem, ctx, nodes, tets, tags, on_surface, v, e_raw, residual)
+    return Solved(problem, ctx, nodes, tets, tags, on_surface, v, e_raw)
 
 
 def rel_rms(values: np.ndarray, truth: np.ndarray, mask: np.ndarray) -> float:

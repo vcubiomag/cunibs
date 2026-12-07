@@ -1,16 +1,14 @@
-"""Speed per placement at matched accuracy, with each code in turn supplying the reference.
+"""Time per placement against accuracy for both codes, on one head and target.
 
-Backs the matched-accuracy speedups of the cuNIBS paper (abstract and the cost section). The two
-codes stop at different residuals: cuNIBS at 1e-5 by default, SimNIBS's ``hypre`` at a fixed 1e-10,
-and its three direct backends at none. So cuNIBS sweeps its tolerance and SimNIBS contributes one
+Backs the accuracy-against-cost figure and paragraph of the cuNIBS cost appendix. The two codes
+stop at different residuals: cuNIBS at 1e-5 by default, SimNIBS's ``hypre`` at a fixed 1e-10, and
+its three direct backends at none. So cuNIBS sweeps its tolerance and SimNIBS contributes one
 point per backend, each a time per placement and a distance from a reference field.
 
 Every SimNIBS backend converges to SimNIBS's own discrete solution, so its distance from the
-tightest cuNIBS solution is the cross-code difference, and that is the accuracy cuNIBS is asked to
-match. The cuNIBS points are scored twice: against the tightest cuNIBS solution, and against the
-SimNIBS direct PARDISO solution. For each backend the speedup is its time over the time of the
-cheapest cuNIBS tolerance at least as accurate. There is no interpolation between tolerances, so
-the speedup can only be understated. The headline is the smallest speedup over the backends.
+tightest cuNIBS solution is the cross-code difference. The cuNIBS points are scored twice: against
+the tightest cuNIBS solution, and against the SimNIBS direct PARDISO solution. For each backend the
+cheapest cuNIBS tolerance at least as close to the tightest cuNIBS solution is recorded.
 
 Accuracy is the volume-weighted relative L2 distance of the raw element field in gray matter. Both
 codes are timed per placement with the solver prepared: cuNIBS from ``Subject.simulate`` with the
@@ -37,26 +35,18 @@ def _threads(ctx: _run.Context, solver: str) -> int:
     return min(configs, key=lambda c: c["steady_placement_s"])["threads"] if configs else 0
 
 
-def _matched(cunibs: list[dict], simnibs: dict[str, dict], score: str) -> dict:
+def _matched(cunibs: list[dict], simnibs: dict[str, dict]) -> dict:
     per_backend = {}
     for name, point in simnibs.items():
-        target = point["rel_l2"]
-        good = [c for c in cunibs if c[score] <= target]
-        if not good:
-            per_backend[name] = {"simnibs_rel_l2": target, "cunibs_tolerance": None}
-            continue
-        best = min(good, key=lambda c: c["ms"]["median"])
+        good = [c for c in cunibs if c["rel_l2"] <= point["rel_l2"]]
+        best = min(good, key=lambda c: c["ms"]["median"]) if good else None
         per_backend[name] = {
-            "simnibs_rel_l2": target,
+            "simnibs_rel_l2": point["rel_l2"],
             "simnibs_ms": point["ms"],
-            "cunibs_tolerance": best["tolerance"],
-            "cunibs_rel_l2": best[score],
-            "cunibs_ms": best["ms"]["median"],
-            "speedup": point["ms"] / best["ms"]["median"],
+            "cunibs_tolerance": best["tolerance"] if best else None,
+            "cunibs_ms": best["ms"]["median"] if best else None,
         }
-    reached = [v for v in per_backend.values() if v["cunibs_tolerance"] is not None]
-    headline = min(reached, key=lambda v: v["speedup"]) if reached else None
-    return {"per_backend": per_backend, "speedup": headline["speedup"] if headline else None}
+    return per_backend
 
 
 def run(ctx: _run.Context) -> dict:
@@ -78,43 +68,37 @@ def run(ctx: _run.Context) -> dict:
     # The stopping rule is not a public option; a tolerance sweep has to set it on the solver.
     solver = subject.context.solver
     solver.tolerance = REFERENCE_TOLERANCE
-    reference = field()
+    reference = field().E[gm]
     cunibs = []
     for tol in (1e-3, 1e-6, 1e-10) if ctx.quick else TOLERANCES:
         solver.tolerance = tol
         samples = _measure.timed(field, 5 if ctx.quick else 20)
-        result = field()
-        cunibs.append(
-            {
-                "tolerance": tol,
-                "iterations": result.iterations,
-                "ms": _measure.stats(samples),
-                "E": result.E[gm],
-            }
-        )
+        cunibs.append({"tolerance": tol, "ms": _measure.stats(samples), "E": field().E[gm]})
     for point in cunibs:
-        point["rel_l2"] = _fields.compare(point["E"], reference.E[gm], w)["rel_l2"]
+        point["rel_l2"] = _fields.compare(point["E"], reference, w)["rel_l2"]
 
     simnibs = {}
     for name in (SIMNIBS_REFERENCE,) if ctx.quick else SOLVERS:
-        threads = _threads(ctx, name)
         response = ctx.simnibs.call(
             "forward",
-            {"coil": _data.COIL, "didt": _data.DIDT, "solver": name, "threads": threads},
+            {
+                "coil": _data.COIL,
+                "didt": _data.DIDT,
+                "solver": name,
+                "threads": _threads(ctx, name),
+            },
             frames=np.repeat(frame, 2, axis=0),
             **mesh_arrays(mesh),
         )
         if response is not None:
             meta, arrays = response
             simnibs[name] = {
-                "threads": threads,
                 "ms": sum(meta["placements_s"][1].values()) * 1e3,
-                "solve_ms": meta["placements_s"][1]["solve_s"] * 1e3,
                 "E": arrays["E"][0][gm],
             }
             host = meta["host"]
     for point in simnibs.values():
-        point["rel_l2"] = _fields.compare(point["E"], reference.E[gm], w)["rel_l2"]
+        point["rel_l2"] = _fields.compare(point["E"], reference, w)["rel_l2"]
     if SIMNIBS_REFERENCE in simnibs:
         for point in cunibs:
             point["rel_l2_vs_simnibs"] = _fields.compare(
@@ -125,14 +109,10 @@ def run(ctx: _run.Context) -> dict:
         "subject": sid,
         "target": "C3",
         "reference_tolerance": REFERENCE_TOLERANCE,
-        "reference_iterations": reference.iterations,
         "cunibs": [{k: v for k, v in p.items() if k != "E"} for p in cunibs],
-        "simnibs": {n: {k: v for k, v in p.items() if k != "E"} for n, p in simnibs.items()},
     }
     if simnibs:
         values["simnibs_host"] = host
-        values["against_cunibs_reference"] = _matched(cunibs, simnibs, "rel_l2")
-    if SIMNIBS_REFERENCE in simnibs:
-        values["against_simnibs_reference"] = _matched(cunibs, simnibs, "rel_l2_vs_simnibs")
+        values["against_cunibs_reference"] = {"per_backend": _matched(cunibs, simnibs)}
     subject.free()
     return values

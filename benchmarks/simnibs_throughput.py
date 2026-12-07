@@ -1,11 +1,12 @@
 """Subject-target pairs per hour per CPU core for SimNIBS, against one GPU.
 
-Backs the cohort claim. A study over many subjects runs SimNIBS as independent processes, so for
-it the fair comparison is throughput, not one placement's latency. Each SimNIBS process does one
-subject's work from scratch: read the mesh, set up, and solve the four targets. The allocation runs
-1 to 16 of them at once, its cores split evenly, under each solver. The best rate divided by the
-cores used is SimNIBS's throughput per core, reported with the peak memory of one process, so the
-cores and memory that match one GPU follow from it on any machine.
+Backs the cohort-throughput paragraph of the cuNIBS cost appendix and the pairs per hour quoted in
+its results. A study over many subjects runs SimNIBS as independent processes, so for it the fair
+comparison is throughput, not one placement's latency. Each SimNIBS process does one subject's
+work from scratch: read the mesh, set up, and solve the four targets. The allocation runs 1 to 16
+of them at once, its cores split evenly, under each solver. The best rate divided by the cores
+used is SimNIBS's throughput per core, reported with the peak memory of one process, so the cores
+and memory that match one GPU follow from it on any machine.
 
 The GPU does the same work on the same mesh (load, set up, recover and solve the four targets)
 several times in sequence, which is how a cohort runs on it. Solve cost follows the mesh size, so
@@ -15,8 +16,6 @@ a different set of meshes would shift the ratio by their size difference.
 from __future__ import annotations
 
 import time
-
-import numpy as np
 
 from benchmarks import _data, _measure, _run
 from benchmarks._simnibs import mesh_arrays
@@ -41,7 +40,12 @@ def _gpu_pairs_per_hour(ctx: _run.Context, coil, path) -> dict:
     _measure.sync()
     wall = time.perf_counter() - t0
     pairs = runs * len(_data.TARGETS)
-    return {"subjects": runs, "wall_s": wall, "pairs_per_hour": pairs * 3600 / wall}
+    return {
+        "subjects": runs,
+        "wall_s": wall,
+        "s_per_subject": wall / runs,
+        "pairs_per_hour": pairs * 3600 / wall,
+    }
 
 
 def run(ctx: _run.Context) -> dict | None:
@@ -64,11 +68,6 @@ def run(ctx: _run.Context) -> dict | None:
             if response is None:
                 continue
             meta, host = response[0], response[0]["host"]
-            per_process = [
-                sum(r["setup_s"].values())
-                + sum(map(sum, (p.values() for p in r["placements_s"])))
-                for r in meta["runs"]
-            ]
             pairs_per_hour = n * len(frames) * 3600 / meta["wall_s"]
             node.append(
                 {
@@ -77,7 +76,6 @@ def run(ctx: _run.Context) -> dict | None:
                     "cores": meta["cores"],
                     "threads_per_process": meta["threads_per_process"],
                     "wall_s": meta["wall_s"],
-                    "process_s_median": float(np.median(per_process)),
                     "peak_process_gib": meta["peak_process_gib"],
                     "pairs_per_hour": pairs_per_hour,
                     "pairs_per_hour_per_core": pairs_per_hour / meta["cores"],
@@ -88,6 +86,7 @@ def run(ctx: _run.Context) -> dict | None:
 
     best = max(node, key=lambda r: r["pairs_per_hour_per_core"])
     gpu = _gpu_pairs_per_hour(ctx, Coil.load(_data.COIL), path)
+    cores_per_gpu = gpu["pairs_per_hour"] / best["pairs_per_hour_per_core"]
     return {
         "subject": sid,
         "simnibs_host": host,
@@ -103,5 +102,9 @@ def run(ctx: _run.Context) -> dict | None:
             )
         },
         "gpu": gpu,
-        "cores_per_gpu": gpu["pairs_per_hour"] / best["pairs_per_hour_per_core"],
+        "cores_per_gpu": cores_per_gpu,
+        "memory_per_gpu_gib": cores_per_gpu
+        * best["processes"]
+        / best["cores"]
+        * best["peak_process_gib"],
     }

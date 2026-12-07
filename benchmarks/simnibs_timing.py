@@ -1,9 +1,11 @@
 """SimNIBS's cost per stage under every solver backend and thread count, and per conductivity draw.
 
-Backs the SimNIBS side of the cost table and every speedup against SimNIBS. The whole matrix is
-published, including the configurations that lose, and each later speedup is taken against the
-configuration that wins its case: the cheapest setup plus one placement for a cold start, and the
-cheapest placement for a sweep. The result is filed under the CPU that ran SimNIBS.
+Backs the standard-SimNIBS column of the cuNIBS workflow and cost tables, the baseline paragraph
+of its cost appendix, and every speedup against standard SimNIBS. The whole matrix is published,
+including the configurations that lose, and each later speedup is taken against the configuration
+that wins its case: the cheapest setup plus one placement for a cold start, the cheapest placement
+for a sweep, and the cheaper of the two for a conductivity draw. The result is filed under the CPU
+that ran SimNIBS.
 """
 
 from __future__ import annotations
@@ -99,7 +101,6 @@ def run(ctx: _run.Context) -> dict | None:
                 "solver": config["solver"],
                 "threads": config["threads"],
                 "draw_s": sum(phases.values()),
-                "draw_phases_s": phases,
             }
 
     return {

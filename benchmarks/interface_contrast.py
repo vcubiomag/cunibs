@@ -1,9 +1,9 @@
 """The conductivity contrast at a head mesh's interfaces, and at the reported peak.
 
-Backs the recovery-paper results on the median contrast at mixed nodes; the share of gray-matter
-tetrahedra with a contrast above 2 and in (5, 20]; how many ``harmonic`` peaks sit in each contrast
-bin and whether any sits inside a single tissue; and how far stratifying the peak displacements by
-that contrast moves them.
+Backs the recovery-paper results on the share of nodes at an interface and of gray-matter
+tetrahedra with a contrast above 2; how many ``harmonic`` peaks sit in each contrast bin and
+whether any sits inside a single tissue; and how far stratifying the peak displacements by that
+contrast moves them.
 
 A node's contrast is the largest over the smallest conductivity among its incident tetrahedra,
 the factor by which the normal component of E jumps there; 1 means the node is inside one tissue.
@@ -13,7 +13,7 @@ by their median over the cohort.
 The peaks come from ``recovery_in_practice``, which must have run on this machine. A pair is filed
 under the contrast at its ``harmonic`` peak element. The stratified figure is, for each rule
 against ``harmonic``, the median displacement among pairs in the most populated bin less the
-median over all pairs, and ``max_stratified_shift_mm`` is the largest of those in magnitude.
+median over all pairs.
 """
 
 from __future__ import annotations
@@ -49,16 +49,6 @@ def _contrast(subject) -> tuple[np.ndarray, np.ndarray]:
     return cp.asnumpy(node), cp.asnumpy(node[ctx.tet_nodes].max(axis=1))
 
 
-def _spectrum(node: np.ndarray, tet: np.ndarray, gm: np.ndarray) -> dict:
-    gm_bins = np.bincount(_bin(tet[gm]), minlength=len(BINS)) / gm.sum()
-    return {
-        "nodes_mixed": float(np.mean(node > 1)),
-        "median_contrast_mixed_nodes": float(np.median(node[node > 1])),
-        "gm_tets_above_2": float(np.mean(tet[gm] > 2)),
-        "gm_tets_by_bin": dict(zip(BINS, gm_bins.tolist(), strict=True)),
-    }
-
-
 def run(ctx: _run.Context) -> dict:
     from cunibs import Subject
 
@@ -66,26 +56,26 @@ def run(ctx: _run.Context) -> dict:
     if payoff is None:
         raise RuntimeError("run recovery_in_practice on this machine first")
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
-    per_subject, peaks = {}, []
+    per_subject, peaks = [], []
     for sid in subjects:
         subject = Subject.from_mesh(ctx.data.mesh(sid))
         node, tet = _contrast(subject)
-        per_subject[sid] = _spectrum(node, tet, subject.mesh.tet_tags == _data.GRAY_MATTER)
+        gm = subject.mesh.tet_tags == _data.GRAY_MATTER
+        per_subject.append(
+            {
+                "nodes_mixed": float(np.mean(node > 1)),
+                "gm_tets_above_2": float(np.mean(tet[gm] > 2)),
+            }
+        )
         for case in (c for c in payoff["cases"] if c["subject"] == sid):
             peak = case["modes"]["harmonic"]["peak_element"]
-            peaks.append(
-                {"case": case, "contrast": float(tet[peak]), "bin": BINS[_bin(tet[peak])]}
-            )
+            peaks.append({"case": case, "bin": BINS[_bin(tet[peak])]})
         subject.free()
         _measure.free_pools()
 
     cohort = {
-        key: _fields.quantiles([row[key] for row in per_subject.values()])
-        for key in ("nodes_mixed", "median_contrast_mixed_nodes", "gm_tets_above_2")
-    }
-    cohort["gm_tets_by_bin"] = {
-        b: _fields.quantiles([row["gm_tets_by_bin"][b] for row in per_subject.values()])
-        for b in BINS
+        key: _fields.quantiles([row[key] for row in per_subject])
+        for key in ("nodes_mixed", "gm_tets_above_2")
     }
     counts = {b: sum(p["bin"] == b for p in peaks) for b in BINS}
     dominant = max(counts, key=counts.get)
@@ -104,24 +94,15 @@ def run(ctx: _run.Context) -> dict:
         )
         in_bin = np.array([p["bin"] == dominant for p in peaks])
         stratified[f"{mode}__vs__harmonic"] = {
-            "median_all_mm": float(np.median(shift)),
-            "median_in_bin_mm": float(np.median(shift[in_bin])),
             "difference_mm": float(np.median(shift[in_bin]) - np.median(shift)),
         }
     return {
-        "subjects": per_subject,
         "cohort": cohort,
         "harmonic_peaks": {
             "n": len(peaks),
             "by_bin": counts,
             "dominant_bin": dominant,
             "inside_one_tissue": counts["1"],
-            "pairs": [
-                {"subject": p["case"]["subject"], "target": p["case"]["target"]}
-                | {"contrast": p["contrast"]}
-                for p in peaks
-            ],
         },
         "stratified": stratified,
-        "max_stratified_shift_mm": max(abs(s["difference_mm"]) for s in stratified.values()),
     }

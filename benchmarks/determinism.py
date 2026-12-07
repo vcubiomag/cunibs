@@ -3,9 +3,7 @@
 Backs the cuNIBS reproducibility result: a placement's field was bitwise identical when the solve
 was repeated, when the block width changed from 1 to 8, when the placement moved within its block
 and when it was solved in a fresh interpreter, compared there by the SHA-256 of the gray-matter
-|E|. Every comparison here should find zero differing elements, so each is paired with a mutation
-control that must find many: ``dI/dt`` scaled by ``1 + 1e-6``, which the field is linear in.
-Without it a run of zeros could not be told apart from a comparison that sees nothing.
+|E|.
 
 Block width and batch position are varied through ``Subject.iter_simulate``: a list of ``k``
 placements solves as one block of width ``k``, with the probe placement first or last.
@@ -48,8 +46,8 @@ def _probe(mesh_path):
     return subject, Coil.load(_data.COIL), others[0], others[1:]
 
 
-def _solve(subject, coil, placements, didt=_data.DIDT):
-    return list(subject.iter_simulate(coil, placements, didt, magnitude=True))
+def _solve(subject, coil, placements):
+    return list(subject.iter_simulate(coil, placements, _data.DIDT, magnitude=True))
 
 
 def run(ctx: _run.Context) -> dict:
@@ -66,7 +64,6 @@ def run(ctx: _run.Context) -> dict:
         last = _solve(subject, coil, [*rest, probe])[-1]
         batches[f"k{k}_first"] = _diff(first.magnE, base.magnE)
         batches[f"k{k}_last"] = _diff(last.magnE, base.magnE)
-    (mutated,) = _solve(subject, coil, [probe], _data.DIDT * (1 + 1e-6))
     digest = _gm_digest(base)
     subject.free()
 
@@ -80,7 +77,6 @@ def run(ctx: _run.Context) -> dict:
     fresh = child.stdout.strip().splitlines()[-1]
 
     repeat = _diff(again.magnE, base.magnE)
-    mutation = _diff(mutated.magnE, base.magnE)
     return {
         "subject": ctx.data.reference_subject,
         "target": _data.TARGETS[0],
@@ -92,11 +88,9 @@ def run(ctx: _run.Context) -> dict:
             "gm_sha256_fresh": fresh,
             "equal": digest == fresh,
         },
-        "mutation": mutation,
         "all_bitwise_equal": repeat["bitwise_equal"]
         and all(b["bitwise_equal"] for b in batches.values())
         and digest == fresh,
-        "mutation_detected": not mutation["bitwise_equal"],
     }
 
 

@@ -50,9 +50,6 @@ def test_field_metrics_on_values_worked_by_hand():
     volumes = _fields.tet_volumes(nodes, np.array([[0, 1, 2, 3], [1, 0, 2, 3]]))
     assert volumes.tolist() == pytest.approx([6.0, 6.0])
 
-    x, w = np.array([3.0, 1.0, 2.0], np.float32), np.array([1.0, 2.0, 1.0])
-    assert [_fields.weighted_percentile(x, w, q) for q in (50, 51, 76)] == [1.0, 2.0, 3.0]
-
     assert _fields.spearman([1, 2, 2, 3], [1, 2, 2, 3]) == pytest.approx(1.0)
     assert _fields.spearman([1, 2, 2, 3], [4, 3, 3, 1]) == pytest.approx(-1.0)
     assert _fields.spearman([1, 1, 2, 2], [1, 2, 3, 4]) == pytest.approx(2 / 5**0.5)

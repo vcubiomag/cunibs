@@ -11,6 +11,8 @@ projected onto the scalp, times a set of handle angles.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from benchmarks import _data, _fields
@@ -21,11 +23,11 @@ N_ANGLES = 12
 REFERENCE_TOLERANCE = 1e-8
 
 
-def cortical_target(subject, placement):
-    """The :class:`~cunibs.adm.Target` under ``placement``'s centre."""
+def cortical_target(subject, cap_path, label: str):
+    """The :class:`~cunibs.adm.Target` under electrode ``label`` of ``cap_path``'s cap."""
     from cunibs.adm import Target
 
-    (center,) = _data.roi_centers(subject, [placement])
+    (center,) = _data.roi_centers(subject, cap_path, (label,))
     return Target(center, region="gray_matter", radius_mm=_data.ROI_RADIUS_MM)
 
 
@@ -57,42 +59,42 @@ def candidate_frames(
     return cp.asnumpy(centers), cp.asnumpy(frames), np.degrees(cp.asnumpy(angles))
 
 
-def forward_objective(subject, coil, frames: np.ndarray, roi) -> np.ndarray:
-    """The objective at each frame from a forward solve of the raw element field."""
-    import cupy as cp
-
+def forward_fields(subject, coil, frames: np.ndarray):
+    """Each frame's raw element field in turn, from a forward solve to ``REFERENCE_TOLERANCE``."""
     from cunibs.fem import MAX_BLOCK, solve_placements_block
 
     solver = subject.context.solver
     default = solver.tolerance
     # The tolerance is not a public setting.
     solver.tolerance = REFERENCE_TOLERANCE
-    out = np.empty(len(frames))
     try:
         for lo in range(0, len(frames), MAX_BLOCK):
             chunk = frames[lo : lo + MAX_BLOCK]
             # The solver reads the transforms; the sites only set the block width.
             sites = [(f[:3, 3], f[:3, 3] + f[:3, 1], 0.0) for f in chunk]
-            results = solve_placements_block(
+            for r in solve_placements_block(
                 subject.context,
                 coil.positions_m,
                 coil.moments,
                 sites,
                 _data.DIDT,
                 transforms=chunk,
-            )
-            for i, r in enumerate(results):
-                mean = roi.weights @ r["E"][roi.elem_idx].astype(cp.float64)
-                out[lo + i] = float(cp.linalg.norm(mean))
+            ):
+                yield r["E"]
     finally:
         solver.tolerance = default
-    return out
 
 
-def surrogate_objective(recip, coil, frames) -> np.ndarray:
-    from cunibs.adm import evaluate_frames
+def forward_objective(subject, coil, frames: np.ndarray, roi) -> np.ndarray:
+    """The objective at each frame from a forward solve of the raw element field."""
+    import cupy as cp
 
-    return np.linalg.norm(evaluate_frames(recip, coil, frames, _data.DIDT), axis=1)
+    return np.array(
+        [
+            float(cp.linalg.norm(roi.weights @ e[roi.elem_idx].astype(cp.float64)))
+            for e in forward_fields(subject, coil, frames)
+        ]
+    )
 
 
 def score(test: np.ndarray, ref: np.ndarray) -> dict:
@@ -103,7 +105,6 @@ def score(test: np.ndarray, ref: np.ndarray) -> dict:
     """
     err = np.abs(test - ref) / ref.max()
     pick, best = int(np.argmax(test)), int(np.argmax(ref))
-    order = np.argsort(-ref)
     return {
         "n_candidates": int(ref.size),
         "median_error": float(np.median(err)),
@@ -111,5 +112,22 @@ def score(test: np.ndarray, ref: np.ndarray) -> dict:
         "spearman": _fields.spearman(test, ref),
         "same_pick": pick == best,
         "loss": float((ref[best] - ref[pick]) / ref[best]),
-        "top_two_margin": float((ref[order[0]] - ref[order[1]]) / ref[order[0]]),
     }
+
+
+def resting_grid(radius_mm: float, step_mm: float, angle_deg: float, hotspot: np.ndarray):
+    """Untilted search poses ``(P, 5)`` with the coil's hotspot on a ``step_mm`` lattice through
+    the press axis within ``radius_mm``, each at every ``angle_deg`` of handle, position outer and
+    angle inner."""
+    import cupy as cp
+
+    n = math.floor(radius_mm / step_mm)
+    g = np.arange(-n, n + 1) * step_mm
+    gu, gv = np.meshgrid(g, g, indexing="ij")
+    keep = gu**2 + gv**2 <= radius_mm**2 + 1e-9
+    th = np.radians(np.arange(0.0, 360.0, angle_deg))
+    hv = np.stack([gu[keep], gv[keep]], 1).repeat(len(th), 0)
+    ang = np.tile(th, int(keep.sum()))
+    c, s = np.cos(ang), np.sin(ang)
+    turned = np.stack([c * hotspot[0] - s * hotspot[1], s * hotspot[0] + c * hotspot[1]], 1)
+    return cp.asarray(np.concatenate([hv - turned, ang[:, None], np.zeros((len(ang), 2))], 1))

@@ -102,7 +102,6 @@ def op_forward(p, a):
     frames = a["frames"].reshape(-1, 4, 4)
     fields = p.get("fields", True)
     E = np.empty((len(frames), int(is_tet.sum()), 3), np.float32) if fields else None
-    round_trip = np.empty_like(E) if p.get("node_round_trip") else None
     placements = []
     for i, frame in enumerate(frames):
         t: dict[str, float] = {}
@@ -117,13 +116,8 @@ def op_forward(p, a):
         placements.append(t)
         if E is not None:
             E[i] = e.field["E"].value[is_tet]
-        if round_trip is not None:
-            round_trip[i] = e.field["E"].elm_data2node_data().node_data2elm_data().value[is_tet]
 
-    arrays = {} if E is None else {"E": E}
-    if round_trip is not None:
-        arrays["E_round_trip"] = round_trip
-    return {"setup_s": setup, "placements_s": placements}, arrays
+    return {"setup_s": setup, "placements_s": placements}, {} if E is None else {"E": E}
 
 
 def op_uq(p, a):
@@ -158,14 +152,6 @@ def op_uq(p, a):
     return {"draws": draws}, {}
 
 
-def op_dadt(p, a):
-    """dA/dt at every node, per frame."""
-    msh = _mesh(a)
-    coil = _coil(p["coil"], p["didt"])
-    out = np.stack([coil.get_da_dt(msh, f).value for f in a["frames"].reshape(-1, 4, 4)])
-    return {}, {"dadt": out}
-
-
 def op_node_recovery(p, a):
     """SimNIBS's element-to-node averaging of each element field in ``fields``."""
     from simnibs import mesh_io
@@ -175,16 +161,6 @@ def op_node_recovery(p, a):
         [mesh_io.ElementData(f, mesh=msh).elm_data2node_data().value for f in a["fields"]]
     )
     return {}, {"nodal": out}
-
-
-def op_sphere_field(p, a):
-    """SimNIBS's closed-form E of dipoles outside a spherically symmetric conductor."""
-    from simnibs.simulation import analytical_solutions
-
-    E = analytical_solutions.tms_E_field(
-        a["dipole_pos"], a["dipole_moment"], p["didt"], a["positions"]
-    )
-    return {}, {"E": E}
 
 
 def op_adm(p, a):
@@ -296,6 +272,162 @@ def op_adm(p, a):
     )
 
 
+def op_flex(p, a):
+    """SimNIBS's TmsFlexOptimization in its E-field mode, set up as ``TmsFlexOptimization.run``.
+
+    ``run`` hands the search to ``optimize_e_mag``, which is called here with the same arguments,
+    so its phases can be timed and its evaluations counted. The ROI is the tetrahedra in
+    ``roi_tets``, each read at its own barycentre by the nearest-neighbour lookup ``run`` uses for
+    a volume ROI. The search starts where ``run`` starts one given no position: ``distance_mm``
+    out from the scalp point nearest the mean ROI point, the y axis towards (0, 1, 0). It
+    maximises ``goal`` at 1 A/us, less a penalty on the overlap of the voxelised casing with the
+    scalp grown by ``distance_mm`` - 0.5, by DIRECT and then L-BFGS-B over rotations about and
+    translations along the starting frame's axes. ``goal`` is ``"mean_magnitude"``, SimNIBS's
+    own unweighted ROI mean of |E|, or ``"mean_vector"``, the magnitude of the volume-weighted
+    ROI mean E vector, which is what cuNIBS's search maximises.
+
+    Returns the optimised and starting frames, the casing triangles in mm, SimNIBS's objective and
+    mean |E|, each deformation parameter with its range, the counts of cost and FEM evaluations,
+    both optimisers' reports and the phase timings.
+    """
+    import scipy.optimize  # noqa: TC002
+    from simnibs.mesh_tools import mesh_io
+    from simnibs.optimization import tms_flex_optimization as flex
+    from simnibs.simulation import onlinefem
+    from simnibs.simulation.sim_struct import POSITION
+
+    threads = p["threads"] or len(os.sched_getaffinity(0))
+    t: dict[str, float] = {}
+    counts = {"cost": 0, "fem": 0}
+    deformations = []
+
+    def timed(fn, key):
+        def wrapper(*args, **kwargs):
+            with _clock(t, key):
+                return fn(*args, **kwargs)
+
+        return wrapper
+
+    def counted(fn, key):
+        def wrapper(*args, **kwargs):
+            counts[key] += 1
+            return fn(*args, **kwargs)
+
+        return wrapper
+
+    def captured(*args, **kwargs):
+        out = add_global_deformations(*args, **kwargs)
+        deformations.extend(out)
+        return out
+
+    # Each request runs in a process of its own, so these patches end with it.
+    add_global_deformations = flex.add_global_deformations
+    flex.add_global_deformations = captured
+    flex._prepare_skin_surface = timed(flex._prepare_skin_surface, "skin_surface_s")
+    flex.get_voxel_volume = timed(flex.get_voxel_volume, "voxelise_s")
+    flex._get_fast_intersection_penalty = counted(flex._get_fast_intersection_penalty, "cost")
+    mesh_io.Msh.get_min_distance_on_grid = timed(
+        mesh_io.Msh.get_min_distance_on_grid, "distance_grid_s"
+    )
+    onlinefem.OnlineFEM.__init__ = timed(onlinefem.OnlineFEM.__init__, "factorise_s")
+    if p["goal"] == "mean_vector":
+        # optimize_e_mag maximises the mean of whatever update_field returns. Returning the one
+        # value |sum_i w_i E_i| from the element vectors makes that cuNIBS's objective, at the
+        # same scale against the penalty as SimNIBS's own goal.
+        corners = np.asarray(a["nodes"], np.float64)[a["tets"][a["roi_tets"]]]
+        volumes = np.abs(np.linalg.det(corners[:, 1:] - corners[:, :1])) / 6.0
+        weights = volumes / volumes.sum()
+        init, update = onlinefem.OnlineFEM.__init__, onlinefem.OnlineFEM.update_field
+
+        def vector_init(self, *args, **kwargs):
+            init(self, *args, **{**kwargs, "dataType": [1]})
+
+        def weighted_mean_vector(self, *args, **kwargs):
+            e = np.asarray(update(self, *args, **kwargs), np.float64).reshape(-1, 3)
+            return np.array([np.linalg.norm(weights @ e)])
+
+        onlinefem.OnlineFEM.__init__ = vector_init
+        onlinefem.OnlineFEM.update_field = weighted_mean_vector
+    elif p["goal"] != "mean_magnitude":
+        raise ValueError(f"unknown goal {p['goal']!r}")
+    onlinefem.OnlineFEM.update_field = counted(onlinefem.OnlineFEM.update_field, "fem")
+
+    msh = _mesh(a)
+    coil = _coil(p["coil"], 1.0)
+    with _clock(t, "roi_s"):
+        points = msh.elements_baricenters().value[len(a["tris"]) + a["roi_tets"]]
+        roi = onlinefem.FemTargetPointCloud(msh, points, nearest_neighbor=True)
+    with _clock(t, "start_s"):
+        pos = POSITION()
+        pos.centre = np.mean(points, axis=0)
+        pos.pos_ydir = [0, 1, 0]
+        pos.distance = p["distance_mm"]
+        start = np.array(pos.calc_matsimnibs(msh))
+
+    direct_args = {} if p["direct_maxfun"] is None else {"maxfun": p["direct_maxfun"]}
+    options = {} if p["lbfgs_maxfun"] is None else {"maxfun": p["lbfgs_maxfun"]}
+    with _clock(t, "optimize_s"):
+        initial, optimized, matrix, e_mag, results, penalties = flex.optimize_e_mag(
+            coil,
+            msh,
+            roi,
+            start,
+            p["distance_mm"],
+            np.array(p["translation_mm"], np.float64),
+            np.array(p["rotation_deg"], np.float64),
+            p["dither_skip"],
+            p["fem_evaluation_cutoff"],
+            True,
+            True,
+            direct_args,
+            {"options": options},
+            "pardiso",
+            cpus=threads,
+        )
+    setup = ("skin_surface_s", "voxelise_s", "distance_grid_s", "factorise_s")
+    t["search_s"] = t["optimize_s"] - sum(t[k] for k in setup)
+    t["total_s"] = t["roi_s"] + t["start_s"] + t["optimize_s"]
+
+    def report(r: scipy.optimize.OptimizeResult) -> dict:
+        return {
+            "fun": float(r.fun),
+            "nfev": int(r.nfev),
+            "nit": int(r.nit),
+            "message": str(r.message),
+        }
+
+    casing = coil.casing.mesh
+    return (
+        {
+            "goal": p["goal"],
+            "threads": threads,
+            "initial_cost": float(initial),
+            "optimized_cost": float(optimized),
+            "goal_value": float(np.mean(e_mag)),
+            "penalties": {k: float(v) for k, v in penalties.items()},
+            "parameters": [
+                {
+                    "kind": type(d).__name__,
+                    "value": float(d.deformation_range.current),
+                    "range": d.deformation_range.range.tolist(),
+                }
+                for d in deformations
+            ],
+            "n_cost_evaluations": counts["cost"],
+            "n_fem_evaluations": counts["fem"],
+            "direct": report(results[0]),
+            "lbfgsb": report(results[1]),
+            "n_roi_points": len(points),
+            "timings_s": t,
+        },
+        {
+            "matrix": np.asarray(matrix, np.float64),
+            "start": start,
+            "casing_mm": casing.nodes.node_coord[casing.elm.node_number_list[:, :3] - 1],
+        },
+    )
+
+
 def _onlinefem_coil(p):
     """The coil at unit dI/dt, since ``update_field`` scales by it.
 
@@ -400,8 +532,8 @@ def op_throughput(p, a):
     """Solve one subject's request in ``processes`` SimNIBS processes at once, as a cohort would.
 
     The CPUs this process may use are split evenly between them. Returns the wall time for all
-    of them together and each one's own phase timings. The .msh they read is written before the
-    clock starts: a user already has it on disk.
+    of them together and the peak memory of one. The .msh they read is written before the clock
+    starts: a user already has it on disk.
     """
     import resource
 
@@ -434,15 +566,10 @@ def op_throughput(p, a):
         if any(q.wait() for q in procs):
             raise RuntimeError("a SimNIBS process failed")
         wall = time.perf_counter() - t0
-        runs = []
-        for r in responses:
-            with np.load(r) as f:
-                meta = json.loads(f["__response__"].tobytes())
-            runs.append({"setup_s": meta["setup_s"], "placements_s": meta["placements_s"]})
     # Linux reports ru_maxrss in KiB, for the largest child waited on.
     peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
     meta = {"processes": n, "cores": cores, "threads_per_process": threads, "wall_s": wall}
-    return meta | {"peak_process_gib": peak, "runs": runs}, {}
+    return meta | {"peak_process_gib": peak}, {}
 
 
 def host() -> dict:

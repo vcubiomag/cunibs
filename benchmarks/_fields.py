@@ -26,23 +26,11 @@ def wnorm(x: np.ndarray, w: np.ndarray) -> float:
 
 
 def compare(test: np.ndarray, ref: np.ndarray, w: np.ndarray) -> dict[str, float]:
-    """``rdm``, ``mag``, ``rel_l2`` and ``max_abs_over_peak`` of ``test`` against ``ref``."""
+    """``rdm`` and ``rel_l2`` of ``test`` against ``ref``."""
     test = np.asarray(test, dtype=np.float64)
     ref = np.asarray(ref, dtype=np.float64)
     nt, nr = wnorm(test, w), wnorm(ref, w)
-    diff = test - ref
-    mag_diff = np.linalg.norm(diff, axis=1) if diff.ndim > 1 else np.abs(diff)
-    mag_ref = np.linalg.norm(ref, axis=1) if ref.ndim > 1 else np.abs(ref)
-    return {
-        "rdm": wnorm(test / nt - ref / nr, w),
-        "mag": nt / nr,
-        "rel_l2": wnorm(diff, w) / nr,
-        "max_abs_over_peak": float(mag_diff.max() / mag_ref.max()),
-    }
-
-
-def weighted_percentile(x: np.ndarray, w: np.ndarray, q: float) -> float:
-    return float(np.percentile(x, q, weights=w, method="inverted_cdf"))
+    return {"rdm": wnorm(test / nt - ref / nr, w), "rel_l2": wnorm(test - ref, w) / nr}
 
 
 def roi_mean(x: np.ndarray, elements: np.ndarray, w: np.ndarray) -> float:
