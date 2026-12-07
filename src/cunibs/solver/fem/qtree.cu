@@ -979,7 +979,6 @@ __global__ void lattice_refine_kernel(const unsigned char* __restrict__ sampled,
     }
 }
 
-constexpr std::array kTreeOrders = {4, 5};
 constexpr std::array kTreeDirections = {1, 3};
 
 }  // namespace

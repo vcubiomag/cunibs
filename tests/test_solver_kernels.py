@@ -679,6 +679,47 @@ def test_dadt_of_a_coil_with_no_dipoles_is_zero(cp):
         np.testing.assert_array_equal(cp.asnumpy(out), 0.0)
 
 
+def test_a_launch_names_the_most_rows_its_grid_takes(cp, stream):
+    """Transforms and frames ride a grid axis the device caps at 65535 blocks."""
+    from cunibs.solver import casing_clearance, dadt_block
+
+    k = 65536
+    one = cp.ones((1, 3), dtype=cp.float64)
+    frames = cp.broadcast_to(cp.eye(4, dtype=cp.float64), (k, 4, 4)).copy()
+    with pytest.raises(ValueError, match="at most 65535 transforms"):
+        dadt_block(one, one, frames, one, cp.empty((1, 3 * k), dtype=cp.float32), 1e6, stream)
+    tri = cp.zeros((1, 3, 3), dtype=cp.float32)
+    with pytest.raises(ValueError, match="at most 65535 frames"):
+        casing_clearance(
+            frames,
+            tri,
+            tri,
+            cp.zeros((1, 3), dtype=cp.float32),
+            cp.zeros(2, dtype=cp.int32),
+            cp.zeros(1, dtype=cp.int32),
+            cp.zeros((1, 4), dtype=cp.float32),
+            [0.0, 0.0, 0.0],
+            1.0,
+            [1, 1, 1],
+            1.0,
+            None,
+            cp.empty((k, 1, 4), dtype=cp.float32),
+            stream,
+        )
+
+
+def test_a_tree_field_refuses_an_order_no_kernel_is_compiled_for(cube_subject):
+    """The evaluation sizes its records by the order without dispatching on it."""
+    import dataclasses
+
+    from cunibs.adm.qtree import adjoint_tree_field
+
+    field = adjoint_tree_field(cube_subject.context, cube_subject.roi([50, 50, 60]))
+    field.native(0.5)
+    with pytest.raises(ValueError, match="order must be 4 or 5"):
+        dataclasses.replace(field, order=7).native(0.5)
+
+
 def _laplacian_csr(cp):
     """The 3-node path graph's Laplacian with a Dirichlet shift, as device CSR arrays."""
     row = cp.asarray(np.array([0, 2, 5, 7], dtype=np.int32))

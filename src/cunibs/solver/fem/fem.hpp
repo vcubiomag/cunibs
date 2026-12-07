@@ -275,6 +275,9 @@ void launch_sweep_seed(const float* q, const double* b, int n, int m, int k, dou
 
 int qtree_record_floats(int n_dir);
 
+// The equivalent-source lattice orders the tree kernels are compiled for.
+inline constexpr std::array kTreeOrders = {4, 5};
+
 // A tree and one field's records over it. center is the tree's centre in world mm, theta the
 // opening angle and scale what multiplies the field.
 struct TreeField {

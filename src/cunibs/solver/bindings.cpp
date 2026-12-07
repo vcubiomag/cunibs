@@ -97,6 +97,9 @@ void require(bool ok, const Parts&... what) {
     if (!ok) throw std::invalid_argument((std::string{} + ... + what));
 }
 
+// What a launch may put on a grid's second axis, which the device caps.
+constexpr std::size_t kMaxGridRows = 65535;
+
 // Every kernel indexes in int, so a count past its range is refused rather than wrapped.
 template <std::integral T>
 int narrow(T n) {
@@ -308,8 +311,12 @@ TreeField make_tree_field(const In<f64_1d>& center, const In<Rows4f>& box, const
                 slot.shape(0) == n_cells,
             "tree_field: centre must be (3,) and the per-cell arrays must match box");
     const std::size_t floats = static_cast<std::size_t>(qtree_record_floats(n_dir));
-    require(n_src >= 0 && rec.shape(0) % floats == 0 && rec.shape(0) / floats >= static_cast<std::size_t>(n_src),
+    require(n_src >= 0 && rec.shape(0) % floats == 0 &&
+                rec.shape(0) / floats >= static_cast<std::size_t>(n_src),
             "tree_field: rec must hold a record for every source");
+    // The evaluation sizes its equivalent records by the order without dispatching on it.
+    require(std::ranges::find(kTreeOrders, order) != kTreeOrders.end(),
+            "tree_field: order must be 4 or 5");
     return TreeField{center.data(), box.data(), pt_lo.data(), pt_hi.data(), child_lo.data(),
                      child_hi.data(), slot.data(), theta, n_src, order, rec.data(), n_dir, scale};
 }
@@ -508,6 +515,8 @@ NB_MODULE(_solver_ext, m) {
                     "dadt_block: pos_m and mom must have one row per dipole");
             require(out.shape(0) == n_nodes && out.shape(1) == 3 * transforms.shape(0),
                     "dadt_block: out must be (n_nodes, 3k)");
+            require(transforms.shape(0) <= kMaxGridRows,
+                    "dadt_block: at most 65535 transforms a call");
             launch_dadt_block(pos_m.data(), mom.data(), transforms.data(), extent(pos_m), k,
                               nodes_mm.data(), narrow(n_nodes), out.data(), 3 * k, didt, stream);
         },
@@ -1022,6 +1031,7 @@ NB_MODULE(_solver_ext, m) {
             require(origins.shape(0) == axes.shape(0) &&
                         static_cast<std::int64_t>(mask.shape(0)) == g.points(),
                     "adm_reach: shape mismatch");
+            require(cell > 0.0, "adm_reach: cell must be positive");
             launch_adm_reach(g, origins.data(), axes.data(), extent(origins), profile.data(),
                              extent(profile), extent(profile, 1), h0, cell, mask.data(), stream);
         },
@@ -1497,6 +1507,7 @@ NB_MODULE(_solver_ext, m) {
                         sphere.shape(0) == cell_tri.shape(0) &&
                         (!active || active->shape(0) == casing.shape(0)),
                     "casing_clearance: shape mismatch");
+            require(frame.shape(0) <= kMaxGridRows, "casing_clearance: at most 65535 frames a call");
             ScalpBins bins{{origin[0], origin[1], origin[2]}, size, {n[0], n[1], n[2]}};
             launch_casing_clearance(frame.data(), extent(frame), casing.data(), extent(casing),
                                     scalp.data(), scalp_n.data(), cell_ptr.data(), cell_tri.data(),
