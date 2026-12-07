@@ -7,6 +7,7 @@ import weakref
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+import cupy as cp
 import numpy as np
 import numpy.typing as npt
 
@@ -35,7 +36,11 @@ def weak_cache[K, V](fn: Callable[[K], V]) -> Callable[[K], V]:
         try:
             return cache[key]
         except KeyError:
-            value = cache[key] = fn(key)
+            value = fn(key)
+            # Another thread may read the state from its own stream, which must come after
+            # the one that built it.
+            cp.cuda.get_current_stream().synchronize()
+            cache[key] = value
             return value
 
     return cached

@@ -39,6 +39,22 @@ def _in_threads(*calls):
         return [f.result() for f in [pool.submit(run, call) for call in calls]]
 
 
+def test_a_cache_publishes_device_state_only_once_its_stream_has_built_it(cp):
+    """A coil's or a head's cached device arrays are read from whichever stream asks next."""
+    from cunibs._common import weak_cache
+
+    class Owner:
+        pass
+
+    @weak_cache
+    def build(_owner):
+        return cp.sort(cp.arange(1 << 24, dtype=cp.int64)[::-1])
+
+    with cp.cuda.Stream(non_blocking=True) as stream:
+        build(Owner())
+        assert stream.done
+
+
 def _fields(result):
     return result.magnE.tobytes(), result.E.tobytes(), result.iterations
 
