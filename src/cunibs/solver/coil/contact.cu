@@ -740,49 +740,6 @@ __global__ void __launch_bounds__(kTeam, 6)
     m[15] = 1.0;
 }
 
-// One team per pose: seat, then the functional, or with Read::Mark only the corners it needs.
-// With seat_in, the seats a previous pass found for the same poses are taken as they are.
-template <int D, Read MODE>
-__global__ void __launch_bounds__(kTeam, 6)
-    contact_evaluate_kernel(const double* __restrict__ params, PoseArgs A,
-                            const float* __restrict__ seat_in, double* __restrict__ out,
-                            float* __restrict__ seat, int* __restrict__ flags_out) {
-    __shared__ TeamScratch<kTeamWarps> red;
-    const int pose = static_cast<int>(blockIdx.x);
-    const double* p = params + static_cast<std::int64_t>(pose) * 5;
-    const float u = static_cast<float>(p[0]), v = static_cast<float>(p[1]);
-    int flags = 0;
-    float ax[3], ay[3], az[3];
-    pose_axes(u, v, static_cast<float>(p[2]), static_cast<float>(p[3]),
-              static_cast<float>(p[4]), A.nmap, A.ng, ax, ay, az, flags);
-    float h = -CUDART_INF_F;
-    if (!(flags & kOffScalp)) {
-        h = seat_in != nullptr ? seat_in[pose] : pose_seat(A, u, v, ax, ay, az, flags, red);
-    }
-    if (!(h > -CUDART_INF_F)) {
-        if (threadIdx.x == 0) {
-            if constexpr (MODE == Read::Value) {
-#pragma unroll
-                for (int d = 0; d < D; ++d) out[static_cast<std::int64_t>(pose) * D + d] = CUDART_NAN;
-            }
-            seat[pose] = CUDART_NAN_F;
-            flags_out[pose] = kOffScalp;
-        }
-        return;
-    }
-    cuda::std::array<double, D> e;
-    pose_functional<D, MODE, kTeamWarps>(A, u, v, h, ax, ay, az, e, flags, red);
-    flags = team_flags(flags, red);
-    if (threadIdx.x == 0) {
-        if constexpr (MODE == Read::Value) {
-#pragma unroll
-            for (int d = 0; d < D; ++d) out[static_cast<std::int64_t>(pose) * D + d] = e[d];
-        }
-        seat[pose] = h;
-        flags_out[pose] = flags;
-    }
-}
-
 // An evolution search per run: CMA-ES (Hansen and Ostermeier 2001) over the five pose parameters,
 // lam candidates per generation. The objective is the least of many smooth functions, one per
 // contact point that can carry the coil, so its maxima are corners where several meet and a
@@ -1098,21 +1055,6 @@ void launch_contact_pose(const double* params, int n_poses, const ContactFrame& 
                          cudaStream_t stream) {
     if (n_poses <= 0) return;
     contact_pose_kernel<<<n_poses, kTeam, 0, stream>>>(params, frame, args, frames, seat, flags);
-}
-
-void launch_contact_evaluate(const double* params, int n_poses, const PoseArgs& args,
-                             int n_dir, bool mark, const float* seat_in, double* out, float* seat,
-                             int* flags, cudaStream_t stream) {
-    dispatch<kFieldDirections>(n_dir, "contact_evaluate: n_dir must be 1 or 3", [&]<int D>() {
-        if (n_poses <= 0) return;
-        if (mark) {
-            contact_evaluate_kernel<D, Read::Mark>
-                <<<n_poses, kTeam, 0, stream>>>(params, args, seat_in, out, seat, flags);
-        } else {
-            contact_evaluate_kernel<D, Read::Value>
-                <<<n_poses, kTeam, 0, stream>>>(params, args, seat_in, out, seat, flags);
-        }
-    });
 }
 
 void launch_contact_evolve(float* mean, float* sigma, float* cov, float* factor, float* width,

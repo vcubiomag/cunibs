@@ -242,21 +242,12 @@ def exact_functional(tf, coil: Coil, frames: cp.ndarray, didt: float) -> cp.ndar
     return didt * (q * m[:, :, None, :]).sum(axis=(1, 3))
 
 
-def search_coordinates(
-    params: npt.ArrayLike, hotspot: npt.ArrayLike, lever_mm: float
-) -> npt.NDArray[np.float64]:
-    """Poses ``(..., 5)`` in the search's coordinates, all in mm: the hotspot's position across
-    the press axis, then the handle angle and the two tilts times the lever."""
-    x = np.asarray(params, dtype=np.float64)
-    q = x * np.array([1.0, 1.0, lever_mm, lever_mm, lever_mm])
-    q[..., :2] = x[..., :2] + _rotate(np.asarray(hotspot), x[..., 2])
-    return q
-
-
 def pose_parameters(
     q: npt.ArrayLike, hotspot: npt.ArrayLike, lever_mm: float
 ) -> npt.NDArray[np.float64]:
-    """The inverse of :func:`search_coordinates`, the handle angle in ``[0, 2 pi)``."""
+    """Poses ``(u, v, theta, a, b)`` from the search's coordinates ``(..., 5)``, all in mm: the
+    hotspot's position across the press axis, then the handle angle and the two tilts times the
+    lever. The handle angle comes back in ``[0, 2 pi)``."""
     q = np.asarray(q, dtype=np.float64)
     x = q / np.array([1.0, 1.0, lever_mm, lever_mm, lever_mm])
     x[..., :2] = q[..., :2] - _rotate(np.asarray(hotspot), x[..., 2])

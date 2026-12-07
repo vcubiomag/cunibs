@@ -25,7 +25,6 @@ from cunibs.placement.contact import seat_arrays
 from cunibs.placement.equivalent import equivalent_dipoles
 from cunibs.solver import (
     CONTACT_HINTS,
-    contact_evaluate,
     contact_evolve,
     field_node_floats,
     lattice_sample,
@@ -49,7 +48,7 @@ THETA = 0.8
 # Nodes past a marked cell's own that its cubic and its neighbours' read.
 _DILATE = 2
 
-# Fault flags contact_evaluate reports, beside contact's.
+# The fault flag of a run whose generation read an unsampled node, beside contact's.
 UNSAMPLED = 4
 
 
@@ -269,58 +268,6 @@ def _pose_args(fld: GradedField, clusters: ContactClusters, dipoles: CoilArrays,
         fld.n_directions,
         float(didt),
     )
-
-
-def mark_poses(
-    fld: GradedField, clusters: ContactClusters, dipoles: CoilArrays, params: cp.ndarray
-) -> tuple[cp.ndarray, cp.ndarray]:
-    """Mark every node poses ``(P, 5)`` read; returns their fault flags and their seats."""
-    params = cp.ascontiguousarray(cp.asarray(params, dtype=cp.float64).reshape(-1, 5))
-    n = int(params.shape[0])
-    seat = cp.empty(n, dtype=cp.float32)
-    flags = cp.empty(n, dtype=cp.int32)
-    contact_evaluate(
-        params,
-        *_pose_args(fld, clusters, dipoles, 1.0),
-        True,
-        None,
-        cp.empty((n, fld.n_directions)),
-        seat,
-        flags,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return flags, seat
-
-
-def evaluate_poses(
-    fld: GradedField,
-    clusters: ContactClusters,
-    dipoles: CoilArrays,
-    params: cp.ndarray,
-    didt: float,
-) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
-    """The functional ``(P, D)``, seats and flags of poses ``(P, 5)``. Marks first and samples what
-    they need, so the evaluation itself never faults."""
-    params = cp.ascontiguousarray(cp.asarray(params, dtype=cp.float64).reshape(-1, 5))
-    n = int(params.shape[0])
-    d = fld.n_directions
-    _, seat_in = mark_poses(fld, clusters, dipoles, params)
-    fld.sample_needed()
-    out = cp.empty((n, d), dtype=cp.float64)
-    seat = cp.empty(n, dtype=cp.float32)
-    flags = cp.empty(n, dtype=cp.int32)
-    # The marking pass seated the same poses, so this one reads only the field.
-    contact_evaluate(
-        params,
-        *_pose_args(fld, clusters, dipoles, didt),
-        False,
-        seat_in,
-        out,
-        seat,
-        flags,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return out, seat, flags
 
 
 # A run's state in the solver's order.

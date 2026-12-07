@@ -17,12 +17,29 @@ CAP_RAD = math.radians(20.0)
 DEPTH_MM = 22.0
 
 
+def _tree_field(ctx, weights, cp):
+    """The tree field of nodal weights ``(D, n_nodes, 3)``, its point records filled as the
+    adjoint's are: each node's position, then its weights."""
+    from cunibs.adm.qtree import ORDER, THETA, _records, _with_equivalents, source_tree
+    from cunibs.solver import qtree_record_floats
+
+    tree = source_tree(ctx)
+    d, n = weights.shape[:2]
+    width = qtree_record_floats(d)
+    rec = _records(tree, d, ORDER)
+    points = rec[: n * width].reshape(n, width)
+    points[:] = 0.0
+    points[:, :3] = tree.src
+    ordered = cp.asarray(weights, dtype=cp.float32)[:, tree.order]
+    points[:, 3 : 3 + 3 * d] = ordered.transpose(1, 0, 2).reshape(n, 3 * d)
+    return _with_equivalents(tree, rec, d, ORDER, THETA)
+
+
 class _Problem:
     """A search's pieces on the sphere scalp: a D70 over a small source 22 mm under the pole."""
 
     def __init__(self, sphere, cp, n_directions: int = 3, window_mm: float = WINDOW_MM) -> None:
         from cunibs import Coil
-        from cunibs.adm.qtree import tree_field
         from cunibs.placement.contact import build_contact_map, contact_clusters, press_frames
         from cunibs.placement.field import coil_arrays, graded_field
         from cunibs.placement.search import coil_hotspot_mm, coil_lever_mm
@@ -54,7 +71,7 @@ class _Problem:
         )
         reach = float(np.linalg.norm(self.coil.positions_m, axis=1).max() * 1e3)
         self.fld = graded_field(
-            tree_field(sphere, cp.asarray(weights)), cmap, reach, window_mm + offset
+            _tree_field(sphere, weights, cp), cmap, reach, window_mm + offset
         )
 
     def evolve(self, means, sigma_mm, population, search=0):
@@ -81,6 +98,34 @@ class _Problem:
         means[:, 2] = self.lever * 2.0 * math.pi * np.arange(n) / n
         return means
 
+    def first_generation(self, means, sigma_mm, population, search=0):
+        """The state of runs from ``means`` after one generation: its candidates and their
+        scores."""
+        from cunibs.placement.field import evolve_poses, evolve_state
+
+        state = evolve_state(means, sigma_mm, population)
+        args = (self.fld, self.clusters, self.dipoles, state, 1e6, self.magnitude, self.lever)
+        tail = (CAP_RAD, self.window_mm, self.hotspot, 1e-3, 100, 7, search)
+        evolve_poses(*args, *tail, 0, mark=True)
+        self.fld.sample_needed()
+        state["flags"][:] = 0
+        evolve_poses(*args, *tail, 1)
+        return state
+
+    def score(self, points):
+        """The objective at search coordinates ``points`` ``(n, 5)``: the best of a generation
+        drawn at each with next to no spread."""
+        state = self.first_generation(points, 1e-6, 8)
+        assert int(state["flags"].max()) == 0
+        return state["best_f"].get()
+
+    def random_search(self, n_runs, search):
+        """The best score of ``64 n_runs`` candidates drawn across the window and every
+        heading."""
+        state = self.first_generation(self.headings(n_runs), self.window_mm / 2.0, 64, search)
+        assert int(state["flags"].max()) == 0
+        return float(state["score"].max())
+
 
 @pytest.fixture(scope="module")
 def problem(sphere, cp):
@@ -91,73 +136,39 @@ def problem(sphere, cp):
 @pytest.mark.slow
 def test_evolution_handles_a_directional_target(sphere, cp):
     """One adjoint direction: the objective is a signed component."""
-    from cunibs.placement.field import evaluate_poses
-    from cunibs.placement.search import pose_parameters
-
     problem = _Problem(sphere, cp, n_directions=1)
     state = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
     best_x, best_f = cp.asnumpy(state["best_x"]), cp.asnumpy(state["best_f"])
-    x = pose_parameters(best_x, problem.hotspot, problem.lever)
-    e, _, flags = evaluate_poses(
-        problem.fld, problem.clusters, problem.dipoles, cp.asarray(x), 1e6
-    )
-    assert int(flags.max()) == 0
-    assert np.allclose(cp.asnumpy(e[:, 0]), best_f, rtol=1e-6)
+    assert np.allclose(problem.score(best_x), best_f, rtol=1e-5)
     # A figure-8's field reverses with its handle, so the best signed component is positive.
     assert best_f.max() > 0.0
-    rng = np.random.default_rng(6)
-    n = 50_000
-    rho, phi = WINDOW_MM * np.sqrt(rng.random(n)), 2 * np.pi * rng.random(n)
-    q = np.column_stack(
-        [rho * np.cos(phi), rho * np.sin(phi), problem.lever * 2 * np.pi * rng.random(n)]
-        + [np.zeros(n)] * 2
-    )
-    e, _, _ = evaluate_poses(
-        problem.fld,
-        problem.clusters,
-        problem.dipoles,
-        cp.asarray(pose_parameters(q, problem.hotspot, problem.lever)),
-        1e6,
-    )
-    assert best_f.max() > float(e[:, 0].max())
+    assert best_f.max() > problem.random_search(800, search=1)
 
 
-def test_search_coordinates_invert():
-    from cunibs.placement.search import pose_parameters, search_coordinates
+def test_pose_parameters_put_the_hotspot_at_the_search_position():
+    from cunibs.placement.search import pose_parameters
 
     rng = np.random.default_rng(0)
-    x = np.column_stack(
-        [
-            rng.uniform(-30, 30, (50, 2)),
-            rng.uniform(0, 2 * np.pi, 50),
-            rng.uniform(-0.3, 0.3, (50, 2)),
-        ]
-    )
     hotspot, lever = np.array([3.0, -7.0]), 61.0
-    q = search_coordinates(x, hotspot, lever)
-    assert np.allclose(pose_parameters(q, hotspot, lever), x, atol=1e-12)
-    # The first two coordinates are where the hotspot sits, whatever the handle angle.
+    q = np.column_stack([rng.uniform(-30, 30, (50, 2)), rng.uniform(-20, 20, (50, 3))])
+    x = pose_parameters(q, hotspot, lever)
     c, s = np.cos(x[:, 2]), np.sin(x[:, 2])
     spot = x[:, :2] + np.column_stack(
         [c * hotspot[0] - s * hotspot[1], s * hotspot[0] + c * hotspot[1]]
     )
-    assert np.allclose(q[:, :2], spot)
+    assert np.allclose(spot, q[:, :2])
+    assert np.allclose(np.exp(1j * x[:, 2]), np.exp(1j * q[:, 2] / lever))
+    assert np.allclose(x[:, 3:] * lever, q[:, 3:])
+    assert ((x[:, 2] >= 0.0) & (x[:, 2] < 2.0 * math.pi)).all()
 
 
 @pytest.mark.gpu
 def test_evolution_draws_are_standard_normal_and_repeat(cp, problem):
     """A run's first generation is its mean plus sigma times independent standard normals, the
     same on every call and different for every run, candidate and search number."""
-    from cunibs.placement.field import evolve_poses, evolve_state
 
     def first_generation(search):
-        state = evolve_state(np.zeros((64, 5)), 0.5, 256)
-        args = (problem.fld, problem.clusters, problem.dipoles, state, 1e6, True, problem.lever)
-        tail = (CAP_RAD, WINDOW_MM, problem.hotspot, 1e-3, 100, 7, search)
-        evolve_poses(*args, *tail, 0, mark=True)
-        problem.fld.sample_needed()
-        state["flags"][:] = 0
-        evolve_poses(*args, *tail, 1)
+        state = problem.first_generation(np.zeros((64, 5)), 0.5, 256, search)
         assert int(state["flags"].max()) == 0
         return cp.asnumpy(state["cand"]) / 0.5
 
@@ -175,7 +186,6 @@ def test_evolution_draws_are_standard_normal_and_repeat(cp, problem):
 @pytest.mark.gpu
 @pytest.mark.slow
 def test_evolution_beats_a_random_search_and_repeats(cp, problem):
-    from cunibs.placement.field import evaluate_poses
     from cunibs.placement.search import pose_parameters
 
     state = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
@@ -186,36 +196,11 @@ def test_evolution_beats_a_random_search_and_repeats(cp, problem):
     assert np.array_equal(best_f, cp.asnumpy(again["best_f"]))
 
     # Each run's best point scores what it reports, and lies in the window and under the cap.
+    assert np.allclose(problem.score(best_x), best_f, rtol=1e-5)
     x = pose_parameters(best_x, problem.hotspot, problem.lever)
-    e, _, flags = evaluate_poses(
-        problem.fld, problem.clusters, problem.dipoles, cp.asarray(x), 1e6
-    )
-    assert int(flags.max()) == 0
-    assert np.allclose(cp.asnumpy(cp.linalg.norm(e, axis=1)), best_f, rtol=1e-6)
     assert (np.hypot(best_x[:, 0], best_x[:, 1]) <= WINDOW_MM * (1 + 1e-12)).all()
     assert (np.hypot(x[:, 3], x[:, 4]) <= CAP_RAD * (1 + 1e-12)).all()
-
-    rng = np.random.default_rng(5)
-    n = 200_000
-    rho, phi = WINDOW_MM * np.sqrt(rng.random(n)), 2 * np.pi * rng.random(n)
-    tilt, way = CAP_RAD * np.sqrt(rng.random(n)), 2 * np.pi * rng.random(n)
-    q = np.column_stack(
-        [
-            rho * np.cos(phi),
-            rho * np.sin(phi),
-            problem.lever * 2 * np.pi * rng.random(n),
-            problem.lever * tilt * np.cos(way),
-            problem.lever * tilt * np.sin(way),
-        ]
-    )
-    e, _, _ = evaluate_poses(
-        problem.fld,
-        problem.clusters,
-        problem.dipoles,
-        cp.asarray(pose_parameters(q, problem.hotspot, problem.lever)),
-        1e6,
-    )
-    assert best_f.max() > float(cp.linalg.norm(e, axis=1).max())
+    assert best_f.max() > problem.random_search(3125, search=1)
     # The source lies under the pole, so the best pose keeps the hotspot near it.
     top = best_x[int(np.argmax(best_f))]
     assert np.hypot(top[0], top[1]) < 10.0
@@ -247,7 +232,7 @@ def test_evolution_passes_over_candidates_that_cannot_rest(sphere, cp):
 
 @pytest.mark.gpu
 def test_tree_field_matches_direct_summation_and_is_deterministic(cp):
-    from cunibs.adm.qtree import build_source_tree, tree_field
+    from cunibs.adm.qtree import build_source_tree
 
     class _Nodes:
         pass
@@ -256,7 +241,7 @@ def test_tree_field_matches_direct_summation_and_is_deterministic(cp):
     ctx = _Nodes()
     ctx.nodes_mm = cp.asarray(rng.uniform(-60, 60, (60000, 3)))
     w = rng.normal(size=(3, 60000, 3))
-    tf = tree_field(ctx, cp.asarray(w))
+    tf = _tree_field(ctx, w, cp)
     pts = rng.uniform(70, 110, (3000, 3)) * rng.choice([-1, 1], (3000, 3))
     q = cp.asnumpy(tf.at(pts)).astype(np.float64)
     # Direct: Q = 1e-7 sum W x (p - r) / |p - r|^3 in SI, positions in metres.
@@ -284,9 +269,10 @@ def test_tree_field_matches_direct_summation_and_is_deterministic(cp):
 def test_adjoint_weights_match_the_reference_path(reference_mesh_path, cp):
     from cunibs import Subject
     from cunibs.adm import Target, resolve_target
-    from cunibs.adm.qtree import adjoint_tree_field, node_weights
+    from cunibs.adm.qtree import adjoint_tree_field
     from cunibs.adm.reciprocity import solve_adjoint
     from cunibs.head import project_to_scalp
+    from cunibs.solver import qtree_record_floats
 
     with Subject.from_mesh(reference_mesh_path) as subject:
         ctx = subject.context
@@ -294,7 +280,13 @@ def test_adjoint_weights_match_the_reference_path(reference_mesh_path, cp):
         proj, inward = project_to_scalp(subject, centre + [0, 0, 80])
         roi = resolve_target(subject, Target(proj[0] + 20 * inward[0], radius_mm=10.0))
         a = solve_adjoint(ctx, roi).node_weights
-        b = node_weights(adjoint_tree_field(ctx, roi))
+        tf = adjoint_tree_field(ctx, roi)
+        # The tree's point records hold each node's position, then its weights, in tree order.
+        n, d = int(tf.tree.src.shape[0]), tf.n_directions
+        width = qtree_record_floats(d)
+        records = tf.rec[: n * width].reshape(n, width)[:, 3 : 3 + 3 * d]
+        b = cp.empty_like(a)
+        b[:, tf.tree.order] = records.reshape(n, d, 3).transpose(1, 0, 2)
         assert float(cp.linalg.norm(a - b) / cp.linalg.norm(a)) < 1e-6
 
 

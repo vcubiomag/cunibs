@@ -59,10 +59,8 @@ MAP_STEP_MM = 0.5
 # Local normal lattice spacing; the normal is a 20 mm average, so it varies slowly.
 NORMAL_STEP_MM = 2.0
 
-# Flags contact_pose reports: a lookup past the map or past the normals' lattice, which are
-# faults, and a pose with no scalp under its origin, which has no local normal and cannot rest.
-OFF_MAP = 1
-OFF_NORMALS = 2
+# The flag contact_pose reports for a pose with no scalp under its origin, which has no local
+# normal and cannot rest. Its other flags are faults: a lookup past the map or the normals.
 OFF_SCALP = 8
 
 

@@ -126,12 +126,6 @@ struct PoseArgs : SeatArgs {
     double didt;
 };
 
-// Seats and functional (n_poses, n_dir) of poses (n_poses, 5); a pose reading an unsampled cell
-// gets flag 4. With mark, only the corners every pose needs are marked, and out is not written.
-void launch_contact_evaluate(const double* params, int n_poses, const PoseArgs& args,
-                             int n_dir, bool mark, const float* seat_in, double* out, float* seat,
-                             int* flags, cudaStream_t stream);
-
 // Contact points that held up a generation's best candidates, which the next one's try first.
 constexpr int kHints = 8;
 

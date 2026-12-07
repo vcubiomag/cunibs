@@ -179,14 +179,14 @@ class AdjointField:
     node_weights: cp.ndarray  # (D, n_nodes, 3) float64
 
 
-def solve_adjoint(
+def adjoint_potentials(
     ctx: SolverContext,
     target: ResolvedTarget,
-    *,
     tolerance: float = ADJOINT_TOLERANCE,
     max_iters: int = ADJOINT_MAX_ITERS,
-) -> AdjointField:
-    """Run the adjoint solves, every direction in one block, and return the nodal weights ``W_n``.
+) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+    """The adjoint potentials ``(D, n_nodes)``, every direction solved in one block, with the
+    target's sorted elements and their order (see :func:`_sorted_roi`).
 
     The directions share the operator, so they go through the block solver as columns sharing each
     stiffness and hierarchy read. A column's result does not depend on the block it was solved in,
@@ -204,7 +204,19 @@ def solve_adjoint(
     del reduced
     lams = cp.zeros((n_dir, ctx.n_nodes), dtype=cp.float64)
     lams[:, solver.idx] = x[:, :n_dir].T
-    del x
+    return lams, roi, roi_order
+
+
+def solve_adjoint(
+    ctx: SolverContext,
+    target: ResolvedTarget,
+    *,
+    tolerance: float = ADJOINT_TOLERANCE,
+    max_iters: int = ADJOINT_MAX_ITERS,
+) -> AdjointField:
+    """Run the adjoint solves (:func:`adjoint_potentials`) and return the nodal weights ``W_n``."""
+    lams, roi, roi_order = adjoint_potentials(ctx, target, tolerance, max_iters)
+    n_dir = int(lams.shape[0])
 
     # W_n = ¼ Σ_{e∋n} w_e with w_e = vol_e·σ_e·(G_e λ), less α_e ê on the ROI elements: the
     # direct -ê·dA/dt_{ROI} term folded into the element weights.

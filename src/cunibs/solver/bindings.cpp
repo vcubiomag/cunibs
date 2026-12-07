@@ -1440,43 +1440,6 @@ NB_MODULE(_solver_ext, m) {
         "of side group_mm.");
 
     m.def(
-        "contact_evaluate",
-        [](const In<Dev<double, -1, 5>>& params, const In<f32_1d>& height,
-           const std::array<float, 3>& geom, const std::array<int, 2>& shape,
-           const In<Rows4f>& planes, const In<f32_1d>& tops, const std::array<float, 6>& tile_geom,
-           const std::array<int, 4>& tile_shape, const In<f32_1d>& nmap,
-           const std::array<float, 3>& ngeom, const std::array<int, 2>& nshape,
-           const In<Dev<float, -1, 12>>& clusters, const In<i32_1d>& cl_ptr,
-           const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
-           const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep, const In<Rows3f>& dip_pos,
-           const In<Rows3f>& dip_mom, const In<Dev<int64_t, -1, 6>>& levels, float r0,
-           const In<f32_1d>& fine, const u8_1d& need, int n_dir, double didt, bool mark,
-           const std::optional<In<f32_1d>>& seat_in, const f64_2d& out, const f32_1d& seat,
-           const i32_1d& flags, Stream stream) {
-            const std::size_t n = params.shape(0);
-            require(out.shape(0) == n && extent(out, 1) == n_dir && seat.shape(0) == n &&
-                        flags.shape(0) == n,
-                    "contact_evaluate: out, seat and flags must be per pose");
-            require(!seat_in || seat_in->shape(0) == n, "contact_evaluate: seat_in is per pose");
-            const SeatArgs sa =
-                seat_args(height, geom, shape, planes, tops, tile_geom, tile_shape, nmap, ngeom,
-                          nshape, clusters, cl_ptr, points, supers, sup_ptr, sup_rep);
-            const PoseArgs a = pose_args(sa, dip_pos, dip_mom, levels, r0, fine, need, n_dir, didt);
-            launch_contact_evaluate(params.data(), narrow(n), a, n_dir, mark,
-                                    data_or_null(seat_in), out.data(), seat.data(), flags.data(),
-                                    stream);
-        },
-        native_call, dev("params"), dev("height"), nb::arg("geom"), nb::arg("shape"), dev("planes"),
-        dev("tops"), nb::arg("tile_geom"), nb::arg("tile_shape"), dev("nmap"), nb::arg("ngeom"),
-        nb::arg("nshape"), dev("clusters"), dev("cl_ptr"), dev("points"), dev("supers"),
-        dev("sup_ptr"), dev("sup_rep"), dev("dip_pos"), dev("dip_mom"), dev("levels"),
-        nb::arg("r0"), dev("fine"), dev("need"), nb::arg("n_dir"), nb::arg("didt"), nb::arg("mark"),
-        dev("seat_in"), dev("out"), dev("seat"), dev("flags"), nb::arg("stream"),
-        "Target functional (P, n_dir) of poses (P, 5) seated on a contact map, from graded "
-        "field lattices (levels: packed FieldLevel records); with mark, only the cells they "
-        "read are marked.");
-
-    m.def(
         "contact_evolve",
         [](const Dev<float, -1, 5>& mean, const f32_1d& sigma, const Dev<float, -1, 5, 5>& cov,
            const Dev<float, -1, 5, 5>& factor, const f32_1d& width, const Dev<float, -1, 5>& path_c,

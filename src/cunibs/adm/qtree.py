@@ -16,7 +16,8 @@ import cupy as cp
 import numpy as np
 
 from cunibs._common import weak_cache
-from cunibs.fem.solve import _pad_block, _solve_grounded_block_mat, morton_key
+from cunibs.adm.reciprocity import ADJOINT_TOLERANCE, adjoint_potentials
+from cunibs.fem.solve import morton_key
 from cunibs.solver import (
     adjoint_records,
     qtree_at,
@@ -27,6 +28,7 @@ from cunibs.solver import (
 if TYPE_CHECKING:
     import numpy.typing as npt
 
+    from cunibs.adm.target import ResolvedTarget
     from cunibs.fem.solve import SolverContext
 
 # μ0/4π with coordinates in mm: (p - r) / |p - r|^3 in mm^-2 is 1e-6 of it in m^-2.
@@ -78,27 +80,6 @@ def _equiv_plan(tree: SourceTree, order: int) -> _EquivPlan:
         )
         tree.plans[order] = plan
     return plan
-
-
-# The tree-ordered node records: position, then each direction's weights, zero-padded to width.
-_point_records = cp.ElementwiseKernel(
-    "raw float32 src, raw float64 w, raw int64 order, int32 n_src, int32 n_dir, int32 width",
-    "raw float32 rec",
-    """
-    const long long p = i / width;
-    const int f = i % width;
-    float v = 0.0f;
-    if (f < 3) {
-        v = src[3 * p + f];
-    } else if (f < 3 + 3 * n_dir) {
-        const int d = (f - 3) / 3, a = (f - 3) % 3;
-        const long long node = order[p];
-        v = (float)w[((long long)d * n_src + node) * 3 + a];
-    }
-    rec[i] = v;
-    """,
-    "cunibs_qtree_point_records",
-)
 
 
 def build_source_tree(nodes_mm: cp.ndarray, leaf_size: int = LEAF_SIZE) -> SourceTree:
@@ -273,62 +254,19 @@ def _with_equivalents(
     )
 
 
-def tree_field(
-    ctx: SolverContext, node_weights: cp.ndarray, order: int = ORDER, theta: float = THETA
-) -> TreeField:
-    """The tree-code field of nodal weights ``(D, n_nodes, 3)``."""
-    tree = source_tree(ctx)
-    w = cp.ascontiguousarray(cp.asarray(node_weights, dtype=cp.float64))
-    d = int(w.shape[0])
-    n_src = int(tree.src.shape[0])
-    width = qtree_record_floats(d)
-    rec = _records(tree, d, order)
-    _point_records(
-        tree.src,
-        w,
-        tree.order,
-        np.int32(n_src),
-        np.int32(d),
-        np.int32(width),
-        rec,
-        size=n_src * width,
-    )
-    return _with_equivalents(tree, rec, d, order, theta)
-
-
 def adjoint_tree_field(
     ctx: SolverContext,
-    target,
+    target: ResolvedTarget,
     order: int = ORDER,
     theta: float = THETA,
-    tolerance: float | None = None,
+    tolerance: float = ADJOINT_TOLERANCE,
 ) -> TreeField:
-    """The tree-code field of a resolved target's adjoint: the adjoint solves, every direction one
-    column of a block, then each element's adjoint current once for every direction, its corners
-    gathered straight into the tree's records."""
-    from cunibs.adm.reciprocity import (
-        ADJOINT_MAX_ITERS,
-        ADJOINT_TOLERANCE,
-        _adjoint_rhs,
-        _sorted_roi,
-    )
-
-    solver = ctx.solver
+    """The tree-code field of a resolved target's adjoint: the adjoint solves, then each element's
+    adjoint current once for every direction, its corners gathered straight into the tree's
+    records."""
     tree = source_tree(ctx)
     n_dir = int(target.directions.shape[0])
-    roi, roi_order = _sorted_roi(target)
-    reduced = _adjoint_rhs(ctx, target, roi, roi_order)[solver.idx]
-    x, _ = _solve_grounded_block_mat(
-        solver,
-        _pad_block(reduced, n_dir),
-        n_dir,
-        tolerance=ADJOINT_TOLERANCE if tolerance is None else tolerance,
-        max_iters=ADJOINT_MAX_ITERS,
-    )
-    del reduced
-    lams = cp.zeros((n_dir, ctx.n_nodes), dtype=cp.float64)
-    lams[:, solver.idx] = x[:, :n_dir].T
-    del x
+    lams, _, _ = adjoint_potentials(ctx, target, tolerance)
     n_tet = int(ctx.tet_nodes.shape[0])
     slot = cp.full(n_tet, -1, dtype=cp.int32)
     slot[target.elem_idx] = cp.arange(int(target.elem_idx.size), dtype=cp.int32)
@@ -350,15 +288,3 @@ def adjoint_tree_field(
     )
     del lams
     return _with_equivalents(tree, rec, n_dir, order, theta)
-
-
-def node_weights(field: TreeField) -> cp.ndarray:
-    """A field's nodal weights ``(D, n_nodes, 3)``, as its records hold them."""
-    tree = field.tree
-    d = field.n_directions
-    n_src = int(tree.src.shape[0])
-    width = qtree_record_floats(d)
-    w = field.rec[: n_src * width].reshape(n_src, width)[:, 3 : 3 + 3 * d]
-    out = cp.empty((d, n_src, 3), dtype=cp.float64)
-    out[:, tree.order] = w.reshape(n_src, d, 3).transpose(1, 0, 2)
-    return out
