@@ -205,13 +205,13 @@ def _find_landmarks(
     default cap is not there."""
     from cunibs.head.eeg import DEFAULT_CAP, EEG_POSITIONS_DIR, read_cap, read_fiducials
 
-    name = DEFAULT_CAP if cap is None else cap
+    name = (DEFAULT_CAP if cap is None else cap).removesuffix(".csv")
     if h5py.is_hdf5(path):
         with h5py.File(path, "r") as f:
             present = name in f.get(EEG_POSITIONS_GROUP, {})
         source = path
     else:
-        source = path.parent / EEG_POSITIONS_DIR / f"{name.removesuffix('.csv')}.csv"
+        source = path.parent / EEG_POSITIONS_DIR / f"{name}.csv"
         present = source.is_file()
     if not present:
         if cap is not None:

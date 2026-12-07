@@ -37,6 +37,7 @@ def _cap_text(path: Path, cap: str) -> str:
     try:
         if not h5py.is_hdf5(path):
             return path.read_text()
+        cap = cap.removesuffix(".csv")
         with h5py.File(path, "r") as f:
             caps = f.get(EEG_POSITIONS_GROUP, {})
             if cap not in caps:
@@ -89,7 +90,7 @@ def read_fiducials(
 def find_cap(m2m_dir: str | Path, cap: str = DEFAULT_CAP) -> Path:
     """Locate one cap CSV inside a CHARM ``m2m_<id>`` directory."""
     root = Path(m2m_dir) / EEG_POSITIONS_DIR
-    path = root / (cap if cap.endswith(".csv") else f"{cap}.csv")
+    path = root / f"{cap.removesuffix('.csv')}.csv"
     if not path.exists():
         available = sorted(p.stem for p in root.glob("*.csv")) if root.is_dir() else []
         raise FileNotFoundError(

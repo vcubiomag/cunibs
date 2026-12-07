@@ -291,6 +291,7 @@ def test_caps_saved_with_a_mesh_read_back_by_name(tmp_path):
     assert set(eeg.read_cap(path)) == {"Fp1", "AF7", "Cz"}
     assert set(eeg.read_fiducials(path, "EEG10-20_Okamoto_2004")) == {"Nz", "LPA"}
     assert set(eeg.read_subject_cap(path)) == {"Fp1", "AF7", "Cz"}
+    assert set(eeg.read_cap(path, f"{eeg.DEFAULT_CAP}.csv")) == {"Fp1", "AF7", "Cz"}
 
 
 def test_a_missing_cap_in_a_mesh_names_what_is_there(tmp_path):
