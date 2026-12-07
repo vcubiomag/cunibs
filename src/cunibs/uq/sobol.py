@@ -113,12 +113,18 @@ def _jacobi(
         )
 
     def log_norm(n: int) -> float:
+        # gamma(n + alpha + beta + 1) (2n + alpha + beta + 1) at n = 0 is gamma(alpha + beta + 2),
+        # the form that stays finite for a prior with alpha + beta <= -1.
+        tail = (
+            math.lgamma(alpha + beta + 2.0)
+            if n == 0
+            else math.lgamma(n + alpha + beta + 1.0) + math.log(2.0 * n + alpha + beta + 1.0)
+        )
         return (
             math.lgamma(n + alpha + 1.0)
             + math.lgamma(n + beta + 1.0)
-            - math.lgamma(n + alpha + beta + 1.0)
             - math.lgamma(n + 1.0)
-            - math.log(2.0 * n + alpha + beta + 1.0)
+            - tail
         )
 
     return np.stack(
@@ -185,8 +191,13 @@ def fit_sobol(
     y = np.asarray(outputs, dtype=np.float64)
     y = y[:, None] if y.ndim == 1 else y
     n, p = sigma.shape
+    if len(tags) != p:
+        raise ValueError(f"sigma holds {p} tissues' draws, tags names {len(tags)}.")
     if y.shape[0] != n:
         raise ValueError(f"outputs holds {y.shape[0]} draws, the conductivities {n}.")
+    if not np.isfinite(y).all():
+        bad = np.flatnonzero(~np.isfinite(y).all(axis=0))
+        raise ValueError(f"Output columns {bad.tolist()} hold values that are not finite.")
     degrees = [d for d in range(1, MAX_DEGREE + 1) if OVERSAMPLING * n_terms(p, d) <= n]
     if not degrees:
         raise ValueError(
@@ -224,7 +235,12 @@ def fit_sobol(
         for b, draw in enumerate(rows):
             # A resample is the fit with each draw weighted by how often it was taken.
             weighted = psi[:, :m] * np.bincount(draw, minlength=n)[:, None]
-            coef = np.linalg.solve(weighted.T @ psi[:, :m], weighted.T @ y[:, at])
+            gram, moment = weighted.T @ psi[:, :m], weighted.T @ y[:, at]
+            try:
+                coef = np.linalg.solve(gram, moment)
+            except np.linalg.LinAlgError:
+                # A resample of fewer distinct draws than terms: take its least-norm fit.
+                coef = np.linalg.lstsq(gram, moment, rcond=None)[0]
             first_b[b][:, at], total_b[b][:, at] = _shares(coef, orders[:m])
     return SobolFit(tags, degree, first, total, r2, first_b, total_b)
 

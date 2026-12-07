@@ -156,6 +156,44 @@ def test_sobol_weighs_the_polynomials_by_a_beta_prior():
     assert s[2].total == pytest.approx(1 / 8, abs=1e-9)
 
 
+@pytest.mark.parametrize(("a", "b"), [(0.3, 0.4), (0.5, 0.5), (0.2, 3.0)])
+def test_the_polynomials_of_a_u_shaped_beta_prior_are_orthonormal(a, b):
+    """Shapes with a + b <= 1 are valid priors: the arcsine law is beta(1/2, 1/2)."""
+    from cunibs.uq.sobol import _jacobi
+
+    # Each polynomial's coefficients in u = (1 + x) / 2, which is beta(a, b), whose moments are
+    # closed form.
+    u = np.linspace(0.0, 1.0, 6)
+    coef = np.linalg.solve(
+        np.vander(u, increasing=True), _jacobi(2.0 * u - 1.0, 5, b - 1.0, a - 1.0).T
+    )
+    moment = np.cumprod([1.0] + [(a + r) / (a + b + r) for r in range(10)])
+    gram = coef.T @ moment[np.add.outer(np.arange(6), np.arange(6))] @ coef
+    np.testing.assert_allclose(gram, np.eye(6), atol=1e-9)
+
+
+def test_fit_sobol_bootstraps_at_the_fewest_draws_it_accepts():
+    """Six draws resampled with replacement can be one draw six times, which fits no slope."""
+    prior = _config(1).prior
+    for seed in (1, 29, 36):
+        sigma = _uniform_draws(6, 1, seed=seed)
+        fit = uq.fit_sobol(prior, (1,), sigma, sigma[:, 0] ** 2, seed=seed)
+        assert np.isfinite(fit.total_replicates).all()
+        assert ((fit.total_replicates >= 0.0) & (fit.total_replicates <= 1.0 + 1e-12)).all()
+
+
+def test_fit_sobol_refuses_what_it_cannot_fit():
+    prior, sigma = _config(2).prior, _uniform_draws(64, 2)
+    y = sigma[:, 0].copy()
+    y[3] = np.nan
+    with pytest.raises(
+        ValueError, match=r"Output columns \[0\] hold values that are not finite"
+    ):
+        uq.fit_sobol(prior, (1, 2), sigma, y)
+    with pytest.raises(ValueError, match="sigma holds 2 tissues' draws, tags names 1"):
+        uq.fit_sobol(prior, (1,), sigma, sigma[:, 0])
+
+
 def test_sobol_intervals_bracket_a_noisy_output():
     sigma = _uniform_draws(400, 2, seed=5)
     x = _standard(sigma)
