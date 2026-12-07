@@ -23,10 +23,10 @@ print(coil.metadata)
 | Source | How to load it |
 | --- | --- |
 | SimNIBS dipole coil | `Coil.load("my_coil.ccd")` |
-| cuNIBS HDF5 dipole coil | `Coil.load("my_coil.h5")` |
+| cuNIBS HDF5 coil, written by `coil.save` | `Coil.load("my_coil.h5")` |
 | Dipole arrays | `Coil(positions_m, moments, name="my_coil")`, with one row per dipole |
 
-`cunibs.coil.encode_ccd` converts a `.ccd` file to the HDF5 dipole format. See the [coil API](../../reference/inputs-and-head/#coils) for the dataset and units. Other SimNIBS coil representations, such as `.tcd`, have no direct loader in cuNIBS.
+`Coil.load("my_coil.ccd").save("my_coil.h5")` converts a `.ccd` file to the HDF5 format, with its casing. See the [coil API](../../reference/inputs-and-head/#coils) for the units. Other SimNIBS coil representations, such as `.tcd`, have no direct loader in cuNIBS.
 
 ## Coil current slope
 

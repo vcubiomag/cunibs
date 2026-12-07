@@ -19,23 +19,23 @@ if result.magnE is not None:
     print(f"Retained field values: {result.magnE.size}")
 ```
 
-A result file keeps the placement request and the coil pose solved, so a loaded result has the same `placement`, `pose`, and `transform`.
+A result file keeps the placement request and the coil pose solved, so a loaded result has the same `placement` and `pose`.
 
 Call `ConductivityUQResult.load("ernie_c3_conductivity.h5")` to reopen an uncertainty result. That file includes the per-draw values the run recorded and the `config` that drew the conductivities. Use `moments=True` in the simulation to include per-tetrahedron mean, standard deviation, and CoV arrays in the saved result.
 
-The two result classes use distinct cuNIBS HDF5 layouts. Keep the original mesh and coil files with the study data. For example, the metadata may identify a mesh by a hash, but the saved result only contains mesh arrays needed by the outputs you retained.
+Every cuNIBS HDF5 file names what it holds: a mesh, a coil, a field result or a conductivity UQ result. A loader given a file of another kind, or one written in a layout this version does not read, says so. Keep the original mesh and coil files with the study data. For example, the metadata may identify a mesh by a hash, but the saved result only contains mesh arrays needed by the outputs you retained.
 
 ## Mesh and field array order
 
-cuNIBS reorders nodes and tetrahedra to solve more efficiently. The field arrays, `result.tet_tags`, and `result.barycenters_mm` follow `subject.mesh`. Outputs from `load_mesh` follow the input file's order for the nodes and tetrahedra it reads. Convert between these orders before combining the field with data prepared in another tool.
+cuNIBS reorders nodes and tetrahedra to solve more efficiently. The field arrays, `result.tet_tags`, and `result.barycenters_mm` follow `subject.mesh`. Outputs from `HeadMesh.load` follow the input file's order for the nodes and tetrahedra it reads. Convert between these orders before combining the field with data prepared in another tool.
 
 ```python
 import numpy as np
 
-# Atlas values are per tetrahedron in load_mesh order.
+# Atlas values are per tetrahedron in HeadMesh.load order.
 atlas_in_result_order = atlas_in_mesh_order[subject.element_order]
 
-# Convert result.magnE back to load_mesh order after a magnitude=True run.
+# Convert result.magnE back to HeadMesh.load order after a magnitude=True run.
 magnitude_in_mesh_order = np.empty_like(result.magnE)
 magnitude_in_mesh_order[subject.element_order] = result.magnE
 ```

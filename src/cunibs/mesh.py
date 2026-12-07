@@ -14,7 +14,7 @@ import h5py
 import numpy as np
 import numpy.typing as npt
 
-from cunibs._common import check_format_version, corrupt_as_value_error
+from cunibs import _files
 
 _ELEM_TYPE_TRIANGLE = 2
 _ELEM_TYPE_TET = 4
@@ -380,12 +380,11 @@ _H5_DTYPES = {
     "surf_tris": np.dtype("<i4"),
     "surf_tags": np.dtype("<u2"),
 }
-EEG_POSITIONS_GROUP = "eeg_positions"
+_EEG_POSITIONS_GROUP = "eeg_positions"
 
 
 def _write_h5(arrays: MeshArrays, path: Path, caps: dict[str, str]) -> None:
-    with h5py.File(path, "w") as f:
-        f.attrs["format_version"] = _H5_FORMAT_VERSION
+    with _files.create(path, _files.MESH, _H5_FORMAT_VERSION) as f:
         for name, dtype in _H5_DTYPES.items():
             data = getattr(arrays, name)
             if (
@@ -396,7 +395,7 @@ def _write_h5(arrays: MeshArrays, path: Path, caps: dict[str, str]) -> None:
                 raise ValueError(f"{name} holds values outside the file's {dtype} range.")
             f.create_dataset(name, data=data.astype(dtype, copy=False))
         if caps:
-            group = f.create_group(EEG_POSITIONS_GROUP)
+            group = f.create_group(_EEG_POSITIONS_GROUP)
             for cap, text in caps.items():
                 group[cap] = text
 
@@ -416,8 +415,7 @@ def _shape_problem(arrays: MeshArrays) -> str | None:
 
 def parse_h5(mesh_file: Path) -> MeshArrays:
     """Read a mesh written by :meth:`HeadMesh.save`, applying the checks the .msh parser makes."""
-    with corrupt_as_value_error(mesh_file), h5py.File(mesh_file, "r") as f:
-        check_format_version(f, mesh_file, _H5_FORMAT_VERSION)
+    with _files.read(mesh_file, _files.MESH, _H5_FORMAT_VERSION) as f:
         missing = [name for name in _H5_DTYPES if name not in f]
         if missing:
             raise ValueError(f"{mesh_file}: no {', '.join(missing)} dataset")
@@ -450,6 +448,12 @@ def parse_mesh(mesh_file: Path) -> MeshArrays:
     return parse_h5(mesh_file) if h5py.is_hdf5(mesh_file) else parse_msh_binary(mesh_file)
 
 
+def stored_caps(mesh_file: Path) -> dict[str, str]:
+    """Cap name -> CSV text of the EEG caps an HDF5 mesh carries."""
+    with _files.read(mesh_file, _files.MESH, _H5_FORMAT_VERSION) as f:
+        return {cap: text[()].decode() for cap, text in f.get(_EEG_POSITIONS_GROUP, {}).items()}
+
+
 def _eeg_caps(source: str | Path | None) -> dict[str, str]:
     """Cap name -> CSV text, from a CHARM ``eeg_positions`` directory or one cap CSV in it."""
     if source is None:
@@ -480,7 +484,7 @@ class HeadMesh:
     :func:`~cunibs.fem.solve.skin_triangle_normals` and ``SolverContext.skin_tri_normals``.
 
     ``validate`` checks the arrays' shapes and that every element names a node of the mesh, since
-    nothing on the device bounds-checks them. :func:`load_mesh` has already done so.
+    nothing on the device bounds-checks them. :meth:`load` has already done so.
     """
 
     def __init__(
@@ -610,7 +614,7 @@ class HeadMesh:
     def save(self, path: str | Path, *, eeg_positions: str | Path | None = None) -> None:
         """Write this mesh to ``path``, as HDF5 for ``.h5`` or binary Gmsh 2.2 for ``.msh``.
 
-        Either file loads back through :func:`load_mesh` to the same :attr:`content_hash`. The
+        Either file loads back through :meth:`load` to the same :attr:`content_hash`. The
         HDF5 file is smaller and faster to load.
 
         ``eeg_positions`` is a CHARM ``eeg_positions`` directory, or one cap CSV from it. Each cap
@@ -638,13 +642,13 @@ class HeadMesh:
         else:
             raise ValueError(f"{path}: expected a .h5 or .msh suffix")
 
+    @classmethod
+    def load(cls, path: str | Path) -> HeadMesh:
+        """Load a tetrahedral head mesh from binary Gmsh 2.2 or from :meth:`save`'s HDF5."""
+        return cls(*parse_mesh(Path(path)), validate=False)
+
     def __repr__(self) -> str:
         return f"HeadMesh(n_nodes={self.n_nodes}, n_tets={self.n_tets})"
-
-
-def load_mesh(mesh_file: str | Path) -> HeadMesh:
-    """Load a tetrahedral head mesh from binary Gmsh 2.2 or from :meth:`HeadMesh.save`'s HDF5."""
-    return HeadMesh(*parse_mesh(Path(mesh_file)), validate=False)
 
 
 # Tissues a head model has to have for a TMS field to mean anything. Deliberately not the whole
@@ -665,7 +669,7 @@ class MeshReport:
     """What :func:`validate_mesh` found, without a GPU and without raising.
 
     ``ok`` is false when ``errors`` is non-empty; those are the conditions that would make
-    :func:`load_mesh` or :func:`~cunibs.fem.build_context` refuse the mesh. ``warnings`` are things
+    :meth:`HeadMesh.load` or :func:`~cunibs.fem.build_context` refuse the mesh. ``warnings`` are things
     that load and solve but are usually not what was intended.
 
     ``missing_tags`` names only the tissues a head model has to have, not every tag in the table.

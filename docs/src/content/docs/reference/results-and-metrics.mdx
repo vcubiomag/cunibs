@@ -16,7 +16,7 @@ The high-level forward methods return CPU NumPy arrays. Full-volume attributes a
 | `vols`, `tet_tags`, `barycenters_mm` | `(M,)`, `(M,)`, `(M, 3)` | Element volumes in m³, tissue tags, and centres in mm. Retained with `magnitude=True` or `nodal=True`. |
 | `E_slots`, `slot_node`, `slot_tag` | Slot arrays | Recovered field and node indices, plus tissue tags for tissue-specific recovery. Present with `nodal=True`, with `slot_tag=None` for global recovery. Usually read through `nodal_field`. |
 | `n_nodes`, `tet_nodes` | Node count and connectivity | With `nodal=True`, the result records the node count. It also keeps connectivity when the recovery uses global node slots. |
-| `roi_means` | Dictionary or `None` | Volume-weighted mean magnitude in V/m for each requested ROI. |
+| `roi_means` | Dictionary | Volume-weighted mean magnitude in V/m for each requested ROI. |
 | `pose` | `CoilPose` | The coil pose solved. Carries `clearance_mm` and `tilt_deg` when the coil was placed at a site. |
 | `transform` | `(4, 4)` | The pose's matrix, with translation in millimetres. |
 | `placement`, `coil_name`, `didt`, `recovery` | Run settings | Requested `Placement` or `CoilPose`, model name, current slope in A/s, and field recovery. |

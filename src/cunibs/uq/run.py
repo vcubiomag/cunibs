@@ -869,6 +869,7 @@ def run_conductivity_uq(
         tet_tags=ctx.tet_tags,
         barycenters_mm=ctx.tet_barycenters_mm,
         placement=placement,
+        pose=pose,
         coil_name=coil.name,
         didt=didt,
         recovery=recovery.mode if recovery is not None else "raw",

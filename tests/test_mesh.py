@@ -6,7 +6,7 @@ import struct
 import numpy as np
 import pytest
 
-from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh, _pack_msh, load_mesh, parse_msh_binary
+from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh, _pack_msh, parse_msh_binary
 
 
 def pack_msh(nodes, tets, tet_tags, tris, tri_tags, extra_blocks=()):
@@ -57,7 +57,7 @@ def test_parse_msh_binary_reindexes_and_filters(tmp_path):
 
 
 def test_load_mesh_selects_skin_and_derives_geometry(tmp_path):
-    mesh = load_mesh(_write(tmp_path))
+    mesh = HeadMesh.load(_write(tmp_path))
     assert mesh.n_nodes == 4
     assert mesh.skin_tris.shape == (1, 3)
     assert mesh.tet_barycenters_mm.shape == (1, 3)
@@ -214,7 +214,7 @@ def test_parser_filters_unknown_surface_tags(tmp_path):
     path.write_bytes(pack_msh(_NODES, _TETS_1B, _TET_TAGS, tris, [1005, 1099, 2000]))
     *_, surf_tags = parse_msh_binary(path)
     np.testing.assert_array_equal(surf_tags, [1005, 1099])
-    assert load_mesh(path).skin_tris.shape == (1, 3)
+    assert HeadMesh.load(path).skin_tris.shape == (1, 3)
 
 
 def test_parser_rejects_orphan_surface_node(tmp_path):
@@ -262,7 +262,7 @@ def test_empty_surface_block(tmp_path):
     path.write_bytes(
         pack_msh(_NODES, _TETS_1B, _TET_TAGS, np.empty((0, 3), np.int32), np.empty(0, np.int32))
     )
-    mesh = load_mesh(path)
+    mesh = HeadMesh.load(path)
     assert mesh.skin_tris.shape == (0, 3)
 
 
@@ -580,26 +580,26 @@ def test_validate_mesh_volume_verdict_agrees_with_build_context(tmp_path):
     passes both or fails both; otherwise screening a cohort would admit meshes the solver rejects,
     or turn away meshes it solves.
     """
-    from cunibs import load_mesh, validate_mesh
+    from cunibs import HeadMesh, validate_mesh
     from cunibs.fem import build_context
 
     nodes, tets, tags = _head_like()
     good = _write_mesh(tmp_path, nodes, tets, tags, name="good.msh")
     assert validate_mesh(good).ok
-    build_context(load_mesh(good))  # must not raise
+    build_context(HeadMesh.load(good))  # must not raise
 
     tets[0, [0, 1]] = tets[0, [1, 0]]
     inverted = _write_mesh(tmp_path, nodes, tets, tags, name="inverted.msh")
     report = validate_mesh(inverted)
     assert report.ok and any("inverted" in w for w in report.warnings)
     assert report.n_nonpositive_volume == 1
-    build_context(load_mesh(inverted))  # must not raise
+    build_context(HeadMesh.load(inverted))  # must not raise
 
     nodes[3] = nodes[2]
     bad = _write_mesh(tmp_path, nodes, tets, tags, name="bad.msh")
     assert not validate_mesh(bad).ok
     with pytest.raises(ValueError, match="zero or non-finite volume"):
-        build_context(load_mesh(bad))
+        build_context(HeadMesh.load(bad))
 
 
 def test_validate_mesh_flatness_is_one_for_a_regular_tetrahedron(tmp_path):
@@ -695,10 +695,10 @@ def test_head_mesh_rejects_arrays_that_disagree_in_shape(change, match):
 
 @pytest.mark.parametrize("suffix", [".h5", ".msh"])
 def test_save_round_trips_exactly(tmp_path, suffix):
-    mesh = load_mesh(_write(tmp_path))
+    mesh = HeadMesh.load(_write(tmp_path))
     out = tmp_path / f"saved{suffix}"
     mesh.save(out)
-    assert load_mesh(out).content_hash == mesh.content_hash
+    assert HeadMesh.load(out).content_hash == mesh.content_hash
 
 
 def test_content_hash_covers_every_array():
@@ -730,7 +730,7 @@ def test_h5_round_trips_every_tag_at_scale(tmp_path):
     surf_tags = rng.choice(np.array([1002, 1005, 1099], np.int32), n)
     mesh = HeadMesh(nodes, tets, tags, tets[:, :3].copy(), surf_tags)
     mesh.save(tmp_path / "big.h5")
-    loaded = load_mesh(tmp_path / "big.h5")
+    loaded = HeadMesh.load(tmp_path / "big.h5")
     assert loaded.tet_tags.dtype == np.int32 and loaded.surf_tags.dtype == np.int32
     assert loaded.content_hash == mesh.content_hash
 
@@ -738,20 +738,20 @@ def test_h5_round_trips_every_tag_at_scale(tmp_path):
 def test_validate_mesh_reads_h5(tmp_path):
     from cunibs.mesh import validate_mesh
 
-    load_mesh(_write(tmp_path)).save(tmp_path / "mesh.h5")
+    HeadMesh.load(_write(tmp_path)).save(tmp_path / "mesh.h5")
     report = validate_mesh(tmp_path / "mesh.h5")
     assert report.ok and report.n_tets == 1 and report.n_skin_tris == 1
 
 
 def test_save_rejects_an_unknown_suffix(tmp_path):
     with pytest.raises(ValueError, match=r"\.h5 or \.msh"):
-        load_mesh(_write(tmp_path)).save(tmp_path / "mesh.vtk")
+        HeadMesh.load(_write(tmp_path)).save(tmp_path / "mesh.vtk")
 
 
 def test_msh_cannot_carry_eeg_positions(tmp_path):
     (tmp_path / "cap.csv").write_text("Electrode,0,0,1,Cz\n")
     with pytest.raises(ValueError, match=r"save as \.h5"):
-        load_mesh(_write(tmp_path)).save(
+        HeadMesh.load(_write(tmp_path)).save(
             tmp_path / "out.msh", eeg_positions=tmp_path / "cap.csv"
         )
 
@@ -799,10 +799,10 @@ def _rewrite_h5(path, **changes):
 )
 def test_h5_load_applies_the_msh_checks(tmp_path, changes, match):
     path = tmp_path / "mesh.h5"
-    load_mesh(_write(tmp_path)).save(path)
+    HeadMesh.load(_write(tmp_path)).save(path)
     _rewrite_h5(path, **changes)
     with pytest.raises(ValueError, match=match):
-        load_mesh(path)
+        HeadMesh.load(path)
 
 
 def test_validate_mesh_reports_a_corrupt_h5_instead_of_raising(tmp_path):
@@ -811,42 +811,39 @@ def test_validate_mesh_reports_a_corrupt_h5_instead_of_raising(tmp_path):
     from cunibs import validate_mesh
 
     path = tmp_path / "mesh.h5"
-    load_mesh(_write(tmp_path)).save(path)
+    HeadMesh.load(_write(tmp_path)).save(path)
     with h5py.File(path, "r+") as f:
         del f["nodes_mm"]
         f.create_group("nodes_mm")
     report = validate_mesh(path)
-    assert not report.ok and "corrupt HDF5" in report.errors[0]
+    assert not report.ok and "corrupt mesh file" in report.errors[0]
 
 
 @pytest.mark.realmesh
 def test_patch_round_trips_through_h5(tmp_path, patch_mesh):
     patch_mesh.save(tmp_path / "patch.h5")
-    assert load_mesh(tmp_path / "patch.h5").content_hash == patch_mesh.content_hash
+    assert HeadMesh.load(tmp_path / "patch.h5").content_hash == patch_mesh.content_hash
 
 
 @pytest.mark.reference
 def test_reference_mesh_round_trips_with_its_caps(tmp_path, reference_mesh_path):
     """The published head laid out as CHARM writes it, a .msh beside ``eeg_positions/``, converts
     back to the same mesh and caps."""
-    import h5py
-
     from cunibs.head import read_cap, read_subject_cap
-    from cunibs.mesh import EEG_POSITIONS_GROUP
+    from cunibs.mesh import stored_caps
 
-    mesh = load_mesh(reference_mesh_path)
+    mesh = HeadMesh.load(reference_mesh_path)
     m2m = tmp_path / "m2m_subject"
     (m2m / "eeg_positions").mkdir(parents=True)
-    with h5py.File(reference_mesh_path, "r") as f:
-        for cap, text in f[EEG_POSITIONS_GROUP].items():
-            (m2m / "eeg_positions" / f"{cap}.csv").write_bytes(text[()])
+    for cap, text in stored_caps(reference_mesh_path).items():
+        (m2m / "eeg_positions" / f"{cap}.csv").write_text(text)
     msh = m2m / "subject.msh"
     mesh.save(msh)
 
     out = tmp_path / "subject.h5"
-    load_mesh(msh).save(out, eeg_positions=m2m / "eeg_positions")
+    HeadMesh.load(msh).save(out, eeg_positions=m2m / "eeg_positions")
     assert out.stat().st_size < msh.stat().st_size
-    assert load_mesh(out).content_hash == mesh.content_hash
+    assert HeadMesh.load(out).content_hash == mesh.content_hash
     from_csv = read_subject_cap(m2m)
     from_h5 = read_cap(out)
     assert from_h5.keys() == from_csv.keys()
@@ -857,7 +854,7 @@ def test_reference_mesh_round_trips_with_its_caps(tmp_path, reference_mesh_path)
 @pytest.mark.parametrize(("name", "value"), [("tet_tags", 258), ("surf_tags", 66541)])
 def test_save_refuses_a_tag_the_file_cannot_hold(tmp_path, name, value):
     """Stored narrowed, tag 258 would reload as 2, which is gray matter."""
-    mesh = load_mesh(_write(tmp_path))
+    mesh = HeadMesh.load(_write(tmp_path))
     getattr(mesh, name)[0] = value
     with pytest.raises(ValueError, match=name):
         mesh.save(tmp_path / "saved.h5")

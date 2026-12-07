@@ -35,9 +35,9 @@ def _emit(name: str, array: cp.ndarray) -> None:
 def save_operator(mesh_path: Path, out_dir: Path) -> None:
     """Assemble the reduced operator once and write it out."""
     from cunibs import Subject
-    from cunibs.mesh import load_mesh
+    from cunibs.mesh import HeadMesh
 
-    subject = Subject(load_mesh(mesh_path))
+    subject = Subject(HeadMesh.load(mesh_path))
     try:
         a = subject.context.solver.matrix()
         out_dir.mkdir(parents=True, exist_ok=True)

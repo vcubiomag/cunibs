@@ -16,21 +16,8 @@ import h5py
 import numpy as np
 import numpy.typing as npt
 
-from cunibs import metrics
-from cunibs._common import (
-    DEFAULT_REGION,
-    NO_ROIS,
-    as_point,
-    check_didt,
-    check_format_version,
-    check_same_length,
-    corrupt_as_value_error,
-    opt_array,
-    read_metrics,
-    read_provenance,
-    write_metrics,
-    write_provenance,
-)
+from cunibs import _files, metrics
+from cunibs._common import DEFAULT_REGION, NO_ROIS, as_point, check_didt
 from cunibs._memory import (
     library_memory_errors,
     release_scratch,
@@ -51,14 +38,14 @@ from cunibs.fem import (
     validate_recovery,
 )
 from cunibs.fem.solve import spatial_order
-from cunibs.mesh import EEG_POSITIONS_GROUP, HeadMesh, load_mesh
+from cunibs.mesh import HeadMesh, stored_caps
 from cunibs.placement.pose import (
     DEFAULT_CLEARANCE_MM,
     DEFAULT_MAX_TILT_DEG,
     CoilPose,
     Placement,
-    read_request,
-    write_request,
+    read_placement,
+    write_placement,
 )
 
 if TYPE_CHECKING:
@@ -77,6 +64,11 @@ if TYPE_CHECKING:
     )
 
 _FORMAT_VERSION = 1
+# What a result file holds of a FieldResult beside its summary, placement and provenance: the
+# arrays, of which the first five are per element, and the scalars.
+_PER_ELEMENT = ("magnE", "E", "vols", "tet_tags", "barycenters_mm")
+_ARRAYS = (*_PER_ELEMENT, "v", "E_slots", "slot_node", "slot_tag", "tet_nodes")
+_SCALARS = ("coil_name", "didt", "recovery", "iterations", "relative_residual", "n_nodes")
 
 # Per-tetrahedron metric inputs on the host, shared by reference across every FieldResult.
 type _HostMetricInputs = tuple[
@@ -127,13 +119,11 @@ def _environment() -> dict[str, str]:
     }
 
 
-def _roi_means(
-    fields: Sequence[cp.ndarray], rois: metrics.RoiSet
-) -> list[dict[str, float] | None]:
+def _roi_means(fields: Sequence[cp.ndarray], rois: metrics.RoiSet) -> list[dict[str, float]]:
     """Each field's volume-weighted mean ``|E|`` per ROI, reduced on the device and copied back
     together."""
     if not rois.names:
-        return [None] * len(fields)
+        return [{} for _ in fields]
     means = cp.asnumpy(metrics.roi_means(fields, rois))
     return [dict(zip(rois.names, row.tolist(), strict=True)) for row in means]
 
@@ -187,9 +177,7 @@ def _find_landmarks(
 
     name = (DEFAULT_CAP if cap is None else cap).removesuffix(".csv")
     if h5py.is_hdf5(path):
-        with h5py.File(path, "r") as f:
-            present = name in f.get(EEG_POSITIONS_GROUP, {})
-        source = path
+        source, present = path, name in stored_caps(path)
     else:
         source = path.parent / EEG_POSITIONS_DIR / f"{name}.csv"
         present = source.is_file()
@@ -244,7 +232,7 @@ class Subject:
         absent. A ``cap`` named here must exist.
         """
         electrodes, fiducials = _find_landmarks(Path(mesh_file), cap)
-        return cls(load_mesh(mesh_file), electrodes=electrodes, fiducials=fiducials)
+        return cls(HeadMesh.load(mesh_file), electrodes=electrodes, fiducials=fiducials)
 
     @property
     def electrodes(self) -> Mapping[str, npt.NDArray[np.float64]]:
@@ -463,7 +451,7 @@ class Subject:
 
         :func:`~cunibs.fem.build_context` lays the loaded mesh out along a Morton curve, so this
         is a reordering of the file's nodes and tetrahedra rather than the arrays
-        :func:`~cunibs.mesh.load_mesh` returned. Reading it builds the solver context.
+        :meth:`HeadMesh.load <cunibs.HeadMesh.load>` returned. Reading it builds the solver context.
         """
         return self.context.mesh
 
@@ -1191,7 +1179,7 @@ class FieldResult:
     Two results compare equal only if they are the same object; compare their fields instead.
 
     ``roi_means`` is the volume-weighted mean ``|E|`` over each ROI the run named in
-    ``record_rois``, and is ``None`` when it named none. It describes the same recovered field as
+    ``record_rois``, and is empty when it named none. It describes the same recovered field as
     ``summary``.
 
     ``E_slots`` and the arrays that map it back to the mesh are present only when the run
@@ -1214,7 +1202,7 @@ class FieldResult:
     tet_tags: npt.NDArray[np.int32] | None
     barycenters_mm: npt.NDArray[np.float64] | None
     recovery: Recovery = "raw"
-    roi_means: dict[str, float] | None = None
+    roi_means: dict[str, float] = field(default_factory=dict)
     iterations: int | None = None
     relative_residual: float | None = None
     provenance: dict[str, Any] | None = None
@@ -1333,94 +1321,37 @@ class FieldResult:
 
         Arrays the run did not retain are absent from the file and load back as ``None``.
         """
-        with h5py.File(Path(path), "w") as h5f:
-            for name in (
-                "magnE",
-                "E",
-                "v",
-                "vols",
-                "tet_tags",
-                "barycenters_mm",
-                "E_slots",
-                "slot_node",
-                "slot_tag",
-                "tet_nodes",
-            ):
-                arr = getattr(self, name)
-                if arr is None:
-                    continue
-                h5f.create_dataset(name, data=arr, compression="gzip")
-            h5f.create_dataset("transform", data=self.transform)
+        with _files.create(path, _files.FIELD_RESULT, _FORMAT_VERSION) as h5f:
+            _files.write_arrays(h5f, {name: getattr(self, name) for name in _ARRAYS}, "gzip")
+            _files.write_attrs(h5f, {name: getattr(self, name) for name in _SCALARS})
+            write_placement(h5f, self.placement, self.pose)
+            _files.write_provenance(h5f, self.provenance)
             if self.summary is not None:
-                write_metrics(h5f.create_group("summary"), self.summary)
-            h5f.attrs["format_version"] = _FORMAT_VERSION
-            h5f.attrs["recovery"] = self.recovery
-            if self.n_nodes is not None:
-                h5f.attrs["n_nodes"] = self.n_nodes
-            h5f.attrs["coil_name"] = self.coil_name
-            h5f.attrs["didt"] = self.didt
-            write_request(h5f, self.placement)
-            if self.pose.clearance_mm is not None:
-                h5f.attrs["pose_clearance_mm"] = self.pose.clearance_mm
-                if self.pose.tilt_deg is not None:
-                    h5f.attrs["pose_tilt_deg"] = self.pose.tilt_deg
-            if self.iterations is not None:
-                h5f.attrs["iterations"] = self.iterations
-            if self.relative_residual is not None:
-                h5f.attrs["relative_residual"] = self.relative_residual
-            if self.provenance is not None:
-                write_provenance(h5f, self.provenance)
-            if self.roi_means is not None:
-                grp = h5f.create_group("roi_means")
-                for name, value in self.roi_means.items():
-                    grp.attrs[name] = float(value)
+                _files.write_metrics(h5f.create_group("summary"), self.summary)
+            _files.write_columns(
+                h5f, "roi_means", {name: [mean] for name, mean in self.roi_means.items()}
+            )
 
     @classmethod
     def load(cls, path: str | Path) -> FieldResult:
         """Read a saved result into NumPy arrays."""
-        with corrupt_as_value_error(path), h5py.File(Path(path), "r") as h5f:
-            check_format_version(h5f, path, _FORMAT_VERSION)
-            check_same_length(h5f, path, ("magnE", "E", "vols", "tet_tags", "barycenters_mm"))
-            request = read_request(h5f)
-            transform = np.asarray(h5f["transform"])
-            pose = (
-                CoilPose._placed(
-                    transform,
-                    float(h5f.attrs["pose_clearance_mm"]),
-                    float(h5f.attrs["pose_tilt_deg"]) if "pose_tilt_deg" in h5f.attrs else None,
-                    request if isinstance(request, Placement) else None,
-                )
-                if "pose_clearance_mm" in h5f.attrs
-                else CoilPose(transform)
-            )
+        with _files.read(path, _files.FIELD_RESULT, _FORMAT_VERSION) as h5f:
+            _files.check_same_length(h5f, path, _PER_ELEMENT)
+            placement, pose = read_placement(h5f)
             return cls(
-                summary=read_metrics(h5f["summary"]) if "summary" in h5f else None,
-                magnE=opt_array(h5f, "magnE"),
-                E=opt_array(h5f, "E"),
-                v=opt_array(h5f, "v"),
-                placement=request,
+                **{name: _files.read_array(h5f, name) for name in _ARRAYS},
+                placement=placement,
                 pose=pose,
                 coil_name=str(h5f.attrs["coil_name"]),
                 didt=float(h5f.attrs["didt"]),
-                vols=opt_array(h5f, "vols"),
-                tet_tags=opt_array(h5f, "tet_tags"),
-                barycenters_mm=opt_array(h5f, "barycenters_mm"),
-                recovery=cast("Recovery", str(h5f.attrs.get("recovery", "raw"))),
-                iterations=int(h5f.attrs["iterations"]) if "iterations" in h5f.attrs else None,
-                relative_residual=(
-                    float(h5f.attrs["relative_residual"])
-                    if "relative_residual" in h5f.attrs
-                    else None
-                ),
-                provenance=read_provenance(h5f),
-                roi_means=(
-                    {k: float(v) for k, v in h5f["roi_means"].attrs.items()}
-                    if "roi_means" in h5f
-                    else None
-                ),
-                n_nodes=int(h5f.attrs["n_nodes"]) if "n_nodes" in h5f.attrs else None,
-                E_slots=opt_array(h5f, "E_slots"),
-                slot_node=opt_array(h5f, "slot_node"),
-                slot_tag=opt_array(h5f, "slot_tag"),
-                tet_nodes=opt_array(h5f, "tet_nodes"),
+                recovery=cast("Recovery", str(h5f.attrs["recovery"])),
+                iterations=_files.read_attr(h5f, "iterations", int),
+                relative_residual=_files.read_attr(h5f, "relative_residual", float),
+                n_nodes=_files.read_attr(h5f, "n_nodes", int),
+                provenance=_files.read_provenance(h5f),
+                summary=_files.read_metrics(h5f["summary"]) if "summary" in h5f else None,
+                roi_means={
+                    name: float(mean[0])
+                    for name, mean in _files.read_columns(h5f, "roi_means").items()
+                },
             )

@@ -64,7 +64,7 @@ def _rung(ctx: _run.Context, rung: _data.Rung) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import load_mesh
+    from cunibs import HeadMesh
 
     rungs = ctx.data.ladder[:3] if ctx.quick else ctx.data.ladder
     # The first solve in a process also loads the library's CUDA modules into device memory,
@@ -76,7 +76,11 @@ def run(ctx: _run.Context) -> dict:
             solved.append(_rung(ctx, rung))
         except MemoryError as exc:
             skipped.append(
-                {"scale": rung.scale, "n_tets": load_mesh(rung.path).n_tets, "error": str(exc)}
+                {
+                    "scale": rung.scale,
+                    "n_tets": HeadMesh.load(rung.path).n_tets,
+                    "error": str(exc),
+                }
             )
         # Outside the handler, whose traceback keeps the failed rung's arrays alive.
         _measure.free_pools()

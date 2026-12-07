@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from cunibs import ConductivityUQConfig, Subject, load_mesh
+from cunibs import ConductivityUQConfig, HeadMesh, Subject
 from cunibs.adm import Target, build_reciprocity, evaluate
 from cunibs.coil import Coil
 from cunibs.placement import scalp_normal_poses
@@ -24,7 +24,7 @@ def _digest(*arrays: np.ndarray) -> str:
 
 def digests(mesh_path: Path) -> dict[str, str]:
     """One forward sweep, one Monte Carlo and one reciprocity field on a new subject."""
-    mesh = load_mesh(mesh_path)
+    mesh = HeadMesh.load(mesh_path)
     coil = Coil.load("MagStim_D70")
     centroids = mesh.nodes_mm[mesh.skin_tris].mean(axis=1)
     top = centroids[np.argsort(centroids[:, 2])[-90:]][::10]

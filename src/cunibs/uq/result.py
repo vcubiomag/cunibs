@@ -5,50 +5,45 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from pathlib import Path
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import cupy as cp
-import h5py
 import numpy as np
 import numpy.typing as npt
 
-from cunibs import metrics
-from cunibs._common import (
-    DEFAULT_REGION,
-    check_format_version,
-    check_roi_names,
-    corrupt_as_value_error,
-    opt_array,
-    read_metrics,
-    read_provenance,
-    write_metrics,
-    write_provenance,
-)
-from cunibs.placement.pose import CoilPose, Placement, read_request, write_request
+from cunibs import _files, metrics
+from cunibs._common import DEFAULT_REGION
+from cunibs.placement.pose import CoilPose, Placement, read_placement, write_placement
 from cunibs.uq.config import ConductivityUQConfig
 from cunibs.uq.prior import Beta, Prior, Uniform, _tissue_name
 from cunibs.uq.sobol import fit_sobol
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
+    from pathlib import Path
+
+    import h5py
 
     from cunibs.fem import Recovery
     from cunibs.mesh import TissueLabel
     from cunibs.metrics import ArrayT
     from cunibs.uq.prior import Distribution
 
-_FORMAT_VERSION = 2
+_FORMAT_VERSION = 1
+# What a result file holds of a ConductivityUQResult beside its named samples, Sobol maps, mean
+# field, configuration, placement and provenance: the per-element arrays, the per-draw arrays
+# and the scalars.
+_MAPS = ("mean_magnE", "std_magnE", "cov_magnE", "vols", "tet_tags", "barycenters_mm")
+_PER_DRAW = ("focality_samples", "center_of_gravity_samples")
+_SCALARS = ("coil_name", "didt", "recovery", "n_samples")
 
 _PERCENTILE_NAME = re.compile(r"p\d+(\.\d+)?")
 _RESERVED = ("focality", "center_of_gravity")
 
 
 def check_output_names(names: Iterable[str]) -> None:
-    """Reject ROI names a result could not store or that collide with a per-draw output's name."""
-    names = list(names)
-    check_roi_names(names)
+    """Reject ROI names that collide with a per-draw output's name."""
     for name in names:
         if name in _RESERVED or _PERCENTILE_NAME.fullmatch(name):
             raise ValueError(
@@ -221,6 +216,9 @@ class ConductivityUQResult:
     ``roi_samples`` (volume-weighted ROI mean ``|E|``, V/m). The gray-matter ones are empty or
     ``None`` on a mesh with no gray matter.
 
+    ``placement`` is what the run was asked to solve, and ``pose`` the coil pose it solved, with
+    its clearance and tilt when it was placed at a site.
+
     ``config`` is the configuration that drew ``sigma_samples``, or ``None`` when the draws were
     supplied directly. Results from :class:`~cunibs.Subject` are NumPy; the lower-level
     :func:`~cunibs.uq.run_conductivity_uq` returns device moment arrays, which
@@ -239,6 +237,7 @@ class ConductivityUQResult:
     tet_tags: ArrayT | None
     barycenters_mm: ArrayT | None
     placement: Placement | CoilPose
+    pose: CoilPose
     coil_name: str
     didt: float
     percentile_samples: dict[str, npt.NDArray[np.float64]]
@@ -399,83 +398,44 @@ class ConductivityUQResult:
         Moment arrays and Sobol maps the run did not retain are absent from the file and load
         back as ``None``.
         """
-        check_output_names(self.roi_samples)
-        with h5py.File(Path(path), "w") as h5f:
-            for name in (
-                "mean_magnE",
-                "std_magnE",
-                "cov_magnE",
-                "vols",
-                "tet_tags",
-                "barycenters_mm",
-            ):
-                arr = getattr(self, name)
-                if arr is None:
-                    continue
-                h5f.create_dataset(name, data=cp.asnumpy(arr), compression="gzip")
-            if self.sobol_maps is not None:
-                for name in ("first", "total"):
-                    h5f.create_dataset(
-                        f"sobol_maps/{name}",
-                        data=cp.asnumpy(getattr(self.sobol_maps, name)),
-                        compression="gzip",
-                    )
-            h5f.create_dataset("sigma_samples", data=np.asarray(self.sigma_samples))
-            if self.mean_field is not None:
-                write_metrics(h5f.create_group("mean_field"), self.mean_field)
-            if self.config is not None:
-                _write_config(h5f.create_group("config"), self.config)
-            pct = h5f.create_group("percentile_samples")
-            for name, arr in self.percentile_samples.items():
-                pct.create_dataset(name, data=np.asarray(arr))
-            roi = h5f.create_group("roi_samples")
-            for roi_name, arr in self.roi_samples.items():
-                roi.create_dataset(roi_name, data=np.asarray(arr))
-            for name in ("focality_samples", "center_of_gravity_samples"):
-                arr = getattr(self, name)
-                if arr is not None:
-                    h5f.create_dataset(name, data=np.asarray(arr))
-            h5f.attrs["format_version"] = _FORMAT_VERSION
-            h5f.attrs["recovery"] = self.recovery
-            h5f.attrs["n_samples"] = self.n_samples
-            h5f.attrs["perturbed_tags"] = np.asarray(self.perturbed_tags, dtype=np.int32)
-            h5f.attrs["coil_name"] = self.coil_name
-            h5f.attrs["didt"] = self.didt
-            write_request(h5f, self.placement)
-            if self.provenance is not None:
-                write_provenance(h5f, self.provenance)
+        host = self.to_numpy()
+        with _files.create(path, _files.CONDUCTIVITY_UQ_RESULT, _FORMAT_VERSION) as h5f:
+            _files.write_arrays(h5f, {name: getattr(host, name) for name in _MAPS}, "gzip")
+            _files.write_arrays(h5f, {name: getattr(host, name) for name in _PER_DRAW})
+            h5f.create_dataset("sigma_samples", data=host.sigma_samples)
+            _files.write_columns(h5f, "percentile_samples", host.percentile_samples)
+            _files.write_columns(h5f, "roi_samples", host.roi_samples)
+            _files.write_attrs(h5f, {name: getattr(host, name) for name in _SCALARS})
+            h5f.attrs["perturbed_tags"] = np.asarray(host.perturbed_tags, dtype=np.int32)
+            write_placement(h5f, host.placement, host.pose)
+            _files.write_provenance(h5f, host.provenance)
+            if host.sobol_maps is not None:
+                maps = {"first": host.sobol_maps.first, "total": host.sobol_maps.total}
+                _files.write_arrays(h5f.create_group("sobol_maps"), maps, "gzip")
+            if host.mean_field is not None:
+                _files.write_metrics(h5f.create_group("mean_field"), host.mean_field)
+            if host.config is not None:
+                _write_config(h5f.create_group("config"), host.config)
 
     @classmethod
     def load(cls, path: str | Path) -> ConductivityUQResult:
         """Read a saved conductivity-UQ result into NumPy arrays."""
-        with corrupt_as_value_error(path), h5py.File(Path(path), "r") as h5f:
-            check_format_version(h5f, path, _FORMAT_VERSION)
+        with _files.read(path, _files.CONDUCTIVITY_UQ_RESULT, _FORMAT_VERSION) as h5f:
             n = int(h5f.attrs["n_samples"])
-            # HDF5 stores a name holding a slash as nested groups, so walk them.
-            roi_samples: dict[str, npt.NDArray[np.float64]] = {}
-
-            def read_roi(name: str, node: h5py.Group | h5py.Dataset) -> None:
-                if isinstance(node, h5py.Dataset):
-                    roi_samples[name] = np.asarray(node)
-
-            h5f["roi_samples"].visititems(read_roi)
-            percentile_samples = {
-                name: np.asarray(ds) for name, ds in h5f["percentile_samples"].items()
-            }
             sigma = np.asarray(h5f["sigma_samples"])
-            per_draw = [
+            per_draw = {name: _files.read_array(h5f, name) for name in _PER_DRAW}
+            percentile_samples = _files.read_columns(h5f, "percentile_samples")
+            roi_samples = _files.read_columns(h5f, "roi_samples")
+            columns = (
                 sigma,
-                *roi_samples.values(),
+                *per_draw.values(),
                 *percentile_samples.values(),
-                *(
-                    np.asarray(h5f[name])
-                    for name in ("focality_samples", "center_of_gravity_samples")
-                    if name in h5f
-                ),
-            ]
-            if any(a.shape[0] != n for a in per_draw):
+                *roi_samples.values(),
+            )
+            if any(a is not None and a.shape[0] != n for a in columns):
                 raise ValueError(f"{path}: the per-draw arrays do not all hold {n} draws.")
             tags = tuple(int(t) for t in h5f.attrs["perturbed_tags"])
+            placement, pose = read_placement(h5f)
             maps = None
             if "sobol_maps" in h5f:
                 maps = SobolMaps(
@@ -484,61 +444,43 @@ class ConductivityUQResult:
                     np.asarray(h5f["sobol_maps/total"]),
                 )
             return cls(
-                mean_magnE=opt_array(h5f, "mean_magnE"),
-                std_magnE=opt_array(h5f, "std_magnE"),
-                cov_magnE=opt_array(h5f, "cov_magnE"),
-                mean_field=read_metrics(h5f["mean_field"]) if "mean_field" in h5f else None,
+                **{name: _files.read_array(h5f, name) for name in _MAPS},
+                **per_draw,
+                sigma_samples=sigma,
+                percentile_samples=percentile_samples,
+                roi_samples=roi_samples,
                 n_samples=n,
                 perturbed_tags=tags,
-                sigma_samples=sigma,
-                config=_read_config(h5f["config"]) if "config" in h5f else None,
-                vols=opt_array(h5f, "vols"),
-                tet_tags=opt_array(h5f, "tet_tags"),
-                barycenters_mm=opt_array(h5f, "barycenters_mm"),
-                placement=read_request(h5f),
+                placement=placement,
+                pose=pose,
                 coil_name=str(h5f.attrs["coil_name"]),
                 didt=float(h5f.attrs["didt"]),
                 recovery=cast("Recovery", str(h5f.attrs["recovery"])),
-                provenance=read_provenance(h5f),
-                percentile_samples=percentile_samples,
-                focality_samples=opt_array(h5f, "focality_samples"),
-                center_of_gravity_samples=opt_array(h5f, "center_of_gravity_samples"),
-                roi_samples=roi_samples,
+                provenance=_files.read_provenance(h5f),
                 sobol_maps=maps,
+                mean_field=(
+                    _files.read_metrics(h5f["mean_field"]) if "mean_field" in h5f else None
+                ),
+                config=_read_config(h5f["config"]) if "config" in h5f else None,
             )
 
 
+_FAMILIES: dict[str, type[Distribution]] = {"beta": Beta, "uniform": Uniform}
+
+
 def _write_config(grp: h5py.Group, config: ConductivityUQConfig) -> None:
-    grp.attrs["n_samples"] = config.n_samples
-    grp.attrs["seed"] = config.seed
+    _files.write_attrs(grp, {"n_samples": config.n_samples, "seed": config.seed})
     prior = grp.create_group("prior")
     for tag, dist in config.prior.items():
-        g = prior.create_group(str(tag))
-        g.attrs["lo"] = dist.lo
-        g.attrs["hi"] = dist.hi
-        if isinstance(dist, Beta):
-            g.attrs["family"] = "beta"
-            g.attrs["a"] = dist.a
-            g.attrs["b"] = dist.b
-        else:
-            g.attrs["family"] = "uniform"
+        family = next(name for name, cls in _FAMILIES.items() if isinstance(dist, cls))
+        _files.write_attrs(prior.create_group(str(tag)), {"family": family, **asdict(dist)})
 
 
 def _read_config(grp: h5py.Group) -> ConductivityUQConfig:
-    # A file from an earlier version may hold a Saltelli design, whose rows are not independent
-    # draws.
-    if str(grp.attrs.get("design", "random")) != "random":
-        raise ValueError("the file holds a Saltelli design, which this version does not read")
     tissues: dict[int, Distribution] = {}
-    for name, g in grp["prior"].items():
-        family = str(g.attrs["family"])
-        lo, hi = float(g.attrs["lo"]), float(g.attrs["hi"])
-        if family == "beta":
-            tissues[int(name)] = Beta(lo, hi, float(g.attrs["a"]), float(g.attrs["b"]))
-        elif family == "uniform":
-            tissues[int(name)] = Uniform(lo, hi)
-        else:
-            raise ValueError(f"unknown conductivity distribution {family!r} in the file")
+    for tag, g in grp["prior"].items():
+        parameters = {name: float(value) for name, value in g.attrs.items() if name != "family"}
+        tissues[int(tag)] = _FAMILIES[str(g.attrs["family"])](**parameters)
     return ConductivityUQConfig(
         Prior(tissues),
         n_samples=int(grp.attrs["n_samples"]),

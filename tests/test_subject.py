@@ -28,7 +28,6 @@ from cunibs import (
 from cunibs._memory import build_arena, release_scratch, scratch_pool, unpooled
 from cunibs._transfer import _SLOT_BYTES, AsyncCopier
 from cunibs.fem.solve import SolverConvergenceError
-from cunibs.mesh import load_mesh
 
 pytestmark = pytest.mark.gpu
 
@@ -272,7 +271,7 @@ def test_two_subjects_are_independent(fresh_subject, patch_mesh, cube_mesh, synt
 @pytest.mark.realmesh
 def test_load_mesh_is_deterministic(patch_mesh_path):
     """Two loads of the same file must produce byte-identical arrays."""
-    first, second = load_mesh(patch_mesh_path), load_mesh(patch_mesh_path)
+    first, second = HeadMesh.load(patch_mesh_path), HeadMesh.load(patch_mesh_path)
     np.testing.assert_array_equal(first.nodes_mm, second.nodes_mm)
     np.testing.assert_array_equal(first.tet_nodes, second.tet_nodes)
     np.testing.assert_array_equal(first.tet_tags, second.tet_tags)
@@ -335,11 +334,10 @@ def test_roi_means_round_trip_through_hdf5(patch_subject, d70_coil, patch_placem
     result.save(path)
     assert FieldResult.load(path).roi_means == result.roi_means
 
-    # A run that named no ROI carries no group, and loads back as None rather than {}.
     plain = patch_subject.simulate(d70_coil, patch_placement)
     plain.save(path)
-    assert plain.roi_means is None
-    assert FieldResult.load(path).roi_means is None
+    assert plain.roi_means == {}
+    assert FieldResult.load(path).roi_means == {}
 
 
 def test_out_of_memory_is_a_memory_error_from_every_allocator(cp):

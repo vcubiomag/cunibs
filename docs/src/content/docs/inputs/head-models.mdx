@@ -65,12 +65,12 @@ An HDF5 copy can keep the mesh and cap coordinates together. Pass the CHARM `eeg
 ```python
 from pathlib import Path
 
-from cunibs import Subject, load_mesh
+from cunibs import HeadMesh, Subject
 
 model_dir = Path("m2m_subject01")
 output = Path("subject01.h5")
 
-mesh = load_mesh(model_dir / "subject01.msh")
+mesh = HeadMesh.load(model_dir / "subject01.msh")
 mesh.save(output, eeg_positions=model_dir / "eeg_positions")
 
 subject = Subject.from_mesh(output)

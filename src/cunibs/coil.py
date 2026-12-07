@@ -4,13 +4,14 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 
-import h5py
 import numpy as np
 import numpy.typing as npt
 
-from cunibs._common import plain
+from cunibs import _files
+from cunibs._files import plain
 
 _COILS_ROOT = Path(__file__).resolve().parent / "coils"
+_FORMAT_VERSION = 1
 
 # The .ccd header states dIdtmax in A/us, we want A/s.
 _CCD_DIDTMAX_TO_A_PER_S = 1e6
@@ -81,11 +82,11 @@ class Coil:
 
     @classmethod
     def load(cls, source: str | Path) -> Coil:
-        """Load a coil from a bundled model's name, an HDF5 dipole file, or a SimNIBS ``.ccd``.
+        """Load a coil from a bundled model's name, a file :meth:`save` wrote, or a SimNIBS ``.ccd``.
 
         A name is a key of :func:`bundled_coils`, such as ``"MagStim_D70"``. A ``.ccd`` file is
         read directly, with its casing from an ``.stl`` of the same name beside it when there is
-        one; :func:`encode_ccd` converts one to the HDF5 format.
+        one.
         """
         path = Path(source)
         if not path.is_file():
@@ -97,41 +98,49 @@ class Coil:
                     f"{source!r} is neither a coil file nor a bundled model; bundled models are "
                     f"{sorted(bundled)}."
                 )
-        casing = equivalent = None
+        equivalent = None
         if path.suffix.lower() == ".ccd":
-            data, ccd_attrs = _read_ccd(path)
-            attrs: dict[str, str | int | float] = dict(ccd_attrs)
-            stl = path.with_suffix(".stl")
-            if stl.is_file():
-                casing = read_stl(stl)
-        else:
-            with h5py.File(path, "r") as h5f:
-                if "dipoles" not in h5f:
-                    raise ValueError(f"{path}: no dipoles dataset.")
-                dset = h5f["dipoles"]
-                data = np.asarray(dset, dtype=np.float64)
-                attrs = {k: plain(v) for k, v in dset.attrs.items()}
-                if "casing" in h5f:
-                    casing = np.asarray(h5f["casing"], dtype=np.float64)
-                if "equivalent" in h5f:
-                    equivalent = np.asarray(h5f["equivalent"], dtype=np.float64)
-        if data.ndim != 2 or data.shape[1] != 6:
-            raise ValueError(f"{path}: dipoles must be (n, 6), got shape {data.shape}.")
-        didt_raw = attrs.get("dIdtmax")
-        coil = cls(
-            positions_m=np.ascontiguousarray(data[:, 0:3]),
-            moments=np.ascontiguousarray(data[:, 3:6]),
-            name=str(attrs.get("coilname", path.stem)),
-            didt_max=(
+            dipoles, header = _read_ccd(path)
+            name = str(header.get("coilname", path.stem))
+            didt = header.get("dIdtmax")
+            didt_max = (
                 None
-                if didt_raw is None or str(didt_raw).lower() == "none"
-                else float(didt_raw) * _CCD_DIDTMAX_TO_A_PER_S
-            ),
-            metadata=attrs,
-            casing_m=None if casing is None else casing * 1e-3,
+                if didt is None or str(didt).lower() == "none"
+                else float(didt) * _CCD_DIDTMAX_TO_A_PER_S
+            )
+            metadata: dict[str, str | int | float] = dict(header)
+            stl = path.with_suffix(".stl")
+            casing_m = read_stl(stl) * 1e-3 if stl.is_file() else None
+        else:
+            with _files.read(path, _files.COIL, _FORMAT_VERSION) as h5f:
+                dipoles = np.asarray(h5f["dipoles"], dtype=np.float64).reshape(-1, 6)
+                name = str(h5f.attrs["name"])
+                didt_max = _files.read_attr(h5f, "didt_max", float)
+                metadata = {k: plain(v) for k, v in h5f["metadata"].attrs.items()}
+                casing_m = _files.read_array(h5f, "casing_m")
+                equivalent = _files.read_array(h5f, "equivalent")
+        coil = cls(
+            positions_m=np.ascontiguousarray(dipoles[:, 0:3]),
+            moments=np.ascontiguousarray(dipoles[:, 3:6]),
+            name=name,
+            didt_max=didt_max,
+            metadata=metadata,
+            casing_m=casing_m,
         )
         object.__setattr__(coil, "_equivalent", equivalent)
         return coil
+
+    def save(self, path: str | Path) -> None:
+        """Write the coil, with its casing and metadata, to an HDF5 file :meth:`load` reads."""
+        with _files.create(path, _files.COIL, _FORMAT_VERSION) as h5f:
+            _files.write_attrs(h5f, {"name": self.name, "didt_max": self.didt_max})
+            _files.write_attrs(h5f.create_group("metadata"), self.metadata or {})
+            arrays = {
+                "dipoles": np.hstack([self.positions_m, self.moments]),
+                "casing_m": self.casing_m,
+                "equivalent": self._equivalent,
+            }
+            _files.write_arrays(h5f, arrays, "gzip")
 
 
 def bundled_coils() -> dict[str, Path]:
@@ -233,20 +242,3 @@ def sample_casing(
         raise ValueError("a casing must be under 2 m across.")
     key = cell[:, 0] << 42 | cell[:, 1] << 21 | cell[:, 2]
     return pts[np.unique(key, return_index=True)[1]]
-
-
-def encode_ccd(
-    ccd_file: str | Path, output_h5: str | Path, casing_stl: str | Path | None = None
-) -> None:
-    """Convert a SimNIBS ``.ccd`` coil to the HDF5 format :meth:`Coil.load` reads.
-
-    The casing comes from ``casing_stl``, or from an ``.stl`` of the same name beside the
-    ``.ccd`` when there is one, and is stored as its triangles in mm.
-    """
-    data, metadata = _read_ccd(Path(ccd_file))
-    stl = Path(ccd_file).with_suffix(".stl") if casing_stl is None else Path(casing_stl)
-    with h5py.File(output_h5, "w") as h5f:
-        dset = h5f.create_dataset("dipoles", data=data, compression="gzip")
-        dset.attrs.update(metadata)
-        if stl.is_file():
-            h5f.create_dataset("casing", data=read_stl(stl), compression="gzip")

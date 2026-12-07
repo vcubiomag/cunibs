@@ -7,7 +7,7 @@ description: File readers, tissue tags, coil data, cap positions, and measuremen
 
 | API | Purpose |
 | --- | --- |
-| `load_mesh(mesh_file)` | Read binary Gmsh 2.2 or a cuNIBS HDF5 mesh into a `HeadMesh`. |
+| `HeadMesh.load(path)` | Read binary Gmsh 2.2 or a cuNIBS HDF5 mesh into a `HeadMesh`. |
 | `validate_mesh(mesh_file)` | Return a `MeshReport` with `ok`, errors, warnings, counts, a bounding box in mm, and element quality statistics. |
 | `HeadMesh(nodes_mm, tet_nodes, tet_tags, surf_tris, surf_tags, *, validate=True)` | Construct a mesh from arrays with zero-based node indices. |
 | `mesh.surface(tag, *, host=True)` | Return node indices for triangles with a given surface tag. With `host=False`, the result stays on the mesh's storage backend. |
@@ -36,10 +36,10 @@ Surface tag 1099 denotes internal air. Volume tags outside the table are rejecte
 
 ## Coils
 
-- `Coil.load(source)` loads a bundled model name, a SimNIBS `.ccd` file, or a cuNIBS HDF5 dipole file.
+- `Coil.load(source)` loads a bundled model name, a SimNIBS `.ccd` file, or a cuNIBS HDF5 coil file. A `.ccd` file takes its casing from an `.stl` of the same name beside it, and states `dIdtmax` in A/µs.
+- `coil.save(path)` writes the dipoles, the casing, the name, `didt_max` and the metadata to an HDF5 file that `Coil.load` reads.
 - `bundled_coils()` returns a mapping from exact model names to packaged paths.
 - `Coil(positions_m, moments, name="", didt_max=None, metadata=None)` takes finite arrays of shape `(n_dipoles, 3)`. Positions are in metres and magnetic moments are in A·m². `didt_max` is metadata in A/s.
-- `cunibs.coil.encode_ccd(ccd_file, output_h5)` writes a `dipoles` dataset with six columns, three positions followed by three moments. The loader reads metadata from dataset attributes. For the `dIdtmax` attribute in a coil file, use A/µs.
 
 ## `cunibs.head`
 

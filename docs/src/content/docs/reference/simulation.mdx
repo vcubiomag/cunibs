@@ -93,6 +93,6 @@ The submodules hold the pieces `place`, `seat`, `clearance`, and `target` are bu
 
 - `subject.roi(position_mm, radius_mm=0.0, region="gray_matter")` resolves a volume-weighted region on the subject's mesh.
 - `subject.depth_probes(cortical_point_mm, inward_dir, depths_mm, radius_mm=0.0, region="all")` resolves one ROI per depth in the order supplied. The direction is normalized.
-- `record_rois` maps output names to resolved regions. The default returns `result.roi_means=None`. With named regions, the result contains one mean field magnitude in V/m for each name.
+- `record_rois` maps output names to resolved regions. The default returns an empty `result.roi_means`. With named regions, the result contains one mean field magnitude in V/m for each name.
 
 Resolve ROIs on the same subject you simulate. See [optimization](../optimization/) for `Target` and `ResolvedTarget`. See [uncertainty](../uncertainty/) for the Monte Carlo versions of the simulation methods.

@@ -28,11 +28,11 @@ NEXT_SUBJECTS = 5
 
 def _cold(path) -> tuple[dict[str, float], object, object, object]:
     """Each step from a mesh file to the first field, in the order a user takes them."""
-    from cunibs import Coil, Subject, load_mesh
+    from cunibs import Coil, HeadMesh, Subject
     from cunibs.fem import ensure_recovery
 
     ms = {}
-    ms["mesh_import"], mesh = _measure.once(lambda: load_mesh(path))
+    ms["mesh_import"], mesh = _measure.once(lambda: HeadMesh.load(path))
     subject = Subject(mesh)
     ms["setup"], _ = _measure.once(lambda: subject.context)
     ms["recovery_operator"], _ = _measure.once(

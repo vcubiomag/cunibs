@@ -109,6 +109,7 @@ Each placement is a `Placement` or a `CoilPose`. `simulate_conductivity_uq` retu
 
 | Attribute | Meaning |
 | --- | --- |
+| `placement`, `pose` | What the run was asked to solve, and the `CoilPose` it solved, with its clearance and tilt when it was placed at a site. |
 | `config` | The `ConductivityUQConfig` that drew the conductivities, or `None` for supplied draws. |
 | `sigma_samples` | Conductivities in S/m with shape `(n_samples, n_perturbed)`. Columns follow `perturbed_tags`. |
 | `percentile_samples[name]` | Gray-matter percentile of field magnitude per draw in V/m, keyed `"p99.9"`. |
@@ -171,4 +172,4 @@ During the run the maps hold four bytes per tetrahedron for every term and every
 
 ## `cunibs.uq`
 
-`uq.build_conductivity_uq_precompute(ctx, tags)` builds a reusable `ConductivityUQPrecompute` for the varying tissues `tags`. `uq.run_conductivity_uq(ctx, pre, coil, placement, draws, *, pose=None, ...)` solves one placement at every vector of `draws`, whose tags must match the precompute's, and returns a result with device moment arrays, and device Sobol maps with `sobol_maps=True`. Use `to_numpy()` when you need them on the host. It records `placement` in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.
+`uq.build_conductivity_uq_precompute(ctx, tags)` builds a reusable `ConductivityUQPrecompute` for the varying tissues `tags`. `uq.run_conductivity_uq(ctx, pre, coil, placement, draws, *, pose=None, ...)` solves one placement at every vector of `draws`, whose tags must match the precompute's, and returns a result with device moment arrays, and device Sobol maps with `sobol_maps=True`. Use `to_numpy()` when you need them on the host. It records `placement` and the pose in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.

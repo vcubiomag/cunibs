@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from cunibs._common import as_point
+from cunibs._files import read_attr, write_attrs
 
 if TYPE_CHECKING:
     import h5py
@@ -227,36 +228,48 @@ def midline_message(site: str, handle_deg: float) -> str:
     )
 
 
-def write_request(h5f: h5py.File | h5py.Group, request: Placement | CoilPose) -> None:
-    """Store a placement request in a ``placement`` group of ``h5f``."""
-    grp = h5f.create_group("placement")
+def write_placement(h5f: h5py.File, request: Placement | CoilPose, pose: CoilPose) -> None:
+    """Store what a run was asked to solve and the pose it solved.
+
+    The pose goes in a ``pose`` group and a site in a ``placement`` group. A pose that was asked
+    for is the pose solved, so it has no ``placement`` group.
+    """
+    grp = h5f.create_group("pose")
+    grp.attrs["matrix"] = pose.matrix
+    write_attrs(grp, {"clearance_mm": pose.clearance_mm, "tilt_deg": pose.tilt_deg})
     if isinstance(request, CoilPose):
-        grp.attrs["kind"] = "pose"
-        grp.attrs["matrix"] = request.matrix
         return
-    grp.attrs["kind"] = "site"
-    if isinstance(request.center, str):
-        grp.attrs["center_label"] = request.center
-    else:
-        grp.attrs["center_mm"] = request.center
-    grp.attrs["handle_deg"] = request.handle_deg
-    grp.attrs["clearance_mm"] = request.clearance_mm
-    grp.attrs["max_tilt_deg"] = request.max_tilt_deg
-
-
-def read_request(h5f: h5py.File | h5py.Group) -> Placement | CoilPose:
-    """The placement request :func:`write_request` stored."""
-    grp = h5f["placement"]
-    if grp.attrs["kind"] == "pose":
-        return CoilPose(np.asarray(grp.attrs["matrix"]))
-    a = grp.attrs
-    center = str(a["center_label"]) if "center_label" in a else np.asarray(a["center_mm"])
-    return Placement(
-        center,
-        float(a["handle_deg"]),
-        clearance_mm=float(a["clearance_mm"]),
-        max_tilt_deg=float(a["max_tilt_deg"]),
+    centre = "center_label" if isinstance(request.center, str) else "center_mm"
+    write_attrs(
+        h5f.create_group("placement"),
+        {
+            centre: request.center,
+            "handle_deg": request.handle_deg,
+            "clearance_mm": request.clearance_mm,
+            "max_tilt_deg": request.max_tilt_deg,
+        },
     )
+
+
+def read_placement(h5f: h5py.File) -> tuple[Placement | CoilPose, CoilPose]:
+    """The request and the pose :func:`write_placement` stored."""
+    site = None
+    if "placement" in h5f:
+        a = h5f["placement"].attrs
+        site = Placement(
+            str(a["center_label"]) if "center_label" in a else np.asarray(a["center_mm"]),
+            float(a["handle_deg"]),
+            clearance_mm=float(a["clearance_mm"]),
+            max_tilt_deg=float(a["max_tilt_deg"]),
+        )
+    grp = h5f["pose"]
+    matrix = np.asarray(grp.attrs["matrix"])
+    clearance = read_attr(grp, "clearance_mm", float)
+    if clearance is None:
+        pose = CoilPose(matrix)
+    else:
+        pose = CoilPose._placed(matrix, clearance, read_attr(grp, "tilt_deg", float), site)
+    return (pose if site is None else site), pose
 
 
 def scalp_normal_poses(

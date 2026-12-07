@@ -21,7 +21,7 @@ import h5py
 import numpy as np
 import numpy.typing as npt
 
-from cunibs.mesh import EEG_POSITIONS_GROUP
+from cunibs.mesh import stored_caps
 
 # Both are electrode sites at scalp positions; which one a label lands in is a property of the cap
 # montage, not of the position.
@@ -38,12 +38,11 @@ def _cap_text(path: Path, cap: str) -> str:
         if not h5py.is_hdf5(path):
             return path.read_text()
         cap = cap.removesuffix(".csv")
-        with h5py.File(path, "r") as f:
-            caps = f.get(EEG_POSITIONS_GROUP, {})
-            if cap not in caps:
-                available = ", ".join(sorted(caps)) or "none"
-                raise ValueError(f"{path}: carries no {cap} EEG positions (has: {available})")
-            return caps[cap][()].decode()
+        caps = stored_caps(path)
+        if cap not in caps:
+            available = ", ".join(sorted(caps)) or "none"
+            raise ValueError(f"{path}: carries no {cap} EEG positions (has: {available})")
+        return caps[cap]
     except (OSError, UnicodeDecodeError) as exc:
         raise ValueError(f"{path}: cannot read EEG positions: {exc}") from exc
 

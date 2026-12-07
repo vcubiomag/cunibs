@@ -13,7 +13,7 @@ from cunibs import adm, coil, head, metrics, placement, uq
 from cunibs.adm import ResolvedTarget, Target, resolve_target
 from cunibs.coil import Coil, bundled_coils
 from cunibs.fem import RECOVERY_MODES, Recovery
-from cunibs.mesh import HeadMesh, MeshReport, load_mesh, validate_mesh
+from cunibs.mesh import HeadMesh, MeshReport, validate_mesh
 from cunibs.placement import CoilIntersectsHeadWarning, CoilPose, Placement
 from cunibs.placement.targeted import TargetedPlacement
 from cunibs.simulation import FieldResult, Subject
@@ -42,7 +42,6 @@ __all__ = [
     "bundled_coils",
     "coil",
     "head",
-    "load_mesh",
     "metrics",
     "placement",
     "resolve_target",

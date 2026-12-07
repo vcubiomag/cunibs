@@ -6,7 +6,7 @@ import h5py
 import numpy as np
 import pytest
 
-from cunibs import CoilPose, Placement, metrics
+from cunibs import CoilPose, HeadMesh, Placement, metrics
 from cunibs.simulation import FieldResult
 from cunibs.uq import ConductivityUQResult
 
@@ -32,6 +32,9 @@ def _make_uq_result(*, with_rois: bool) -> ConductivityUQResult:
         tet_tags=tags,
         barycenters_mm=bary,
         placement=Placement([1, 2, 3], 45.0, clearance_mm=7.5),
+        pose=CoilPose._placed(
+            np.eye(4), 7.5, 2.0, Placement([1, 2, 3], 45.0, clearance_mm=7.5)
+        ),
         coil_name="synthetic",
         didt=1e6,
         percentile_samples={"p99.9": rng.random(n) + 1.0},
@@ -76,7 +79,8 @@ def test_fieldresult_hdf5_roundtrip(tmp_path):
     assert loaded.coil_name == "synthetic"
     assert loaded.didt == 1.5e6
     assert loaded.placement == r.placement
-    assert loaded.pose == CoilPose(r.transform) and loaded.pose.clearance_mm is None
+    assert loaded.pose == r.pose and loaded.pose.clearance_mm is None
+    assert loaded.provenance is None and loaded.iterations is None and loaded.roi_means == {}
 
 
 def _make_nodal_result() -> FieldResult:
@@ -138,16 +142,6 @@ def test_a_node_slot_field_resolves_a_region_after_a_roundtrip(tmp_path):
     assert np.isnan(gray[3]).all()
 
 
-def test_recovery_defaults_to_raw_for_a_file_without_the_attribute(tmp_path):
-    """A file with no recovery attribute holds a raw field, whatever the current default is."""
-    r = _make_result()
-    path = tmp_path / "old.h5"
-    r.save(path)
-    with h5py.File(path, "r+") as h5f:
-        del h5f.attrs["recovery"]
-    assert FieldResult.load(path).recovery == "raw"
-
-
 def _assert_same_metrics(got, want):
     assert got.keys() == want.keys()
     for key, value in want.items():
@@ -174,7 +168,8 @@ def test_metrics_survive_roundtrip(tmp_path):
     ids=["label", "point", "pose"],
 )
 def test_placement_request_roundtrips(tmp_path, request_):
-    r = dataclasses.replace(_make_result(), placement=request_)
+    pose = request_ if isinstance(request_, CoilPose) else CoilPose(np.eye(4))
+    r = dataclasses.replace(_make_result(), placement=request_, pose=pose)
     path = tmp_path / "result.h5"
     r.save(path)
     assert FieldResult.load(path).placement == request_
@@ -197,26 +192,39 @@ def test_field_result_datasets_are_gzipped(tmp_path):
     with h5py.File(path, "r") as f:
         for name in ("E", "magnE", "v", "vols", "tet_tags", "barycenters_mm"):
             assert f[name].compression == "gzip", name
-        assert f.attrs["format_version"] == 1
 
 
-def test_field_result_format_version_mismatch_raises(tmp_path):
+@pytest.mark.parametrize(
+    ("make", "cls"),
+    [
+        (_make_result, FieldResult),
+        (lambda: _make_uq_result(with_rois=True), ConductivityUQResult),
+    ],
+    ids=["field", "uq"],
+)
+def test_a_file_of_another_format_version_is_refused_by_name(tmp_path, make, cls):
     path = tmp_path / "result.h5"
-    _make_result().save(path)
+    make().save(path)
     with h5py.File(path, "r+") as f:
         f.attrs["format_version"] = 99
-    with pytest.raises(ValueError, match=r"99.*expected 1"):
-        FieldResult.load(path)
+    with pytest.raises(ValueError, match=r"format version 99 is not readable.*reads version 1"):
+        cls.load(path)
 
 
-def test_field_result_missing_format_version_raises(tmp_path):
-    """Files written before the version attribute existed read back as version 0."""
-    path = tmp_path / "result.h5"
-    _make_result().save(path)
-    with h5py.File(path, "r+") as f:
-        del f.attrs["format_version"]
-    with pytest.raises(ValueError, match="version 0"):
-        FieldResult.load(path)
+def test_a_file_of_another_kind_is_refused_by_name(tmp_path, cube_mesh):
+    _make_result().save(tmp_path / "field.h5")
+    _make_uq_result(with_rois=False).save(tmp_path / "uq.h5")
+    cube_mesh.save(tmp_path / "mesh.h5")
+    with pytest.raises(
+        ValueError, match=r"not a cuNIBS conductivity UQ result file \(it holds a f"
+    ):
+        ConductivityUQResult.load(tmp_path / "field.h5")
+    with pytest.raises(ValueError, match="not a cuNIBS field result file"):
+        FieldResult.load(tmp_path / "uq.h5")
+    with pytest.raises(ValueError, match="not a cuNIBS field result file"):
+        FieldResult.load(tmp_path / "mesh.h5")
+    with pytest.raises(ValueError, match="not a cuNIBS mesh file"):
+        HeadMesh.load(tmp_path / "field.h5")
 
 
 def test_uq_result_roundtrip_without_record_rois(tmp_path):
@@ -236,6 +244,9 @@ def test_uq_result_roundtrip_without_record_rois(tmp_path):
         loaded.percentile_samples["p99.9"], r.percentile_samples["p99.9"]
     )
     assert loaded.placement == r.placement
+    assert loaded.pose == r.pose
+    assert (loaded.pose.clearance_mm, loaded.pose.tilt_deg) == (7.5, 2.0)
+    assert (loaded.coil_name, loaded.didt, loaded.recovery) == (r.coil_name, r.didt, r.recovery)
 
 
 def test_uq_result_roundtrip_with_record_rois(tmp_path):
@@ -254,29 +265,19 @@ def test_uq_result_roundtrip_with_record_rois(tmp_path):
 
 
 def test_roi_names_with_a_slash_survive_a_roundtrip(tmp_path):
-    """HDF5 reads a slash as a group, which must not cost the ROI its name or its data."""
+    """HDF5 reads a slash in a dataset's name as a group, so ROI names are stored as data."""
     path = tmp_path / "result.h5"
-    field = dataclasses.replace(_make_result(), roi_means={"m1/left": 0.5, "sma": 0.25})
+    field = dataclasses.replace(_make_result(), roi_means={"m1/left": 0.5, "": 0.25})
     field.save(path)
-    assert FieldResult.load(path).roi_means == field.roi_means
+    assert list(FieldResult.load(path).roi_means.items()) == list(field.roi_means.items())
 
-    samples = {"m1/left": np.arange(4.0), "m1/right": np.arange(4.0) + 1.0, "sma": np.ones(4)}
+    samples = {"m1/left": np.arange(4.0), "m1/right": np.arange(4.0) + 1.0, "./sma": np.ones(4)}
     uq = dataclasses.replace(_make_uq_result(with_rois=False), roi_samples=samples)
     uq.save(path)
     loaded = ConductivityUQResult.load(path).roi_samples
-    assert set(loaded) == set(samples)
+    assert list(loaded) == list(samples)
     for name, values in samples.items():
         np.testing.assert_array_equal(loaded[name], values, err_msg=name)
-
-
-def test_uq_result_format_version_mismatch_raises(tmp_path):
-    """The UQ format version is tracked independently of the FieldResult one."""
-    path = tmp_path / "uq.h5"
-    _make_uq_result(with_rois=False).save(path)
-    with h5py.File(path, "r+") as f:
-        f.attrs["format_version"] = 1
-    with pytest.raises(ValueError, match="version 1 is not readable"):
-        ConductivityUQResult.load(path)
 
 
 @pytest.mark.parametrize(
@@ -321,15 +322,14 @@ def test_provenance_ties_a_saved_result_to_its_inputs(
     """A saved result has to say what produced it, or it cannot be tied to a head model.
 
     The attribute names follow the openPMD base standard, which is the established convention for
-    a simulation code stamping HDF5, and they sit at the root beside the inputs already written
-    there rather than in a group of their own.
+    a simulation code stamping HDF5.
     """
     result = patch_subject.simulate(d70_coil, patch_placement)
     path = tmp_path / "prov.h5"
     result.save(path)
 
     with h5py.File(path, "r") as h5f:
-        attrs = dict(h5f.attrs)
+        attrs = dict(h5f["provenance"].attrs)
     assert attrs["software"] == "cuNIBS"
     for key in ("softwareVersion", "date", "mesh_content_hash", "solver_tolerance"):
         assert key in attrs, key
@@ -343,29 +343,6 @@ def test_provenance_ties_a_saved_result_to_its_inputs(
     assert loaded.provenance == {k: v for k, v in result.provenance.items() if v is not None}
     assert loaded.iterations == result.iterations > 0
     assert loaded.relative_residual == result.relative_residual
-
-
-@pytest.mark.realmesh
-def test_a_file_without_provenance_still_loads(
-    patch_subject, d70_coil, patch_placement, tmp_path
-):
-    """A file that carries no provenance attributes stays readable, reporting None."""
-    path = tmp_path / "old.h5"
-    patch_subject.simulate(d70_coil, patch_placement).save(path)
-    with h5py.File(path, "a") as h5f:
-        for key in list(h5f.attrs):
-            if key not in (
-                "format_version",
-                "recovery",
-                "coil_name",
-                "didt",
-            ):
-                del h5f.attrs[key]
-
-    loaded = FieldResult.load(path)
-    assert loaded.provenance is None
-    assert loaded.iterations is None and loaded.relative_residual is None
-    assert loaded.coil_name and loaded.summary["peak_magnE"] > 0.0
 
 
 def test_field_result_with_a_missing_group_is_reported_as_corrupt(tmp_path):
@@ -384,5 +361,5 @@ def test_field_result_whose_arrays_disagree_is_reported_as_corrupt(tmp_path):
         data = f["vols"][:-1]
         del f["vols"]
         f["vols"] = data
-    with pytest.raises(ValueError, match="dataset lengths differ"):
+    with pytest.raises(ValueError, match="datasets differ in length"):
         FieldResult.load(path)

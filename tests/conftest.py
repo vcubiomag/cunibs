@@ -421,9 +421,9 @@ def patch_mesh_path(tmp_path_factory) -> Path:
 
 @pytest.fixture(scope="session")
 def patch_mesh(patch_mesh_path) -> HeadMesh:
-    from cunibs.mesh import load_mesh
+    from cunibs.mesh import HeadMesh
 
-    return load_mesh(patch_mesh_path)
+    return HeadMesh.load(patch_mesh_path)
 
 
 @pytest.fixture(scope="session")

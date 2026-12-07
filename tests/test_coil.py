@@ -2,12 +2,11 @@ from __future__ import annotations
 
 import dataclasses
 
-import h5py
 import numpy as np
 import pytest
 
-from cunibs._common import plain
-from cunibs.coil import Coil, bundled_coils, encode_ccd
+from cunibs._files import plain
+from cunibs.coil import Coil, bundled_coils
 
 BUNDLED = sorted(bundled_coils().items())
 
@@ -20,14 +19,16 @@ _CCD = """\
 """
 
 
-def test_encode_ccd_roundtrips_to_coil(tmp_path):
+def test_a_ccd_coil_saves_to_a_file_that_loads_back(tmp_path):
     ccd = tmp_path / "synth.ccd"
     ccd.write_text(_CCD)
     h5 = tmp_path / "synth.h5"
-    encode_ccd(ccd, h5)
+    Coil.load(ccd).save(h5)
 
     c = Coil.load(h5)
     assert c.name == "Synth"
+    assert c.metadata == Coil.load(ccd).metadata and c.metadata["brand"] == "Test"
+    assert c.casing_m is None
     # The header is A/us; the field is A/s. The raw string survives in metadata.
     assert c.didt_max == 100.0e6
     assert c.metadata is not None and c.metadata["dIdtmax"] == "100.0"
@@ -87,12 +88,10 @@ def test_coil_is_frozen():
         c.name = "other"  # ty:ignore[invalid-assignment]
 
 
-def test_encode_ccd_keeps_every_dipole_without_a_comment_line(tmp_path):
+def test_load_keeps_every_dipole_of_a_ccd_without_a_comment_line(tmp_path):
     ccd = tmp_path / "synth.ccd"
     ccd.write_text("".join(line for line in _CCD.splitlines(True) if "x y z" not in line))
-    h5 = tmp_path / "synth.h5"
-    encode_ccd(ccd, h5)
-    assert Coil.load(h5).n_dipoles == 2
+    assert Coil.load(ccd).n_dipoles == 2
 
 
 def test_load_reads_a_ccd_with_a_comment_where_the_count_would_be(tmp_path):
@@ -115,34 +114,34 @@ def test_load_rejects_more_dipoles_than_the_ccd_declares(tmp_path):
         Coil.load(ccd)
 
 
-def test_encode_ccd_rejects_a_dipole_count_the_file_does_not_hold(tmp_path):
+def test_load_rejects_a_dipole_count_the_ccd_does_not_hold(tmp_path):
     ccd = tmp_path / "synth.ccd"
     ccd.write_text(_CCD.replace("\n2\n", "\n3\n", 1))
     with pytest.raises(ValueError, match="header says 3 dipoles, found 2"):
-        encode_ccd(ccd, tmp_path / "synth.h5")
+        Coil.load(ccd)
 
 
-def test_encode_ccd_preserves_metadata(tmp_path):
-    ccd = tmp_path / "synth.ccd"
-    ccd.write_text(_CCD)
-    h5 = tmp_path / "synth.h5"
-    encode_ccd(ccd, h5)
-    with h5py.File(h5, "r") as f:
-        attrs = dict(f["dipoles"].attrs)
-        assert f["dipoles"].shape == (2, 6)
-    assert int(attrs["num_elements"]) == 2
-    assert plain(attrs["brand"]) == "Test"
-    assert Coil.load(h5).metadata["brand"] == "Test"
+@pytest.mark.parametrize("name", ["MagStim_D70", "MagVenture_C-B70"])
+def test_a_bundled_coil_round_trips_through_save(tmp_path, name):
+    coil = Coil.load(name)
+    coil.save(tmp_path / "coil.h5")
+    loaded = Coil.load(tmp_path / "coil.h5")
+    assert (loaded.name, loaded.didt_max, loaded.metadata) == (
+        coil.name,
+        coil.didt_max,
+        coil.metadata,
+    )
+    for attr in ("positions_m", "moments", "casing_m", "_equivalent"):
+        np.testing.assert_array_equal(getattr(loaded, attr), getattr(coil, attr), err_msg=attr)
 
 
-def test_coil_load_without_didtmax(tmp_path):
-    """A file with no dIdtmax/coilname falls back to None and the file stem."""
-    h5 = tmp_path / "Nameless.h5"
-    with h5py.File(h5, "w") as f:
-        f.create_dataset("dipoles", data=np.zeros((3, 6)))
-    c = Coil.load(h5)
-    assert c.didt_max is None
-    assert c.name == "Nameless"
+def test_a_coil_of_dipoles_alone_round_trips_through_save(tmp_path):
+    coil = Coil(np.zeros((3, 3)), np.ones((3, 3)), name="bare")
+    coil.save(tmp_path / "bare.h5")
+    loaded = Coil.load(tmp_path / "bare.h5")
+    assert loaded.name == "bare" and loaded.didt_max is None and loaded.metadata == {}
+    assert loaded.casing_m is None and loaded._equivalent is None
+    np.testing.assert_array_equal(loaded.moments, coil.moments)
 
 
 @pytest.mark.parametrize(
@@ -164,17 +163,6 @@ def test_load_takes_a_bundled_name():
     by_path = Coil.load(bundled_coils()["MagStim_D70"])
     np.testing.assert_array_equal(by_name.positions_m, by_path.positions_m)
     assert by_name.name == by_path.name
-
-
-def test_load_reads_a_ccd_as_its_encoding_would(tmp_path):
-    ccd = tmp_path / "synth.ccd"
-    ccd.write_text(_CCD)
-    h5 = tmp_path / "synth.h5"
-    encode_ccd(ccd, h5)
-    direct, encoded = Coil.load(ccd), Coil.load(h5)
-    np.testing.assert_array_equal(direct.moments, encoded.moments)
-    assert direct.didt_max == encoded.didt_max
-    assert direct.name == encoded.name == "Synth"
 
 
 def test_load_names_the_bundled_models_when_nothing_matches():
@@ -211,12 +199,10 @@ def test_coil_takes_any_array_like_as_float64():
     assert c.n_dipoles == 1
 
 
-def test_load_rejects_an_hdf5_file_with_no_dipoles(tmp_path):
-    path = tmp_path / "other.h5"
-    with h5py.File(path, "w") as f:
-        f["x"] = 1
-    with pytest.raises(ValueError, match="no dipoles dataset"):
-        Coil.load(path)
+def test_load_rejects_a_file_of_another_kind(tmp_path, cube_mesh):
+    cube_mesh.save(tmp_path / "mesh.h5")
+    with pytest.raises(ValueError, match="not a cuNIBS coil file"):
+        Coil.load(tmp_path / "mesh.h5")
 
 
 def test_load_finds_a_bundled_name_despite_a_directory_called_that(tmp_path, monkeypatch):
@@ -231,16 +217,8 @@ def test_coils_compare_by_identity_and_hash():
     assert len({a, b, a}) == 2
 
 
-def test_coil_load_rejects_malformed_dipoles(tmp_path):
-    path = tmp_path / "bad.h5"
-    with h5py.File(path, "w") as f:
-        f["dipoles"] = np.zeros(6)
-    with pytest.raises(ValueError, match=r"must be \(n, 6\)"):
-        Coil.load(path)
-
-
-def test_encode_ccd_rejects_rows_that_are_not_six_columns(tmp_path):
+def test_load_rejects_ccd_rows_that_are_not_six_columns(tmp_path):
     ccd = tmp_path / "short.ccd"
     ccd.write_text("# name=Bad\n1\n0.0 0.0 0.0 1.0 0.0\n")
     with pytest.raises(ValueError, match="6 columns"):
-        encode_ccd(ccd, tmp_path / "short.h5")
+        Coil.load(ccd)

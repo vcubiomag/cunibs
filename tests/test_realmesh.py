@@ -18,7 +18,7 @@ import pytest
 
 from cunibs import Subject
 from cunibs.fem.assembly import TISSUE_CONDUCTIVITY
-from cunibs.mesh import VOLUME_KEY_TO_LABEL, load_mesh
+from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh
 
 pytestmark = pytest.mark.gpu
 
@@ -293,7 +293,7 @@ def test_patch_uq_multi_tissue(patch_subject, patch_placement, d70_coil):
 @pytest.mark.reference
 def test_full_mesh_load_counts(reference_mesh_path):
     """The full head model parses to the documented element counts and tag histogram."""
-    mesh = load_mesh(reference_mesh_path)
+    mesh = HeadMesh.load(reference_mesh_path)
     assert mesh.n_nodes == FULL_NODES
     assert mesh.tet_nodes.shape[0] == FULL_TETS
     assert mesh.skin_tris.shape[0] == FULL_SKIN_TRIS
@@ -312,7 +312,7 @@ def test_full_mesh_forward(cp, fresh_subject, reference_mesh_path, d70_coil):
     """
     from cunibs.placement import scalp_normal_poses
 
-    mesh = load_mesh(reference_mesh_path)
+    mesh = HeadMesh.load(reference_mesh_path)
     subj = fresh_subject(mesh)
     free, total = cp.cuda.runtime.memGetInfo()
     device_before = total - free
@@ -372,7 +372,7 @@ def test_free_cycles_return_their_device_memory(
 @pytest.mark.slow
 def test_context_held_across_free_is_released_when_dropped(cp, reference_mesh_path):
     """A pool dropped with a held context's blocks in use strands a chunk per cycle, at this size."""
-    mesh = load_mesh(reference_mesh_path)
+    mesh = HeadMesh.load(reference_mesh_path)
 
     def cycle():
         subj = Subject(mesh)

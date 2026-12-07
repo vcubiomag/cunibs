@@ -25,10 +25,10 @@ FILENAME = "cross_hardware.npz"
 def _save(ctx: _run.Context) -> None:
     import cupy as cp
 
-    from cunibs import Coil, Subject, load_mesh
+    from cunibs import Coil, HeadMesh, Subject
 
     path = ctx.data.mesh(ctx.data.reference_subject)
-    mesh = load_mesh(path)
+    mesh = HeadMesh.load(path)
     subject = Subject(mesh)
     placements = _data.placements(subject, path)
     results = list(

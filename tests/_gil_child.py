@@ -12,11 +12,11 @@ import cupy as cp
 import numpy as np
 
 from cunibs import Subject
-from cunibs.mesh import load_mesh
+from cunibs.mesh import HeadMesh
 
 
 def main() -> None:
-    subject = Subject(load_mesh(Path(sys.argv[1])))
+    subject = Subject(HeadMesh.load(Path(sys.argv[1])))
     solver = subject.context.solver
     n = int(solver.idx.shape[0])
     b = cp.asarray(np.random.default_rng(0).standard_normal((n, 8)))

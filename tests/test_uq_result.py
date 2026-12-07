@@ -13,7 +13,7 @@ import h5py
 import numpy as np
 import pytest
 
-from cunibs import Placement, metrics, uq
+from cunibs import CoilPose, Placement, metrics, uq
 from cunibs.uq import ConductivityUQResult
 
 
@@ -40,6 +40,7 @@ def _result(sigma, outputs=None, config=None, gray_matter=True) -> ConductivityU
         tet_tags=tags,
         barycenters_mm=bary,
         placement=Placement([1, 2, 3], 45.0),
+        pose=CoilPose(np.eye(4)),
         coil_name="synthetic",
         didt=1e6,
         percentile_samples={"p99.9": rng.random(n) + 1.0} if gray_matter else {},
@@ -243,24 +244,13 @@ def test_a_result_round_trips_with_its_config(tmp_path):
     r.save(tmp_path / "uq.h5")
     loaded = ConductivityUQResult.load(tmp_path / "uq.h5")
     assert loaded.config == config
-    assert set(loaded.roi_samples) == {"m1/hand", "dlpfc"}
+    assert list(loaded.roi_samples) == ["m1/hand", "dlpfc"]
     np.testing.assert_array_equal(loaded.roi_samples["m1/hand"], samples)
     np.testing.assert_array_equal(
         loaded.percentile_samples["p99.9"], r.percentile_samples["p99.9"]
     )
     np.testing.assert_array_equal(loaded.center_of_gravity_samples, r.center_of_gravity_samples)
     assert loaded.mean_field["peak_magnE"] == r.mean_field["peak_magnE"]
-
-
-@pytest.mark.gpu
-def test_a_file_holding_a_saltelli_design_is_refused(tmp_path):
-    config = uq.ConductivityUQConfig(n_samples=8)
-    r = _result(config.draw([1, 2]).sigma, config=config)
-    r.save(tmp_path / "uq.h5")
-    with h5py.File(tmp_path / "uq.h5", "r+") as f:
-        f["config"].attrs["design"] = "saltelli"
-    with pytest.raises(ValueError, match="Saltelli"):
-        ConductivityUQResult.load(tmp_path / "uq.h5")
 
 
 def test_a_result_from_supplied_draws_round_trips_without_a_config(tmp_path):
@@ -271,11 +261,16 @@ def test_a_result_from_supplied_draws_round_trips_without_a_config(tmp_path):
     assert loaded.focality_samples is None and loaded.percentile_samples == {}
 
 
-@pytest.mark.parametrize("name", ["/abs", "a/", ".", "a//b", "", "focality", "p99.9", "p50"])
-def test_an_roi_name_a_file_would_move_or_that_shadows_an_output_is_rejected(tmp_path, name):
-    r = _result(_uniform_draws(8, 2), {name: np.arange(8.0)})
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", ["focality", "center_of_gravity", "p99.9", "p50"])
+def test_an_roi_name_that_shadows_an_output_is_rejected(
+    two_tissue_subject, synthetic_coil, name
+):
+    roi = two_tissue_subject.roi([50.0, 50.0, 80.0], radius_mm=30.0, region="all")
     with pytest.raises(ValueError, match="ROI name"):
-        r.save(tmp_path / "uq.h5")
+        two_tissue_subject.simulate_conductivity_uq(
+            synthetic_coil, CoilPose(np.eye(4)), record_rois={name: roi}
+        )
 
 
 def test_a_result_with_short_per_draw_samples_is_reported_as_corrupt(tmp_path):
@@ -285,5 +280,5 @@ def test_a_result_with_short_per_draw_samples_is_reported_as_corrupt(tmp_path):
         data = f["focality_samples"][:-1]
         del f["focality_samples"]
         f["focality_samples"] = data
-    with pytest.raises(ValueError, match=r"corrupt|8 draws"):
+    with pytest.raises(ValueError, match="8 draws"):
         ConductivityUQResult.load(tmp_path / "uq.h5")
