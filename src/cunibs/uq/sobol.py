@@ -222,7 +222,9 @@ def fit_sobol(
         m = n_terms(p, int(d))
         at = np.flatnonzero(varies & (degree == d))
         for b, draw in enumerate(rows):
-            coef = np.linalg.lstsq(psi[draw, :m], y[np.ix_(draw, at)], rcond=None)[0]
+            # A resample is the fit with each draw weighted by how often it was taken.
+            weighted = psi[:, :m] * np.bincount(draw, minlength=n)[:, None]
+            coef = np.linalg.solve(weighted.T @ psi[:, :m], weighted.T @ y[:, at])
             first_b[b][:, at], total_b[b][:, at] = _shares(coef, orders[:m])
     return SobolFit(tags, degree, first, total, r2, first_b, total_b)
 
