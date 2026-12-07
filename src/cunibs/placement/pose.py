@@ -41,15 +41,17 @@ class CoilPose:
     A pose from :meth:`~cunibs.Subject.place`, :meth:`~cunibs.Subject.seat` or
     :meth:`~cunibs.Subject.target` also records its exact casing-to-scalp ``clearance_mm``, its
     ``tilt_deg`` from the scalp normal it was pressed along, and the ``site`` it was placed at.
-    Each is ``None`` on a pose built from a matrix. The clearance is that of the coil the pose was
-    placed for, and :meth:`~cunibs.Subject.simulate` checks the pose again for any other coil.
+    Each is ``None`` on a pose built from a matrix. The clearance is that of the coil and the head
+    the pose was placed for, and :meth:`~cunibs.Subject.simulate` checks the pose again for any
+    other coil or subject, and for a copy of the pose.
     """
 
     matrix: npt.NDArray[np.float64]
     clearance_mm: float | None
     tilt_deg: float | None
     site: Placement | None
-    _coil: weakref.ref[Coil] | None
+    # The coil and the head the clearance was measured for.
+    _certified: tuple[weakref.ref[Coil], weakref.ref[SolverContext]] | None
 
     def __init__(self, matrix_mm: npt.ArrayLike) -> None:
         m = np.array(matrix_mm, dtype=np.float64)
@@ -70,27 +72,40 @@ class CoilPose:
         object.__setattr__(self, "clearance_mm", None)
         object.__setattr__(self, "tilt_deg", None)
         object.__setattr__(self, "site", None)
-        object.__setattr__(self, "_coil", None)
+        object.__setattr__(self, "_certified", None)
 
     @classmethod
     def _placed(
         cls,
         matrix_mm: npt.ArrayLike,
-        clearance_mm: float,
+        clearance_mm: float | None,
         tilt_deg: float | None = None,
         site: Placement | None = None,
-        coil: Coil | None = None,
+        certified: tuple[Coil, SolverContext] | None = None,
     ) -> CoilPose:
         pose = cls(matrix_mm)
-        object.__setattr__(pose, "clearance_mm", float(clearance_mm))
+        object.__setattr__(
+            pose, "clearance_mm", None if clearance_mm is None else float(clearance_mm)
+        )
         object.__setattr__(pose, "tilt_deg", None if tilt_deg is None else float(tilt_deg))
         object.__setattr__(pose, "site", site)
-        object.__setattr__(pose, "_coil", None if coil is None else weakref.ref(coil))
+        if certified is not None:
+            coil, ctx = certified
+            object.__setattr__(pose, "_certified", (weakref.ref(coil), weakref.ref(ctx)))
         return pose
 
-    def _placed_for(self, coil: Coil) -> bool:
-        """Whether the pose's clearance was measured for ``coil``'s casing."""
-        return self._coil is not None and self._coil() is coil
+    def _placed_for(self, coil: Coil, ctx: SolverContext) -> bool:
+        """Whether the pose's clearance was measured for ``coil``'s casing on ``ctx``'s head."""
+        return (
+            self._certified is not None
+            and self._certified[0]() is coil
+            and self._certified[1]() is ctx
+        )
+
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
+        # The certificate names live objects, so a copy, or a pose sent to another process, is
+        # checked again.
+        return CoilPose._placed, (self.matrix, self.clearance_mm, self.tilt_deg, self.site)
 
     @property
     def center_mm(self) -> npt.NDArray[np.float64]:

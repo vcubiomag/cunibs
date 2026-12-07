@@ -287,7 +287,7 @@ def place_sites(
                 float(clear[j]),
                 math.degrees(math.hypot(*host[i, :2])),
                 sites[i],
-                coil=coil,
+                (coil, ctx),
             )
     out_rests = [
         SiteRest(

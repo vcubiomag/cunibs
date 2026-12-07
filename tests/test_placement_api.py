@@ -278,6 +278,68 @@ def test_simulate_checks_given_poses_and_trusts_placed_ones(cube_subject, synthe
 
 
 @pytest.mark.gpu
+def test_a_placed_pose_is_trusted_only_on_the_head_it_was_placed_on(
+    cube_subject, cube_mesh, synthetic_coil
+):
+    """The same matrix can clear one head and enter another."""
+    from cunibs import HeadMesh, Subject
+
+    placed = cube_subject.place(synthetic_coil, Placement([50.0, 50.0, 100.0], 180.0))
+    taller = HeadMesh(
+        cube_mesh.nodes_mm * [1.0, 1.0, 1.2],
+        cube_mesh.tet_nodes,
+        cube_mesh.tet_tags,
+        cube_mesh.surf_tris,
+        cube_mesh.surf_tags,
+    )
+    with Subject(taller) as other, pytest.warns(CoilIntersectsHeadWarning):
+        other.simulate(synthetic_coil, placed)
+
+
+@pytest.mark.gpu
+def test_a_placed_pose_and_its_result_survive_pickling(cube_subject, synthetic_coil):
+    """A worker process has to be able to hand back what it simulated."""
+    import copy
+    import pickle
+
+    site = Placement([50.0, 50.0, 100.0], 180.0)
+    result = cube_subject.simulate(synthetic_coil, site)
+    unpickled = pickle.loads(pickle.dumps(result))  # noqa: S301
+    for restored in (unpickled.pose, copy.deepcopy(result.pose)):
+        assert restored == result.pose
+        assert (restored.clearance_mm, restored.tilt_deg, restored.site) == (
+            result.pose.clearance_mm,
+            result.pose.tilt_deg,
+            site,
+        )
+        assert not restored.matrix.flags.writeable
+        # The certificate stays with the original, so the copy is checked again.
+        assert not restored._placed_for(synthetic_coil, cube_subject.context)
+    assert result.pose._placed_for(synthetic_coil, cube_subject.context)
+
+
+@pytest.mark.gpu
+def test_a_mesh_without_a_scalp_solves_a_given_pose(cube_mesh, synthetic_coil, cube_pose):
+    """Only placing a coil needs a scalp; a pose given as a matrix has nothing to rest on."""
+    from cunibs import HeadMesh, Subject
+
+    bare = HeadMesh(
+        cube_mesh.nodes_mm,
+        cube_mesh.tet_nodes,
+        cube_mesh.tet_tags,
+        np.zeros((0, 3), dtype=np.int32),
+        np.zeros(0, dtype=np.int32),
+    )
+    pose = cube_pose([50.0, 50.0, 100.0], [50.0, 100.0, 100.0])
+    with Subject(bare) as subject:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert subject.simulate(synthetic_coil, pose).peak_magnE() > 0.0
+        with pytest.raises(ValueError, match="no scalp surface"):
+            subject.clearance(synthetic_coil, pose)
+
+
+@pytest.mark.gpu
 @pytest.mark.reference
 def test_reference_head_places_at_its_cap(reference_mesh_path):
     """The head's own cap places C3, a 45 degree handle points back and left, and the rests of a

@@ -71,7 +71,10 @@ def target_coil(
     )
     a, b = (float(x) for x in result.params[3:5])
     pose = CoilPose._placed(
-        result.pose, result.clearance_mm, math.degrees(math.hypot(a, b)), coil=coil
+        result.pose,
+        result.clearance_mm,
+        math.degrees(math.hypot(a, b)),
+        certified=(coil, subject.context),
     )
     return TargetedPlacement(
         pose=pose,

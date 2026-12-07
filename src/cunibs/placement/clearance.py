@@ -116,14 +116,16 @@ def seat_poses(
     )
     certified = cp.asnumpy(certified)
     return [
-        CoilPose._placed(certified[i], float(clear[i]), coil=coil) for i in range(len(poses))
+        CoilPose._placed(certified[i], float(clear[i]), certified=(coil, ctx))
+        for i in range(len(poses))
     ]
 
 
 def warn_if_intersecting(ctx: SolverContext, coil: Coil, poses: Sequence[CoilPose]) -> None:
     """Warn once if any pose not placed for this coil puts its casing on or in the scalp."""
-    unchecked = [i for i, p in enumerate(poses) if not p._placed_for(coil)]
-    if not unchecked:
+    unchecked = [i for i, p in enumerate(poses) if not p._placed_for(coil, ctx)]
+    # A mesh without a scalp has nothing for a coil to enter.
+    if not unchecked or ctx.skin_verts.shape[0] == 0:
         return
     clear = pose_clearances(ctx, coil, np.stack([poses[i].matrix for i in unchecked]))
     bad = np.flatnonzero(clear < TOUCH_MM)

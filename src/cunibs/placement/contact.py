@@ -568,6 +568,8 @@ class ScalpBins:
 @weak_cache
 def scalp_bins(ctx: SolverContext) -> ScalpBins:
     verts = ctx.skin_verts
+    if verts.shape[0] == 0:
+        raise ValueError("The mesh has no scalp surface, so a coil has no clearance from it.")
     origin = cp.asnumpy(verts.reshape(-1, 3).min(0)) - _BIN_MM
     rel = verts - cp.asarray(origin)
     top = cp.asnumpy(rel.reshape(-1, 3).max(0))
