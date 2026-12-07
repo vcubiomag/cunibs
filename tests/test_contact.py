@@ -16,33 +16,62 @@ CLEARANCE_MM = 4.0
 OFF_SCALP = 8
 
 
+def _tri_dists(p: np.ndarray, tri: np.ndarray) -> np.ndarray:
+    """The distance from each point ``(N, 3)`` to each triangle ``(T, 3, 3)``: ``(N, T)``."""
+    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+    q = p[:, None, :]
+
+    def seg(x, y):
+        e = y - x
+        t = np.clip(((q - x) * e).sum(-1) / (e * e).sum(-1), 0.0, 1.0)
+        return np.linalg.norm(q - (x + t[..., None] * e), axis=-1)
+
+    ab, ac = b - a, c - a
+    n = np.cross(ab, ac)
+    nn = (n * n).sum(-1)
+    ap = q - a
+    v = ((ac * ac).sum(-1) * (ab * ap).sum(-1) - (ab * ac).sum(-1) * (ac * ap).sum(-1)) / nn
+    w = ((ab * ab).sum(-1) * (ac * ap).sum(-1) - (ab * ac).sum(-1) * (ab * ap).sum(-1)) / nn
+    inside = (v >= 0) & (w >= 0) & (v + w <= 1)
+    face = np.where(inside, np.abs((ap * n).sum(-1)) / np.sqrt(nn), np.inf)
+    return np.minimum(face, np.minimum(seg(a, b), np.minimum(seg(b, c), seg(c, a))))
+
+
 def _point_tri_dist(p: np.ndarray, tri: np.ndarray, reach: float = 10.0) -> np.ndarray:
     """Least distance from each point ``(N, 3)`` to the triangles ``(T, 3, 3)`` within ``reach``
     of the points' bounding box (farther ones cannot be the nearest for a distance under it)."""
     lo, hi = p.min(0) - reach, p.max(0) + reach
     tri = tri[((tri.max(1) >= lo) & (tri.min(1) <= hi)).all(1)]
-    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-    out = np.full(len(p), np.inf)
+    return np.concatenate([_tri_dists(p[s : s + 64], tri).min(1) for s in range(0, len(p), 64)])
 
-    def seg(q, x, y):
-        e = y - x
-        t = np.clip(((q - x) * e).sum(-1) / (e * e).sum(-1), 0.0, 1.0)
-        return np.linalg.norm(q - (x + t[..., None] * e), axis=-1)
 
-    for s in range(0, len(p), 64):
-        q = p[s : s + 64, None, :]
+@pytest.mark.gpu
+def test_press_frames_average_the_scalp_disc_and_ignore_their_batch(cp, sphere):
+    """A press axis is the area-weighted normal of the scalp triangles whose closest point lies
+    within the disc about the site's scalp point, whatever else is in the call."""
+    from cunibs.placement.contact import NORMAL_RADIUS_MM, press_frames
 
-        ab, ac = b - a, c - a
-        n = np.cross(ab, ac)
-        nn = (n * n).sum(-1)
-        ap = q - a
-        v = ((ac * ac).sum(-1) * (ab * ap).sum(-1) - (ab * ac).sum(-1) * (ac * ap).sum(-1)) / nn
-        w = ((ab * ab).sum(-1) * (ac * ap).sum(-1) - (ab * ac).sum(-1) * (ab * ap).sum(-1)) / nn
-        inside = (v >= 0) & (w >= 0) & (v + w <= 1)
-        face = np.where(inside, np.abs((ap * n).sum(-1)) / np.sqrt(nn), np.inf)
-        d = np.minimum(face, np.minimum(seg(q, a, b), np.minimum(seg(q, b, c), seg(q, c, a))))
-        out[s : s + 64] = d.min(1)
-    return out
+    rng = np.random.default_rng(0)
+    out = rng.standard_normal((5, 3))
+    out /= np.linalg.norm(out, axis=1, keepdims=True)
+    points = out * (R_MM + rng.uniform(-3.0, 8.0, (5, 1)))
+    frames = press_frames(sphere, points)
+
+    tri = cp.asnumpy(sphere.skin_verts)
+    weighted = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    for point, frame in zip(points, frames, strict=True):
+        from_point = _tri_dists(point[None], tri)[0]
+        assert np.linalg.norm(point - frame.origin) == pytest.approx(from_point.min(), abs=1e-9)
+        from_origin = _tri_dists(frame.origin[None], tri)[0]
+        assert from_origin.min() < 1e-9
+        # Every triangle of a 20 mm disc on this sphere faces the way the one under the site does.
+        n0 = weighted[from_origin <= NORMAL_RADIUS_MM].sum(axis=0)
+        np.testing.assert_allclose(frame.n0, n0 / np.linalg.norm(n0), atol=1e-12)
+        assert abs(frame.n0 @ frame.t1) < 1e-12
+
+    alone = press_frames(sphere, points[2])[0]
+    for name in ("origin", "n0", "t1", "t2"):
+        np.testing.assert_array_equal(getattr(alone, name), getattr(frames[2], name))
 
 
 def test_min_push_is_the_shortest_clearing_translation():

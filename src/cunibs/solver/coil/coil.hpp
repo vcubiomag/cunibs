@@ -25,6 +25,14 @@ void launch_place(const double* centers, const double* handles, const double* di
                   const double* verts, const double* tnorm, double* out, int* degenerate,
                   int n_pl, int n_tri, cudaStream_t stream);
 
+// out (n_points, 3): for each point, the sum of the area-weighted normals of the scalp triangles
+// that have a positive component along the point's `facing` direction and whose closest point to
+// it lies within `radius`. verts is (n_tri, 3, 3) and tnorm (n_tri, 3). A point's sum does not
+// depend on the others in the call.
+void launch_disc_normals(const double* points, const double* facing, const double* verts,
+                         const double* tnorm, double radius, double* out, int n_points, int n_tri,
+                         cudaStream_t stream);
+
 // A lattice across the press axis in the map frame, in mm: node (i, j) sits at
 // (x0 + i step, y0 + j step), and arrays over it are (nx, ny) row-major.
 struct ContactMapGeom {

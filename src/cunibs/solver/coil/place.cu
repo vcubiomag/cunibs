@@ -13,8 +13,8 @@
 #include <stdexcept>
 
 // Batched coil placement: for each target centre, find the closest point on the scalp surface
-// (closest-point-on-triangle over all skin triangles, Ericson), then build the coil-to-head
-// frame. All double precision.
+// (closest-point-on-triangle over all skin triangles), then build the coil-to-head frame. All
+// double precision.
 //
 // The scan runs as a block per (placement, triangle chunk) and the frame as a thread per
 // placement. Selection is a min over the total order (distance^2, triangle index), so the
@@ -52,63 +52,9 @@ struct Scalp {
     TriVertView<const double> verts;
     Vec3View<const double> normals;
 
-    // Closest point q on triangle j to p; returns squared distance. Full Ericson ordering: vertex
-    // A, vertex B, edge AB, vertex C, edge AC, edge BC, interior.
+    // The squared distance from p to triangle j and the closest point q on it.
     __device__ double closest(const double* p, int j, double* q) const {
-        const double* a = &verts(j, 0, 0);
-        const double* b = &verts(j, 1, 0);
-        const double* c = &verts(j, 2, 0);
-        double ab[3], ac[3], ap[3];
-        for (int i = 0; i < 3; ++i) {
-            ab[i] = b[i] - a[i];
-            ac[i] = c[i] - a[i];
-            ap[i] = p[i] - a[i];
-        }
-        const double d1 = dot3(ab, ap), d2 = dot3(ac, ap);
-        bool done = false;
-        if (d1 <= 0.0 && d2 <= 0.0) {
-            for (int i = 0; i < 3; ++i) q[i] = a[i];
-            done = true;
-        }
-        double bp[3];
-        for (int i = 0; i < 3; ++i) bp[i] = p[i] - b[i];
-        const double d3 = dot3(ab, bp), d4 = dot3(ac, bp);
-        if (!done && d3 >= 0.0 && d4 <= d3) {
-            for (int i = 0; i < 3; ++i) q[i] = b[i];
-            done = true;
-        }
-        const double vc = d1 * d4 - d3 * d2;
-        if (!done && vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
-            double t = d1 / (d1 - d3);
-            for (int i = 0; i < 3; ++i) q[i] = a[i] + t * ab[i];
-            done = true;
-        }
-        double cp[3];
-        for (int i = 0; i < 3; ++i) cp[i] = p[i] - c[i];
-        const double d5 = dot3(ab, cp), d6 = dot3(ac, cp);
-        if (!done && d6 >= 0.0 && d5 <= d6) {
-            for (int i = 0; i < 3; ++i) q[i] = c[i];
-            done = true;
-        }
-        const double vb = d5 * d2 - d1 * d6;
-        if (!done && vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
-            double t = d2 / (d2 - d6);
-            for (int i = 0; i < 3; ++i) q[i] = a[i] + t * ac[i];
-            done = true;
-        }
-        const double va = d3 * d6 - d5 * d4;
-        if (!done && va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
-            double t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-            for (int i = 0; i < 3; ++i) q[i] = b[i] + t * (c[i] - b[i]);
-            done = true;
-        }
-        if (!done) {
-            double denom = 1.0 / (va + vb + vc);
-            double v = vb * denom, w = vc * denom;
-            for (int i = 0; i < 3; ++i) q[i] = a[i] + v * ab[i] + w * ac[i];
-        }
-        double dx = q[0] - p[0], dy = q[1] - p[1], dz = q[2] - p[2];
-        return dx * dx + dy * dy + dz * dz;
+        return closest_on_tri(p, &verts(j, 0, 0), &verts(j, 1, 0), &verts(j, 2, 0), q);
     }
 };
 
@@ -227,7 +173,76 @@ __global__ void place_frame_kernel(const double* __restrict__ centers,
     o(p, 3, 3) = 1.0;
 }
 
+// One block per (point, slice of kBlock triangles), a triangle a thread: the area-weighted normals
+// of the slice's triangles that face along the point's direction and come within the radius of
+// it, summed in a fixed order. The closest point, not the centroid, decides, so a mesh coarser
+// than the disc still has the triangle under the point in it.
+__global__ void __launch_bounds__(kBlock)
+    disc_slice_kernel(const double* __restrict__ points, const double* __restrict__ facing,
+                      Scalp scalp, double r2, double* __restrict__ part, int n_tri,
+                      int n_slices) {
+    __shared__ double sh[kBlock];
+    const int p = blockIdx.x;
+    const int j = static_cast<int>(blockIdx.y) * kBlock + threadIdx.x;
+    const auto pts = unsized<Vec3View<const double>>(points);
+    const auto dir = unsized<Vec3View<const double>>(facing);
+    double w[3] = {};
+    if (j < n_tri && dot3(&scalp.normals(j, 0), &dir(p, 0)) > 0.0) {
+        double q[3];
+        if (scalp.closest(&pts(p, 0), j, q) <= r2) {
+            const double* a = &scalp.verts(j, 0, 0);
+            const double* b = &scalp.verts(j, 1, 0);
+            const double* c = &scalp.verts(j, 2, 0);
+            const double ab[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            const double ac[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+            double n[3];
+            cross3(ab, ac, n);
+            const double area2 = sqrt(dot3(n, n));
+            for (int d = 0; d < 3; ++d) w[d] = scalp.normals(j, d) * area2;
+        }
+    }
+    double* out = part + (static_cast<std::int64_t>(p) * n_slices + blockIdx.y) * 3;
+    for (int d = 0; d < 3; ++d) {
+        const double total = block_tree_sum(w[d], sh);
+        if (threadIdx.x == 0) out[d] = total;
+        __syncthreads();
+    }
+}
+
+// One block per point: its slices' sums added in a fixed order.
+__global__ void __launch_bounds__(kBlock)
+    disc_total_kernel(const double* __restrict__ part, double* __restrict__ out, int n_slices) {
+    __shared__ double sh[kBlock];
+    const int p = blockIdx.x;
+    const double* mine = part + static_cast<std::int64_t>(p) * n_slices * 3;
+    double w[3] = {};
+    for (int s = threadIdx.x; s < n_slices; s += kBlock) {
+        for (int d = 0; d < 3; ++d) w[d] += mine[3 * s + d];
+    }
+    for (int d = 0; d < 3; ++d) {
+        const double total = block_tree_sum(w[d], sh);
+        if (threadIdx.x == 0) out[3 * p + d] = total;
+        __syncthreads();
+    }
+}
+
 }  // namespace
+
+void launch_disc_normals(const double* points, const double* facing, const double* verts,
+                         const double* tnorm, double radius, double* out, int n_points, int n_tri,
+                         cudaStream_t stream) {
+    if (n_tri <= 0) throw std::invalid_argument("disc_normals: the scalp has no triangles");
+    if (n_points <= 0) return;
+    // The slices depend on the scalp alone, so a point's sum does not depend on its batch.
+    const int n_slices = cuda::ceil_div(n_tri, kBlock);
+    const Scalp scalp{TriVertView<const double>(verts, n_tri),
+                      Vec3View<const double>(tnorm, n_tri)};
+    const ScratchBuffer<double> part = scratch_alloc<double>(
+        static_cast<std::size_t>(n_points) * n_slices * 3, stream, "disc_normals", "slice sums");
+    disc_slice_kernel<<<dim3(n_points, n_slices), kBlock, 0, stream>>>(
+        points, facing, scalp, radius * radius, part.get(), n_tri, n_slices);
+    disc_total_kernel<<<n_points, kBlock, 0, stream>>>(part.get(), out, n_slices);
+}
 
 void launch_place(const double* centers, const double* handles, const double* dists,
                   const double* verts, const double* tnorm, double* out, int* degenerate,

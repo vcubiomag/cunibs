@@ -1168,46 +1168,15 @@ __device__ float seg_seg_d2(const float3 p1, const float3 q1, const float3 p2, c
     return dot(d, d);
 }
 
-// Squared distance from p to triangle (a, b, c) and the closest point q on it (Ericson 5.1.5).
+// closest_on_tri for corners held as float3.
 __device__ float pt_tri_d2(const float3 p, const float3 a, const float3 b, const float3 c,
                            float3& q) {
-    auto sub = [](float3 x, float3 y) { return make_float3(x.x - y.x, x.y - y.y, x.z - y.z); };
-    auto dot = [](float3 x, float3 y) {
-        return __fmaf_rn(x.z, y.z, __fmaf_rn(x.y, y.y, x.x * y.x));
-    };
-    const float3 ab = sub(b, a), ac = sub(c, a), ap = sub(p, a);
-    const float d1 = dot(ab, ap), d2 = dot(ac, ap);
-    const float3 bp = sub(p, b);
-    const float d3 = dot(ab, bp), d4 = dot(ac, bp);
-    const float3 cp = sub(p, c);
-    const float d5 = dot(ab, cp), d6 = dot(ac, cp);
-    // Keep both products of each difference unfused: fusing one would round only the other.
-    const float vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
-    if (d1 <= 0.0f && d2 <= 0.0f) {
-        q = a;
-    } else if (d3 >= 0.0f && d4 <= d3) {
-        q = b;
-    } else if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
-        const float v = d1 / (d1 - d3);
-        q = make_float3(__fmaf_rn(v, ab.x, a.x), __fmaf_rn(v, ab.y, a.y), __fmaf_rn(v, ab.z, a.z));
-    } else if (d6 >= 0.0f && d5 <= d6) {
-        q = c;
-    } else if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
-        const float w = d2 / (d2 - d6);
-        q = make_float3(__fmaf_rn(w, ac.x, a.x), __fmaf_rn(w, ac.y, a.y), __fmaf_rn(w, ac.z, a.z));
-    } else if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
-        const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        q = make_float3(__fmaf_rn(w, c.x - b.x, b.x), __fmaf_rn(w, c.y - b.y, b.y),
-                        __fmaf_rn(w, c.z - b.z, b.z));
-    } else {
-        const float denom = 1.0f / (va + vb + vc);
-        const float v = vb * denom, w = vc * denom;
-        q = make_float3(__fmaf_rn(ac.x, w, __fmaf_rn(ab.x, v, a.x)),
-                        __fmaf_rn(ac.y, w, __fmaf_rn(ab.y, v, a.y)),
-                        __fmaf_rn(ac.z, w, __fmaf_rn(ab.z, v, a.z)));
-    }
-    const float3 d = sub(p, q);
-    return dot(d, d);
+    const float pv[3] = {p.x, p.y, p.z}, av[3] = {a.x, a.y, a.z};
+    const float bv[3] = {b.x, b.y, b.z}, cv[3] = {c.x, c.y, c.z};
+    float qv[3];
+    const float d2 = closest_on_tri(pv, av, bv, cv, qv);
+    q = make_float3(qv[0], qv[1], qv[2]);
+    return d2;
 }
 
 // Squared distance between triangles s and t, and the closest points cs on s and ct on t: zero

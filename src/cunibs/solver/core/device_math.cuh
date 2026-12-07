@@ -68,8 +68,16 @@ __device__ __forceinline__ float corner_mean(float a, float b, float c, float d)
 // below take plain pointers.
 using Vec3 = cuda::std::array<double, 3>;
 
-__device__ __forceinline__ double dot3(const double* u, const double* v) {
-    return __fma_rn(u[2], v[2], __fma_rn(u[1], v[1], u[0] * v[0]));
+// x y + z rounded once, in either precision. The build turns contraction off, so a fused product
+// is always written out.
+__device__ __forceinline__ float mul_add(float x, float y, float z) { return __fmaf_rn(x, y, z); }
+__device__ __forceinline__ double mul_add(double x, double y, double z) {
+    return __fma_rn(x, y, z);
+}
+
+template <typename T>
+__device__ __forceinline__ T dot3(const T* u, const T* v) {
+    return mul_add(u[2], v[2], mul_add(u[1], v[1], u[0] * v[0]));
 }
 
 // out = u x v. `out` must not alias either input: every component is written before the last is
@@ -81,6 +89,56 @@ __device__ __forceinline__ void cross3(const double* u, const double* v, double*
     out[0] = u[1] * v[2] - u[2] * v[1];
     out[1] = u[2] * v[0] - u[0] * v[2];
     out[2] = u[0] * v[1] - u[1] * v[0];
+}
+
+// Squared distance from p to the triangle (a, b, c) and the closest point q on it (Ericson 5.1.5),
+// trying vertex A, vertex B, edge AB, vertex C, edge AC, edge BC and then the interior.
+template <typename T>
+__device__ __forceinline__ T closest_on_tri(const T* p, const T* a, const T* b, const T* c,
+                                            T* q) {
+    T ab[3], ac[3], ap[3], bp[3], cp[3];
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        ab[i] = b[i] - a[i];
+        ac[i] = c[i] - a[i];
+        ap[i] = p[i] - a[i];
+        bp[i] = p[i] - b[i];
+        cp[i] = p[i] - c[i];
+    }
+    const T d1 = dot3(ab, ap), d2 = dot3(ac, ap);
+    const T d3 = dot3(ab, bp), d4 = dot3(ac, bp);
+    const T d5 = dot3(ab, cp), d6 = dot3(ac, cp);
+    // Both products of each difference round on their own: fusing one would round only the other.
+    const T vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
+    const auto vertex = [&](const T* o) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) q[i] = o[i];
+    };
+    const auto edge = [&](const T* o, const T* e, T w) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) q[i] = mul_add(w, e[i], o[i]);
+    };
+    if (d1 <= T(0) && d2 <= T(0)) {
+        vertex(a);
+    } else if (d3 >= T(0) && d4 <= d3) {
+        vertex(b);
+    } else if (vc <= T(0) && d1 >= T(0) && d3 <= T(0)) {
+        edge(a, ab, d1 / (d1 - d3));
+    } else if (d6 >= T(0) && d5 <= d6) {
+        vertex(c);
+    } else if (vb <= T(0) && d2 >= T(0) && d6 <= T(0)) {
+        edge(a, ac, d2 / (d2 - d6));
+    } else if (va <= T(0) && (d4 - d3) >= T(0) && (d5 - d6) >= T(0)) {
+        const T bc[3] = {c[0] - b[0], c[1] - b[1], c[2] - b[2]};
+        edge(b, bc, (d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    } else {
+        const T denom = T(1) / (va + vb + vc);
+        const T v = vb * denom, w = vc * denom;
+#pragma unroll
+        for (int i = 0; i < 3; ++i) q[i] = mul_add(ac[i], w, mul_add(ab[i], v, a[i]));
+    }
+    const T d[3] = {p[0] - q[0], p[1] - q[1], p[2] - q[2]};
+    return dot3(d, d);
 }
 
 // Per-placement pointers for the block stages, passed by value as a kernel argument.

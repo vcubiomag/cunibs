@@ -1228,6 +1228,22 @@ NB_MODULE(_solver_ext, m) {
         "with degenerate=None.");
 
     m.def(
+        "disc_normals",
+        [](const In<Rows3d>& points, const In<Rows3d>& facing, const In<TriVerts>& verts,
+           const In<Rows3d>& tnorm, double radius, const Rows3d& out, Stream stream) {
+            require(facing.shape(0) == points.shape(0) && out.shape(0) == points.shape(0),
+                    "disc_normals: facing and out must be per point");
+            require(tnorm.shape(0) == verts.shape(0),
+                    "disc_normals: verts and tnorm must be per triangle");
+            launch_disc_normals(points.data(), facing.data(), verts.data(), tnorm.data(), radius,
+                                out.data(), extent(points), extent(verts), stream);
+        },
+        native_call, dev("points"), dev("facing"), dev("verts"), dev("tnorm"), nb::arg("radius"),
+        dev("out"), nb::arg("stream"),
+        "out (P, 3): the area-weighted normals of the scalp triangles facing along each point's "
+        "direction whose closest point to it lies within radius, summed in a fixed order.");
+
+    m.def(
         "contact_map",
         [](const In<Dev<float, -1, 3, 3>>& verts, const In<Rows3f>& normals, float x0, float y0,
            float step, int nx, int ny, float clearance, const u32_1d& bits, const f32_1d& height,
