@@ -776,7 +776,7 @@ void launch_hpr_weights(const double* nodes_m, const int* pptr, const int* pidx,
                               pidx, slot_node, w, status, active, n);
 }
 
-std::size_t hpr_grad_work_floats(int n_nodes, int k) {
+std::size_t hpr_grad_work_size(int n_nodes, int k) {
     return 2 * static_cast<std::size_t>(n_nodes) * k;
 }
 

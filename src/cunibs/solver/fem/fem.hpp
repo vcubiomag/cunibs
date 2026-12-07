@@ -137,9 +137,9 @@ void launch_hpr_weights(const double* nodes_m, const int* pptr, const int* pidx,
 // v_block is row-major (n_nodes, stride) float64; stride is the width of v_block, which exceeds k
 // when the block was padded. Column c's dA/dt at node n starts at
 // dadt_nodes[n * dadt_row + c * dadt_column], so an interleaved (n_nodes, k, 3) block has strides
-// (3k, 3) and one field shared by every column has (3, 0). work holds hpr_grad_work_floats.
+// (3k, 3) and one field shared by every column has (3, 0). work holds hpr_grad_work_size.
 // Only the slots active[0, n) are written, or all n_slots when active is null.
-std::size_t hpr_grad_work_floats(int n_nodes, int k);
+std::size_t hpr_grad_work_size(int n_nodes, int k);
 void launch_hpr_grad(const double* v_block, const float* w, const int* pptr, const int* pidx,
                      const int* slot_node, const float* dadt_nodes, std::int64_t dadt_row,
                      int dadt_column, float* const* e_slots, int n_slots, const int* active,

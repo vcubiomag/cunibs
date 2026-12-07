@@ -825,7 +825,7 @@ NB_MODULE(_solver_ext, m) {
             require(dadt_nodes.shape(0) == n_nodes &&
                         (kd == static_cast<std::size_t>(k) || kd == 1),
                     "hpr_grad: dadt_nodes must be (n_nodes, k or 1, 3)");
-            require(work.shape(0) >= hpr_grad_work_floats(narrow(n_nodes), k),
+            require(work.shape(0) >= hpr_grad_work_size(narrow(n_nodes), k),
                     "hpr_grad: work is smaller than hpr_grad_work_size");
             const auto out = pack<float*>(e_slots, k, n_slots,
                                           "hpr_grad: e_slots must be k (n_slots, 3)");
@@ -843,7 +843,7 @@ NB_MODULE(_solver_ext, m) {
         "(n_nodes, k, 3), or (n_nodes, 1, 3) for one field every placement shares; work holds "
         "hpr_grad_work_size float32s.");
 
-    m.def("hpr_grad_work_size", &hpr_grad_work_floats, nb::arg("n_nodes"), nb::arg("k"),
+    m.def("hpr_grad_work_size", &hpr_grad_work_size, nb::arg("n_nodes"), nb::arg("k"),
           "float32s of work hpr_grad needs.");
 
     m.def(
