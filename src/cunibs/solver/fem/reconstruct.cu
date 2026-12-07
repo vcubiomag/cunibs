@@ -49,79 +49,47 @@ __device__ __forceinline__ float tet_field(const TetGeometry& t, const double (&
     return sqrtf(sq);
 }
 
-// A dA/dt source answers at<K>(e, nodes) with what element e needs, whose (c, out) writes
-// placement c's dA/dt on that element.
-
-// Nodal dA/dt interleaved (n_nodes, K, 3), averaged onto the element one placement at a time.
-// Holding all K placements' corners at once costs more registers than the wider loads save.
-struct NodalDadt {
-    const float* __restrict__ nodes;
-
-    template <int K>
-    struct At {
-        const float* __restrict__ nodes;
-        cuda::std::array<int, 4> tn;
-        __device__ __forceinline__ void operator()(int c, float (&out)[3]) const {
-            const auto v = unsized<WidthView<const float, 3 * K>>(nodes);
-#pragma unroll
-            for (int d = 0; d < 3; ++d) {
-                const int q = 3 * c + d;
-                out[d] = corner_mean(v(tn[0], q), v(tn[1], q), v(tn[2], q), v(tn[3], q));
-            }
-        }
-    };
-
-    template <int K>
-    __device__ __forceinline__ At<K> at(int, const cuda::std::array<int, 4>& tn) const {
-        return {nodes, tn};
-    }
-};
-
-// One nodal dA/dt (n_nodes, 3) that every placement shares, averaged once per element.
-struct SharedNodalDadt {
-    const float* __restrict__ nodes;
-
-    struct At {
-        float m[3];
-        __device__ __forceinline__ void operator()(int, float (&out)[3]) const {
-#pragma unroll
-            for (int d = 0; d < 3; ++d) out[d] = m[d];
-        }
-    };
-
-    template <int K>
-    __device__ __forceinline__ At at(int, const cuda::std::array<int, 4>& tn) const {
-        const auto v = unsized<Vec3View<const float>>(nodes);
-        At a;
-#pragma unroll
-        for (int d = 0; d < 3; ++d) {
-            a.m[d] = corner_mean(v(tn[0], d), v(tn[1], d), v(tn[2], d), v(tn[3], d));
-        }
-        return a;
-    }
-};
-
 // tet_nodes and g are read once for all K placements. v_block is row-major (n_nodes, K) float64,
 // so a node's K potentials are one vector load. A null e_out or magn_out column is not written.
-template <int K, typename Dadt>
+//
+// dadt_nodes is the nodal dA/dt, averaged onto the element: (n_nodes, 3) that every placement
+// shares when SHARED, averaged once, and otherwise interleaved (n_nodes, K, 3), averaged one
+// placement at a time. Holding all K placements' corners at once costs more registers than the
+// wider loads save.
+template <int K, bool SHARED>
 __global__ void reconstruct_block_kernel(const double* __restrict__ v_block,
                                          const int* __restrict__ tet_nodes,
-                                         const float* __restrict__ g, Dadt dadt, PtrPack e_out,
+                                         const float* __restrict__ g,
+                                         const float* __restrict__ dadt_nodes, PtrPack e_out,
                                          PtrPack magn_out, int n_tet) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n_tet) return;
     const TetGeometry t =
         load_tet(Tet4View<const int>(tet_nodes, n_tet), TetGradView<const float>(g, n_tet), e);
+    const cuda::std::array<int, 4>& tn = t.nodes;
     const auto v = unsized<WidthView<const double, K>>(v_block);
     cuda::std::array<double, K> vn[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) load_row<K>(&v(t.nodes[i], 0), vn[i]);
-    const auto dadt_at = dadt.template at<K>(e, t.nodes);
+    for (int i = 0; i < 4; ++i) load_row<K>(&v(tn[i], 0), vn[i]);
+    const auto a = unsized<WidthView<const float, SHARED ? 3 : 3 * K>>(dadt_nodes);
+    float da[3];
+    if constexpr (SHARED) {
+#pragma unroll
+        for (int d = 0; d < 3; ++d) {
+            da[d] = corner_mean(a(tn[0], d), a(tn[1], d), a(tn[2], d), a(tn[3], d));
+        }
+    }
 #pragma unroll
     for (int c = 0; c < K; ++c) {
         const double vc[4] = {vn[0][c], vn[1][c], vn[2][c], vn[3][c]};
-        float da[3], ec[3];
-        dadt_at(c, da);
+        if constexpr (!SHARED) {
+#pragma unroll
+            for (int d = 0; d < 3; ++d) {
+                const int q = 3 * c + d;
+                da[d] = corner_mean(a(tn[0], q), a(tn[1], q), a(tn[2], q), a(tn[3], q));
+            }
+        }
+        float ec[3];
         const float m = tet_field(t, vc, da, ec);
         if (e_out[c] != nullptr) {
             const Vec3View<float> out(e_out[c], n_tet);
@@ -132,29 +100,21 @@ __global__ void reconstruct_block_kernel(const double* __restrict__ v_block,
     }
 }
 
-template <typename Dadt>
-void launch_reconstruct_with(const double* v_block, const int* tet_nodes, const float* g,
-                             const Dadt& dadt, float* const* e_out, float* const* magn_out,
-                             int n_tet, int k, cudaStream_t stream) {
-    const PtrPack eo = ptr_pack(e_out, k);
-    const PtrPack mo = ptr_pack(magn_out, k);
-    dispatch<kStageWidths>(k, "reconstruct supports k in [1, 8]", [&]<int K>() {
-        launch_threads(n_tet, reconstruct_block_kernel<K, Dadt>, stream, v_block, tet_nodes, g,
-                       dadt, eo, mo, n_tet);
-    });
-}
-
 }  // namespace
 
 void launch_reconstruct_nodal_block(const double* v_block, const int* tet_nodes, const float* g,
                                     const float* dadt_nodes, bool shared, float* const* e_out,
                                     float* const* magn_out, int n_tet, int k,
                                     cudaStream_t stream) {
-    if (shared) {
-        launch_reconstruct_with(v_block, tet_nodes, g, SharedNodalDadt{dadt_nodes}, e_out,
-                                magn_out, n_tet, k, stream);
-    } else {
-        launch_reconstruct_with(v_block, tet_nodes, g, NodalDadt{dadt_nodes}, e_out, magn_out,
-                                n_tet, k, stream);
-    }
+    const PtrPack eo = ptr_pack(e_out, k);
+    const PtrPack mo = ptr_pack(magn_out, k);
+    dispatch<kStageWidths>(k, "reconstruct supports k in [1, 8]", [&]<int K>() {
+        if (shared) {
+            launch_threads(n_tet, reconstruct_block_kernel<K, true>, stream, v_block, tet_nodes,
+                           g, dadt_nodes, eo, mo, n_tet);
+        } else {
+            launch_threads(n_tet, reconstruct_block_kernel<K, false>, stream, v_block, tet_nodes,
+                           g, dadt_nodes, eo, mo, n_tet);
+        }
+    });
 }
