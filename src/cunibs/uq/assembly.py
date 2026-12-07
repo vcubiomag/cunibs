@@ -126,15 +126,9 @@ class ConductivityUQPrecompute:
             return build_native_vcycle(pattern.indptr, pattern.indices, sample)
 
 
-def _reduced_parts(
-    ctx: SolverContext, perturbed_tags: tuple[int, ...]
-) -> tuple[cp.ndarray, cp.ndarray]:
-    """``(parts, nominal)``: the reduced stiffness split by tissue.
-
-    ``parts`` is ``(1 + P, nnz)``, the base (the tissues held fixed, at nominal σ) then each
-    perturbed tissue at unit σ; ``nominal`` is the nominal stiffness assembled directly, which
-    the split has to reproduce. Values are in the forward solver's entry order.
-    """
+def _reduced_parts(ctx: SolverContext, perturbed_tags: tuple[int, ...]) -> cp.ndarray:
+    """The reduced stiffness split by tissue, ``(1 + P, nnz)``: the base (the tissues held fixed,
+    at nominal σ) then each perturbed tissue at unit σ, in the forward solver's entry order."""
     g64, vols = gradient_operator(ctx.nodes_mm, ctx.tet_nodes)
     tets = as_int32_tets(ctx.tet_nodes)
     n2c_ptr, n2c_idx = ctx.node2corner_ptr, ctx.node2corner_idx
@@ -149,9 +143,9 @@ def _reduced_parts(
     gather = k_ref.data.astype(cp.int32)
     del k_ref
 
-    def reduced_data_for(cond: cp.ndarray, out: cp.ndarray | None = None) -> cp.ndarray:
+    def reduced_data_for(cond: cp.ndarray, out: cp.ndarray) -> None:
         fill_stiffness_values(a_full, g64, vols, cond, tets, n2c_ptr, n2c_idx)
-        return cp.take(a_full.data, gather, out=out)
+        cp.take(a_full.data, gather, out=out)
 
     # Every component is assembled over the whole mesh with zero conductivity outside its own
     # tets: the zeros keep the reference pattern and contribute nothing to its values.
@@ -161,7 +155,7 @@ def _reduced_parts(
     cond_nom = conductivity_per_tet(ctx.tet_tags)
     perturbed_mask = cp.isin(ctx.tet_tags, cp.asarray(perturbed_tags))
     reduced_data_for(cp.where(perturbed_mask, 0.0, cond_nom), out=parts[0])
-    return parts, reduced_data_for(cond_nom)
+    return parts
 
 
 def build_conductivity_uq_precompute(
@@ -171,26 +165,12 @@ def build_conductivity_uq_precompute(
     solver = ctx.solver
     stream = cp.cuda.get_current_stream().ptr
     with build_arena():
-        parts, nominal_direct = _reduced_parts(ctx, perturbed_tags)
-        # Row 0 is the base, so the parts handed to the solver are one contiguous block either
-        # way.
-        base_data, tissue_data = parts[0], parts[1:]
-
-        nominal_sigma = cp.asarray(
-            [TISSUE_CONDUCTIVITY[t] for t in perturbed_tags], dtype=cp.float64
-        )
-
-        # Correctness gate: the linear model must reproduce the nominal direct assembly exactly.
-        recon = base_data + nominal_sigma @ tissue_data
-        rel = float(cp.linalg.norm(recon - nominal_direct) / cp.linalg.norm(nominal_direct))
-        if rel > 1e-10:
-            raise RuntimeError(f"UQ stiffness decomposition mismatch (rel={rel:.2e})")
-        del recon, nominal_direct
-
+        parts = _reduced_parts(ctx, perturbed_tags)
         # The base is a part whose coefficient is always 1, and is left out when nothing is held
-        # fixed.
-        has_base = bool(cp.any(base_data))
-        terms = AffineTerms(solver.pcg, parts if has_base else tissue_data, stream)
+        # fixed. It is row 0, so the parts handed to the solver are one contiguous block either
+        # way.
+        has_base = bool(cp.any(parts[0]))
+        terms = AffineTerms(solver.pcg, parts if has_base else parts[1:], stream)
 
     lut = cp.full(max(TISSUE_CONDUCTIVITY) + 1, len(perturbed_tags), dtype=cp.int8)
     lut[cp.asarray(perturbed_tags)] = cp.arange(len(perturbed_tags), dtype=cp.int8)

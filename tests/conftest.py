@@ -473,12 +473,6 @@ def normal_pose(subject, center, handle, distance=4.0):
 
 
 @pytest.fixture(scope="session")
-def rigid_pose():
-    """:func:`normal_pose`, for tests that build their own rigid poses."""
-    return normal_pose
-
-
-@pytest.fixture(scope="session")
 def patch_placement(patch_subject, patch_top_mm):
     return normal_pose(patch_subject, patch_top_mm, patch_top_mm + np.array([0.0, 50.0, 0.0]))
 

@@ -253,15 +253,11 @@ class ConductivityUQResult:
     sobol_maps: SobolMaps | None = None
 
     def mean_field_metrics(
-        self,
-        region: metrics.Region = DEFAULT_REGION,
-        *,
-        region_slice: metrics.RegionSlice | None = None,
+        self, region: metrics.Region = DEFAULT_REGION
     ) -> metrics.FieldMetrics:
         """Metrics of the mean ``|E|`` map over ``region``.
 
         Gray matter comes from ``mean_field``; another region needs ``moments=True``.
-        ``region_slice``, when given, is that region's prebuilt slice.
         """
         if self.mean_field is not None and region == self.mean_field["region"]:
             return self.mean_field
@@ -272,11 +268,9 @@ class ConductivityUQResult:
             )
         assert self.vols is not None and self.tet_tags is not None
         assert self.barycenters_mm is not None
-        if region_slice is None or region_slice.region != region:
-            region_slice = metrics.region_slice(
-                self.vols, self.barycenters_mm, self.tet_tags, region
-            )
-        return region_slice.summarize(self.mean_magnE)
+        return metrics.region_slice(
+            self.vols, self.barycenters_mm, self.tet_tags, region
+        ).summarize(self.mean_magnE)
 
     def _per_draw(self, output: str) -> tuple[npt.NDArray[np.float64], str]:
         """One value per draw for ``output``, and its unit."""

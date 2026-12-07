@@ -63,7 +63,6 @@ _BASIS_RTOL = 1e-12
 
 # The per-draw percentiles of gray-matter |E| a run records by default: the focality anchor, which
 # SimNIBS also reports as its robust peak.
-DEFAULT_PERCENTILES: tuple[float, ...] = (metrics.FOCALITY_ANCHOR_PERCENTILE,)
 # The per-draw statistics probe at most 16 quantiles, one of which may be the focality anchor.
 _MAX_PERCENTILES = 15
 # Per-draw focality is the volume at or above this fraction of the 99.9th percentile, and the
@@ -281,10 +280,10 @@ def _solve_columns(
     for start in range(0, k, width):
         columns = min(width, k - start)
         b = _pad_block(cp.ascontiguousarray(rhs[:, start : start + columns]), columns)
-        x = cp.zeros_like(b)
+        x = cp.empty_like(b)
         rows = np.ascontiguousarray(np.broadcast_to(coef, (b.shape[1], coef.shape[0])))
         pre.solver.pcg.solve_affine_block(
-            precond, pre.terms, b, x, rows, tolerance, pre.max_iters, stream, x
+            precond, pre.terms, b, x, rows, tolerance, pre.max_iters, stream
         )
         out[:, start : start + columns] = x[:, :columns]
     return out
@@ -481,7 +480,7 @@ def run_conductivity_uq(
     pose: CoilPose | None = None,
     didt: float = 1e6,
     record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
-    percentiles: Sequence[float] = DEFAULT_PERCENTILES,
+    percentiles: Sequence[float] = metrics.DEFAULT_PERCENTILES,
     recovery: RecoveryOperator | None = None,
     tissues: Collection[int] | None = None,
     region: metrics.RegionSlice | None = None,

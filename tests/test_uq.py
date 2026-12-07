@@ -64,10 +64,8 @@ def _direct_reduced_stiffness(ctx, sigma_by_tag):
 def test_uq_precompute_matches_direct_nominal_assembly(cp, two_tissue_subject):
     """base + Σ σ_nom·K_t must equal an independently assembled nominal stiffness.
 
-    The library's own gate (assembly.py's ``rel > 1e-10`` RuntimeError) compares the
-    decomposition against the same ``k_ref`` it was built from, so it cannot catch a shared
-    error; this rebuilds the reference from ``gradient_operator``/``assemble_stiffness``. The
-    forward solver the draws run on must hold that same matrix exactly.
+    The reference is rebuilt from ``gradient_operator``/``assemble_stiffness``. The forward
+    solver the draws run on must hold that same matrix exactly.
     """
     from cunibs.fem.assembly import TISSUE_CONDUCTIVITY
     from cunibs.uq.assembly import build_conductivity_uq_precompute
@@ -88,7 +86,7 @@ def test_uq_precompute_matches_direct_nominal_assembly(cp, two_tissue_subject):
 
 @pytest.mark.parametrize("sigma", [(0.4, 2.1), (1e-3, 5.0), (1.0, 1.0)])
 def test_uq_combine_matches_direct_assembly_at_nonnominal_sigma(cp, two_tissue_subject, sigma):
-    """``values`` away from nominal, the point the library's internal gate never checks."""
+    """``values`` away from nominal."""
     from cunibs.uq.assembly import build_conductivity_uq_precompute
 
     ctx = two_tissue_subject.context
@@ -110,24 +108,6 @@ def test_uq_values_are_affine_in_sigma(cp, two_tissue_subject):
     lhs = pre.values(a + b) - pre.values(a)
     rhs = pre.values(b) - pre.values(zero)
     np.testing.assert_allclose(cp.asnumpy(lhs), cp.asnumpy(rhs), rtol=1e-12, atol=1e-18)
-
-
-def test_uq_precompute_gate_fires_on_corruption(monkeypatch, two_tissue_subject):
-    """Corrupting one component must trip the built-in decomposition gate."""
-    import cunibs.uq.assembly as uq_assembly
-
-    real = uq_assembly.fill_stiffness_values
-    calls = {"n": 0}
-
-    def flaky(a, g, vols, cond, tet_nodes, ptr, idx):
-        calls["n"] += 1
-        real(a, g, vols, cond, tet_nodes, ptr, idx)
-        if calls["n"] == 1:  # the first per-tissue component
-            a.data *= 1.05
-
-    monkeypatch.setattr(uq_assembly, "fill_stiffness_values", flaky)
-    with pytest.raises(RuntimeError, match="decomposition mismatch"):
-        uq_assembly.build_conductivity_uq_precompute(two_tissue_subject.context, (2, 3))
 
 
 def test_uq_precompute_cached_per_tagset(two_tissue_subject):

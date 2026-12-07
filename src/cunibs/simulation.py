@@ -1055,22 +1055,15 @@ class Subject:
                     width=width,
                     sobol_maps=sobol_maps,
                 )
-                maps = result.sobol_maps
-                if maps is not None:
-                    maps = replace(
-                        maps, first=cp.asnumpy(maps.first), total=cp.asnumpy(maps.total)
-                    )
+                if not moments:
+                    result = replace(result, mean_magnE=None, std_magnE=None, cov_magnE=None)
                 return replace(
                     result,
-                    sobol_maps=maps,
-                    mean_magnE=cp.asnumpy(result.mean_magnE) if moments else None,
-                    std_magnE=cp.asnumpy(result.std_magnE) if moments else None,
-                    cov_magnE=cp.asnumpy(result.cov_magnE) if moments else None,
                     vols=host[0] if host else None,
                     tet_tags=host[1] if host else None,
                     barycenters_mm=host[2] if host else None,
                     provenance=provenance,
-                )
+                ).to_numpy()
 
         # Draws solve as wide as the block kernels go, and the width halves when the device runs
         # out of memory for it. A draw's arithmetic is the same at any width and does not depend on
@@ -1101,7 +1094,7 @@ class Subject:
         moments: bool = False,
         sobol_maps: bool = False,
         record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
-        percentiles: Sequence[float] = (99.9,),
+        percentiles: Sequence[float] = metrics.DEFAULT_PERCENTILES,
         recovery: Recovery = "harmonic",
     ) -> Iterator[ConductivityUQResult]:
         """Stream a conductivity Monte Carlo per placement, in the order given.
@@ -1171,7 +1164,7 @@ class Subject:
         moments: bool = False,
         sobol_maps: bool = False,
         record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
-        percentiles: Sequence[float] = (99.9,),
+        percentiles: Sequence[float] = metrics.DEFAULT_PERCENTILES,
         recovery: Recovery = "harmonic",
     ) -> ConductivityUQResult:
         """Run a conductivity Monte Carlo for a single placement.

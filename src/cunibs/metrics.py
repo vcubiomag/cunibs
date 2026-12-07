@@ -35,6 +35,8 @@ _SUMMARY_FOCALITY_FRACS = (0.5, 0.75)
 # mesh the max |E| is routinely set by one sliver element at a tissue boundary, too noisy to
 # anchor a threshold to.
 FOCALITY_ANCHOR_PERCENTILE = 99.9
+# The percentiles of |E| a conductivity ensemble records per draw unless told otherwise.
+DEFAULT_PERCENTILES: tuple[float, ...] = (FOCALITY_ANCHOR_PERCENTILE,)
 
 # The centre of gravity is taken over the elements at or above this fraction of the focality
 # anchor. Over the whole region it is dominated by the low-field bulk of the tissue and barely
