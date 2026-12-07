@@ -1013,3 +1013,23 @@ def test_uq_with_no_placements_builds_nothing(
     results = subject.iter_simulate_conductivity_uq(synthetic_coil, [], ConductivityUQConfig())
     assert list(results) == []
     assert subject._ctx is None
+
+
+def test_uq_on_a_mesh_without_gray_matter_records_no_summary(
+    fresh_subject, two_tissue_cube_mesh, synthetic_coil
+):
+    """With no region to summarise, no ROI and no moments, a run reads no element at all."""
+    from cunibs import HeadMesh, uq
+
+    mesh = HeadMesh(
+        nodes_mm=two_tissue_cube_mesh.nodes_mm,
+        tet_nodes=two_tissue_cube_mesh.tet_nodes,
+        tet_tags=np.array([1, 1, 1, 3, 3, 3], dtype=np.int32),
+        surf_tris=two_tissue_cube_mesh.surf_tris,
+        surf_tags=two_tissue_cube_mesh.surf_tags,
+    )
+    config = uq.ConductivityUQConfig(uq.Prior({3: uq.Uniform(*_RANGES[3])}), n_samples=8)
+    result = fresh_subject(mesh).simulate_conductivity_uq(synthetic_coil, _placement(), config)
+    assert result.mean_field is None
+    assert result.percentile_samples == {}
+    assert result.sigma_samples.shape == (8, 1)

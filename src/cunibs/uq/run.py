@@ -822,7 +822,7 @@ def run_conductivity_uq(
 
     del b_blk, x_blk, v_blk, e_bufs, magns, rec, magn_stat
     # max(sum_e / n) is max(sum_e) / n exactly: dividing by a positive n rounds monotonically.
-    floor = 1e-12 * (float(sum_e.max()) / n_draws)
+    floor = 1e-12 * (float(sum_e.max()) / n_draws) if n_mom else 0.0
     moments = [cp.empty(n_mom, dtype=cp.float32) for _ in range(3)]
     _moments(sum_e, sumsq_e, float(n_draws), float(max(n_draws - 1, 1)), floor, *moments)
     if mom_idx is not None:
