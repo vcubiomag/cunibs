@@ -58,9 +58,11 @@ MAP_STEP_MM = 0.5
 # Local normal lattice spacing; the normal is a 20 mm average, so it varies slowly.
 NORMAL_STEP_MM = 2.0
 
-# Fault flags contact_pose reports.
+# Flags contact_pose reports: a lookup past the map or past the normals' lattice, which are
+# faults, and a pose with no scalp under its origin, which has no local normal and cannot rest.
 OFF_MAP = 1
 OFF_NORMALS = 2
+OFF_SCALP = 8
 
 
 @dataclass(frozen=True, eq=False)
@@ -314,13 +316,13 @@ extern "C" __global__ void cunibs_local_normals(
 )
 
 
-# Each normal-lattice node (ix, iy) at its map height less the clearance (bilinear, as
-# ContactMap.lookup), 0 where the map has none; rho is its distance from the press axis there,
-# inf elsewhere.
+# Each normal-lattice node (ix, iy) at its map height less the clearance, read as a pose's seat
+# reads the map: bilinear, or beside a node no scalp lies under the largest of the others. Where
+# none of them has scalp under it the height is NaN, which no triangle is near.
 _normal_nodes = cp.ElementwiseKernel(
     "raw float32 h, float64 x0, float64 step, int32 n, float64 nx0, float64 nstep, int32 nn, "
     "float64 clearance",
-    "raw float32 at, float64 rho",
+    "float32 ax, float32 ay, float32 az",
     """
     const long long ix = i / nn, iy = i % nn;
     const double x = nx0 + nstep * (double)ix, y = nx0 + nstep * (double)iy;
@@ -330,14 +332,15 @@ _normal_nodes = cp.ElementwiseKernel(
     const double tx = fx - (double)kx, ty = fy - (double)ky;
     const float h00 = h[kx * n + ky], h01 = h[kx * n + ky + 1];
     const float h10 = h[(kx + 1) * n + ky], h11 = h[(kx + 1) * n + ky + 1];
-    const double a = h00 + ty * (double)(h01 - h00);
-    const double b = h10 + ty * (double)(h11 - h10);
-    const double surface = a + tx * (b - a) - clearance;
-    const bool bare = !isfinite(surface);
-    rho = bare ? hypot(x, y) : CUDART_INF;
-    at[3 * i] = (float)x;
-    at[3 * i + 1] = (float)y;
-    at[3 * i + 2] = (float)(bare ? 0.0 : surface);
+    double top = fmax(fmax((double)h00, (double)h01), fmax((double)h10, (double)h11));
+    if (isfinite(fmin(fmin(h00, h01), fmin(h10, h11)))) {
+        const double a = h00 + ty * (double)(h01 - h00);
+        const double b = h10 + ty * (double)(h11 - h10);
+        top = a + tx * (b - a);
+    }
+    ax = (float)x;
+    ay = (float)y;
+    az = isfinite(top) ? (float)(top - clearance) : CUDART_NAN_F;
     """,
     "cunibs_normal_nodes",
     preamble="#include <math_constants.h>",
@@ -391,9 +394,8 @@ class ContactMap:
     tile_shape: tuple[int, ...]  # nx, ny of each
     normal_geom: tuple[float, float, float]
     normal_shape: tuple[int, int]
-    normals: cp.ndarray  # (nnx * nny * 3,) float32, unnormalised
-    # How far from the press axis the scalp lies under every lattice node.
-    covered_mm: float = math.inf
+    # (nnx * nny * 3,) float32, unnormalised; zero at a node no scalp lies under.
+    normals: cp.ndarray
 
     def lookup(self, xy: cp.ndarray) -> cp.ndarray:
         """Bilinear map heights at map-frame points ``(N, 2)``; for tests and diagnostics."""
@@ -491,7 +493,9 @@ def build_contact_map(
             normals=cp.tile(cp.asarray([0.0, 0.0, 1.0], dtype=cp.float32), 4),
         )
     # Local normals: each lattice node's own scalp point is the node at its map height less the
-    # clearance, close enough for a 20 mm average.
+    # clearance, close enough for a 20 mm average. A node with no scalp under it, past the head's
+    # outline or over a hole in the scalp surface such as an ear canal, has none and holds zero:
+    # a pose centred in a cell of four such nodes cannot rest (OFF_SCALP).
     nstep = NORMAL_STEP_MM
     nn = math.ceil(2.0 * window_mm / nstep) + 1
     nx0 = -0.5 * (nn - 1) * nstep
@@ -510,7 +514,6 @@ def build_contact_map(
         normals=cp.empty(0, dtype=cp.float32),
     )
     at = cp.empty((nn * nn, 3), dtype=cp.float32)
-    rho = cp.empty(nn * nn, dtype=cp.float64)
     _normal_nodes(
         height,
         float(x0),
@@ -520,12 +523,10 @@ def build_contact_map(
         float(nstep),
         np.int32(nn),
         float(clearance_mm),
-        at,
-        rho,
+        at[:, 0],
+        at[:, 1],
+        at[:, 2],
     )
-    # The scalp under the press axis reaches out to where the map first finds none: past that a
-    # pose has no scalp to rest on, so the window stops short of it.
-    object.__setattr__(cmap, "covered_mm", float(rho.min()))
     skin = _skin_geometry(ctx)
     centroid = cp.empty(skin.centroid.shape, dtype=cp.float32)
     _into_frame(skin.centroid, rows, centroid)

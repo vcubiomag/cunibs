@@ -139,6 +139,62 @@ def test_contact_map_is_exact_at_its_nodes(cp, sphere):
 
 
 @pytest.mark.gpu
+def test_a_pose_rests_only_where_scalp_lies_under_its_origin(cp, sphere):
+    """A pose centred past the scalp's outline, or over a hole in the scalp wider than the
+    normals' lattice spans, is flagged and not seated. Over a narrower hole it rests on the rim."""
+    from cunibs import Coil
+    from cunibs.placement.contact import (
+        OFF_SCALP,
+        PressFrame,
+        build_contact_map,
+        contact_clusters,
+        contact_frames,
+    )
+
+    frame = PressFrame(
+        origin=np.array([0.0, 0.0, R_MM]),
+        t1=np.array([1.0, 0.0, 0.0]),
+        t2=np.array([0.0, 1.0, 0.0]),
+        n0=np.array([0.0, 0.0, 1.0]),
+    )
+    clusters = contact_clusters(Coil.load("MagStim_D70").contact_m)
+    tri = cp.asnumpy(sphere.skin_verts)
+    hole = np.array([30.0, 0.0, math.sqrt(R_MM**2 - 30.0**2)])
+    # On the axis, near the outline, over the hole, and past the outline at 94 mm.
+    params = np.zeros((4, 5))
+    params[:, 0] = [0.0, 80.0, 30.7, 105.0]
+    params[2, 1] = 0.9
+    params[:, 2] = 0.3
+    cases = {
+        0.0: [0, 0, 0, OFF_SCALP],
+        6.5: [0, 0, 0, OFF_SCALP],
+        12.0: [0, 0, OFF_SCALP, OFF_SCALP],
+    }
+    for radius, want in cases.items():
+        keep = np.linalg.norm(tri.mean(axis=1) - hole, axis=1) > radius
+        scalp = type(sphere)(tri[keep], cp)
+        cmap = build_contact_map(
+            scalp, frame, CLEARANCE_MM, 110.0 + clusters.margin_mm, 115.0, clusters
+        )
+        frames, seat, flags = (
+            cp.asnumpy(a) for a in contact_frames(cmap, clusters, cp.asarray(params))
+        )
+        assert flags.tolist() == want
+        rests = np.array(want) == 0
+        assert np.isfinite(seat[rests]).all() and np.isfinite(frames[rests]).all()
+        assert np.isnan(seat[~rests]).all() and np.isnan(frames[~rests]).all()
+        if radius == 6.5:
+            nn = cmap.normal_shape[0]
+            x0, _, step = cmap.normal_geom
+            bare = ~cp.asnumpy(cmap.normals).reshape(nn, nn, 3).any(axis=2)
+            at = x0 + step * np.argwhere(bare)
+            assert (np.linalg.norm(at - hole[:2], axis=1) < 3.0).any()
+            # The pose over the hole takes its normal from the scalp around it.
+            inward = -frames[2, :3, 3] / np.linalg.norm(frames[2, :3, 3])
+            assert frames[2, :3, 2] @ inward > math.cos(math.radians(3.0))
+
+
+@pytest.mark.gpu
 def test_seated_poses_rest_at_the_clearance(cp, sphere):
     """A seated pose's casing points clear the scalp by the clearance and one of them touches it,
     to within the map's interpolation; the certificate then makes the casing triangles clear."""

@@ -30,7 +30,8 @@ def target(
 Search for the pose resting on the scalp that maximizes the target score.
 
 - `target` takes a `Target`, a `ResolvedTarget`, or a point in mm. A point scores the field magnitude at the nearest gray matter element.
-- The search covers coil positions whose hotspot lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal. The window grows when the best pose lies on its edge.
+- The search covers coil positions whose hotspot lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal. The window grows when the best pose lies on its edge, up to `max_radius_mm` (default 80).
+- The window bounds the hotspot, not the coil's centre. The centre must have scalp under it as seen along the scalp normal at the target, so a coil whose hotspot is off-centre keeps its full window near the edge of the head. `ValueError` is raised when no pose in the window qualifies.
 - Every pose rests on the scalp with its casing `clearance_mm` away, so none intersects the head.
 - The search is CMA-ES: several runs start from evenly spaced handle headings and each scores a population of poses per generation on the GPU. A pose that only one run reached is searched for again from other headings. The runs' best poses are then scored exactly at the coil's own dipoles.
 - `search_options` go to `cunibs.placement.search.search_contact`: `max_radius_mm`, `n_headings` (default 8), and `population` (default 128).

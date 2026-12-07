@@ -1,7 +1,9 @@
 """The strongest coil pose touching the scalp for a cortical target.
 
 Every pose the search can name rests on the scalp at the clearance (see
-:mod:`cunibs.placement.contact`), so it is feasible by construction. A pose is scored by
+:mod:`cunibs.placement.contact`), so it is feasible by construction. A candidate whose origin has
+no scalp under it, past the head's outline as the press axis sees it, cannot rest: it ranks last
+in its generation. A pose is scored by
 reciprocity: one adjoint solve per target direction gives the field ``Q`` whose dot product with
 the coil's dipole moments, summed at the dipoles, is the target functional. While searching, the
 coil is read as a few equivalent dipoles and ``Q`` from graded lattices sampled, through the tree
@@ -389,12 +391,14 @@ def search_contact(
 
     ``n_headings`` runs start over the press axis with the handle at evenly spaced angles, each
     with ``population`` candidates a generation. When the best pose lies on the window's rim the
-    optimum may lie past it, so the window grows by half again, up to ``max_radius_mm`` and to
-    where the scalp under the press axis ends, and the runs that stopped on the rim go on from
-    their best poses, those that stopped at the same place as one. A best pose that only one run
-    reached is not trusted: further runs start from other headings until two agree, at most twice.
-    The contact map, normals and field lattices are built once for the largest window, so a grown
-    window keeps every node already sampled."""
+    optimum may lie past it, so the window grows by half again, up to ``max_radius_mm``, and the
+    runs that stopped on the rim go on from their best poses, those that stopped at the same
+    place as one. A best pose that only one run reached is not trusted: further runs start from
+    other headings until two agree, at most twice. The contact map, normals and field lattices
+    are built once for the largest window, so a grown window keeps every node already sampled.
+
+    The window bounds the coil's hotspot, not its origin, and the origin must have scalp under
+    it. Raises ``ValueError`` when no pose in the window does."""
     if n_headings < 1:
         raise ValueError(f"n_headings must be at least 1, got {n_headings!r}.")
     if population < CONTACT_HINTS:
@@ -424,17 +428,13 @@ def search_contact(
         max_radius_mm + offset + 5.0,
         clusters,
     )
-    # A window's origins never reach past the scalp under the press axis, less the normals' margin.
-    limit = min(max_radius_mm, cmap.covered_mm - 5.0 - offset)
-    radius = min(radius_mm, limit)
-    if not radius > 0.0:
-        raise ValueError("the scalp under the press axis is narrower than any search window.")
+    radius = min(radius_mm, max_radius_mm)
     mark("contact map")
     source_tree(ctx)
     tf = adjoint_tree_field(ctx, roi)
     mark("adjoint")
     reach = dipoles.reach_mm
-    fld = graded_field(tf, cmap, reach, limit + offset)
+    fld = graded_field(tf, cmap, reach, max_radius_mm + offset)
     mark("field")
     cap = math.radians(max_tilt_deg)
 
@@ -473,12 +473,17 @@ def search_contact(
         found_gen.append(np.array(gens))
         search += 1
         mark("search")
+        if not np.isfinite(found_f.max()):
+            raise ValueError(
+                f"no pose with the coil's hotspot within {radius:g} mm of the target has scalp "
+                "under the coil's origin."
+            )
         on_rim = live & (_hotspot_rho(np.concatenate(found_x), hotspot) > radius - _RIM_MM)
         n_agree = _agreeing(found_f, into, live)
-        if radius < limit and on_rim[int(np.argmax(np.where(live, found_f, -np.inf)))]:
+        if radius < max_radius_mm and on_rim[int(np.argmax(np.where(live, found_f, -np.inf)))]:
             # The runs that stopped on the rim go on from there into the wider window, spread by
             # the width added; the others found maxima the wider window does not move.
-            grown = min(1.5 * radius, limit)
+            grown = min(1.5 * radius, max_radius_mm)
             means = _apart(found_q, found_f, on_rim, lever)
             sigma = _SIGMA_FRACTION * (grown - radius)
             live &= ~on_rim

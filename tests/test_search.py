@@ -20,7 +20,7 @@ DEPTH_MM = 22.0
 class _Problem:
     """A search's pieces on the sphere scalp: a D70 over a small source 22 mm under the pole."""
 
-    def __init__(self, sphere, cp, n_directions: int = 3) -> None:
+    def __init__(self, sphere, cp, n_directions: int = 3, window_mm: float = WINDOW_MM) -> None:
         from cunibs import Coil
         from cunibs.adm.qtree import tree_field
         from cunibs.placement.contact import build_contact_map, contact_clusters, press_frame
@@ -36,6 +36,7 @@ class _Problem:
         for d in range(n_directions):
             weights[d, :, d] = 1.0 / len(nodes)
         self.magnitude = n_directions == 3
+        self.window_mm = window_mm
         self.coil = Coil.load("MagStim_D70")
         self.hotspot = coil_hotspot_mm(self.coil)[:2]
         self.lever = coil_lever_mm(self.coil)
@@ -47,13 +48,13 @@ class _Problem:
             sphere,
             frame,
             CLEARANCE_MM,
-            WINDOW_MM + offset + self.clusters.margin_mm,
-            WINDOW_MM + offset + 5.0,
+            window_mm + offset + self.clusters.margin_mm,
+            window_mm + offset + 5.0,
             self.clusters,
         )
         reach = float(np.linalg.norm(self.coil.positions_m, axis=1).max() * 1e3)
         self.fld = graded_field(
-            tree_field(sphere, cp.asarray(weights)), cmap, reach, WINDOW_MM + offset
+            tree_field(sphere, cp.asarray(weights)), cmap, reach, window_mm + offset
         )
 
     def evolve(self, means, sigma_mm, population, search=0):
@@ -66,7 +67,7 @@ class _Problem:
             means,
             sigma_mm,
             population=population,
-            radius_mm=WINDOW_MM,
+            radius_mm=self.window_mm,
             hotspot=self.hotspot,
             lever_mm=self.lever,
             cap_rad=CAP_RAD,
@@ -218,6 +219,30 @@ def test_evolution_beats_a_random_search_and_repeats(cp, problem):
     # The source lies under the pole, so the best pose keeps the hotspot near it.
     top = best_x[int(np.argmax(best_f))]
     assert np.hypot(top[0], top[1]) < 10.0
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+def test_evolution_passes_over_candidates_that_cannot_rest(sphere, cp):
+    """Past the scalp's outline no candidate rests. A run started there that still draws some
+    candidates over the scalp reaches the pose a run started over the target finds, and one that
+    draws none ends without a pose and without a fault."""
+    wide = _Problem(sphere, cp, window_mm=115.0)
+    over = wide.evolve(wide.headings(4), 8.0, 64)
+    best = float(over["best_f"].max())
+
+    # The sphere's outline is 94 mm from the axis at this clearance.
+    outside = wide.headings(4)
+    outside[:, 0] = 100.0
+    found = wide.evolve(outside, 15.0, 64, search=1)
+    assert int(cp.asnumpy(found["flags"]).max()) == 0
+    assert float(found["best_f"].max()) > best * (1.0 - 1e-3)
+
+    lost = wide.headings(1)
+    lost[:, 0] = 115.0
+    state = wide.evolve(lost, 0.3, 16, search=2)
+    assert int(cp.asnumpy(state["flags"]).max()) == 0
+    assert float(state["best_f"][0]) == -math.inf
 
 
 @pytest.mark.gpu

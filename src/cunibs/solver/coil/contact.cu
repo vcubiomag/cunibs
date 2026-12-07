@@ -285,6 +285,9 @@ __global__ void __launch_bounds__(kBlock)
 constexpr int kOffMap = 1;
 // The local normal's lattice does not reach the pose's centre.
 constexpr int kOffNormals = 2;
+// No scalp lies under the pose's centre, so it has no local normal and cannot rest there. A pose
+// scored for a search also needs scalp under a contact point, or its seat is -inf.
+constexpr int kOffScalp = 8;
 
 // The map's height at (x, y), bilinear between its nodes, inv its step's inverse. A node no scalp
 // lies under is -inf; a lookup touching one takes the largest of the others, which only ever seats
@@ -350,7 +353,8 @@ __device__ __forceinline__ float box_bound(const SeatTiles& T, const float4* __r
     return fminf(bound, __ldg(T.tops + k) - wz + extent(ax[2], ay[2], az[2]) + kMargin);
 }
 
-// The unit normal of the smoothed scalp at (x, y), from its lattice of unnormalised normals.
+// The unit normal of the smoothed scalp at (x, y), from its lattice of unnormalised normals; NaN
+// with kOffScalp where the scalp has none.
 __device__ __forceinline__ void normal_at(const float* __restrict__ nmap,
                                           const ContactMapGeom& g, float x, float y, float (&n)[3],
                                           int& flags) {
@@ -366,7 +370,10 @@ __device__ __forceinline__ void normal_at(const float* __restrict__ nmap,
         const float b = fmaf(ty, p[3 * g.ny + 3] - p[3 * g.ny], p[3 * g.ny]);
         n[c] = fmaf(tx, b - a, a);
     }
-    const float inv = rsqrtf(fmaf(n[0], n[0], fmaf(n[1], n[1], n[2] * n[2])));
+    const float nn = fmaf(n[0], n[0], fmaf(n[1], n[1], n[2] * n[2]));
+    // A node no scalp lies under holds zero, so a cell has a normal if any of its corners has.
+    if (!(nn > 0.0f)) flags |= kOffScalp;
+    const float inv = rsqrtf(nn);
     n[0] *= inv;
     n[1] *= inv;
     n[2] *= inv;
@@ -508,7 +515,9 @@ __device__ __forceinline__ float pose_seat(const SeatArgs& A, float u, float v,
     // Hints bound the seat far better than the groups' own points, which stand in without them.
     if (n_hints > 0 && hints[0] >= 0) {
         for (int k = threadIdx.x; k < n_hints; k += W * kWarp) {
-            take(h, at, exact(hints[k]), hints[k]);
+            // A candidate that could not rest left no point.
+            const int p = hints[k];
+            if (p >= 0) take(h, at, exact(p), p);
         }
     } else {
         for (int k = threadIdx.x; k < A.n_supers; k += W * kWarp) {
@@ -688,13 +697,16 @@ __global__ void __launch_bounds__(kTeam, 6)
     const int pose = static_cast<int>(blockIdx.x);
     const double* p = params + static_cast<std::int64_t>(pose) * 5;
     double* m = frames + static_cast<std::int64_t>(pose) * 16;
-    // A non-finite pose would index the lattices with garbage.
-    if (!(isfinite(p[0]) && isfinite(p[1]) && isfinite(p[2]) && isfinite(p[3]) && isfinite(p[4]))) {
+    auto fail = [&](int flags) {
         if (threadIdx.x == 0) {
             seat[pose] = CUDART_NAN_F;
-            flags_out[pose] = kOffMap;
+            flags_out[pose] = flags;
             for (int k = 0; k < 16; ++k) m[k] = CUDART_NAN;
         }
+    };
+    // A non-finite pose would index the lattices with garbage.
+    if (!(isfinite(p[0]) && isfinite(p[1]) && isfinite(p[2]) && isfinite(p[3]) && isfinite(p[4]))) {
+        fail(kOffMap);
         return;
     }
     const float u = static_cast<float>(p[0]), v = static_cast<float>(p[1]);
@@ -702,6 +714,10 @@ __global__ void __launch_bounds__(kTeam, 6)
     float ax[3], ay[3], az[3];
     pose_axes(u, v, static_cast<float>(p[2]), static_cast<float>(p[3]), static_cast<float>(p[4]),
               A.nmap, A.ng, ax, ay, az, flags);
+    if (flags & kOffScalp) {
+        fail(flags);
+        return;
+    }
     const float h = pose_seat(A, u, v, ax, ay, az, flags, red);
     flags = team_flags(flags, red);
     if (threadIdx.x != 0) return;
@@ -739,7 +755,21 @@ __global__ void __launch_bounds__(kTeam, 6)
     float ax[3], ay[3], az[3];
     pose_axes(u, v, static_cast<float>(p[2]), static_cast<float>(p[3]),
               static_cast<float>(p[4]), A.nmap, A.ng, ax, ay, az, flags);
-    const float h = seat_in != nullptr ? seat_in[pose] : pose_seat(A, u, v, ax, ay, az, flags, red);
+    float h = -CUDART_INF_F;
+    if (!(flags & kOffScalp)) {
+        h = seat_in != nullptr ? seat_in[pose] : pose_seat(A, u, v, ax, ay, az, flags, red);
+    }
+    if (!(h > -CUDART_INF_F)) {
+        if (threadIdx.x == 0) {
+            if constexpr (MODE == Read::Value) {
+#pragma unroll
+                for (int d = 0; d < D; ++d) out[static_cast<std::int64_t>(pose) * D + d] = CUDART_NAN;
+            }
+            seat[pose] = CUDART_NAN_F;
+            flags_out[pose] = kOffScalp;
+        }
+        return;
+    }
     cuda::std::array<double, D> e;
     pose_functional<D, MODE, kTeamWarps>(A, u, v, h, ax, ay, az, e, flags, red);
     flags = team_flags(flags, red);
@@ -840,7 +870,8 @@ struct EvolveConsts {
 };
 
 // One team per candidate: block b draws candidate b % lam of run b / lam from the run's
-// distribution, pulls it back into the window and under the tilt cap, and scores it. The field is
+// distribution, pulls it back into the window and under the tilt cap, and scores it. A candidate
+// that cannot rest on the scalp scores -inf, so it ranks last and its run goes on. The field is
 // read unchecked: an unsampled node holds NaN, so a NaN score flags the run, which then waits.
 // With Read::Mark the waiting runs' candidates mark the cells they read and nothing is scored.
 template <int D, Read MODE>
@@ -898,8 +929,20 @@ __global__ void __launch_bounds__(kTeam, 6)
     int flags = 0;
     float ax[3], ay[3], az[3];
     pose_axes(u, v, pose[2], pose[3], pose[4], A.nmap, A.ng, ax, ay, az, flags);
-    const float h = pose_seat(A, u, v, ax, ay, az, flags, red, S.contact + run * kHints, kHints,
-                              MODE == Read::Mark ? nullptr : S.cand_contact + blockIdx.x);
+    float h = -CUDART_INF_F;
+    if (!(flags & kOffScalp)) {
+        h = pose_seat(A, u, v, ax, ay, az, flags, red, S.contact + run * kHints, kHints,
+                      MODE == Read::Mark ? nullptr : S.cand_contact + blockIdx.x);
+    }
+    if (!(h > -CUDART_INF_F)) {
+        if constexpr (MODE == Read::Value) {
+            if (threadIdx.x == 0) {
+                S.score[blockIdx.x] = -CUDART_INF;
+                S.cand_contact[blockIdx.x] = -1;
+            }
+        }
+        return;
+    }
     cuda::std::array<double, D> e;
     pose_functional<D, MODE, kTeamWarps>(A, u, v, h, ax, ay, az, e, flags, red);
     flags = team_flags(flags, red);

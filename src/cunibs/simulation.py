@@ -390,7 +390,8 @@ class Subject:
         whose hotspot lies within ``radius_mm`` of the scalp point nearest the target, every
         handle angle, and tilts within ``max_tilt_deg`` of the scalp normal, with the coil
         resting ``clearance_mm`` from the scalp. It grows the window when the best pose sits on
-        its rim. Every pose it can return rests on the head, so none intersects it.
+        its rim. Every pose it can return rests on the head, so none intersects it, and has
+        scalp under the coil's centre; ``ValueError`` is raised when the window holds none.
 
         The objective is linear in the field, so one adjoint solve scores every pose by
         reciprocity, and the best is scored exactly. The search is several CMA-ES runs from
