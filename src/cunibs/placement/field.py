@@ -14,13 +14,13 @@ spacing, which poses then read linearly. The coil is read as its equivalent dipo
 from __future__ import annotations
 
 import math
-import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
+from cunibs._common import weak_cache
 from cunibs.adm.qtree import _SCALE_MM
 from cunibs.placement.contact import seat_arrays
 from cunibs.placement.equivalent import equivalent_dipoles
@@ -263,23 +263,15 @@ class CoilArrays:
     reach_mm: float
 
 
-_coil_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
+@weak_cache
 def coil_arrays(coil: Coil) -> CoilArrays:
-    """A coil's equivalent dipoles as the evaluator reads them, cached for as long as the coil
-    lives."""
-    cached = _coil_cache.get(coil)
-    if cached is not None:
-        return cached
+    """A coil's equivalent dipoles as the evaluator reads them."""
     pos, mom = equivalent_dipoles(coil)
-    arrays = CoilArrays(
+    return CoilArrays(
         pos=cp.asarray(pos, dtype=cp.float32),
         mom=cp.asarray(mom, dtype=cp.float32),
         reach_mm=float(np.linalg.norm(pos, axis=1).max()),
     )
-    _coil_cache[coil] = arrays
-    return arrays
 
 
 def _pose_args(fld: GradedField, clusters: ContactClusters, dipoles: CoilArrays, didt: float):

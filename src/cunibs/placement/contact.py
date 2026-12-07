@@ -18,16 +18,15 @@ point by point.
 
 from __future__ import annotations
 
-import contextlib
 import itertools
 import math
-import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
+from cunibs._common import weak_cache
 from cunibs.head.geometry import _project_to_scalp
 from cunibs.solver import (
     casing_clearance,
@@ -40,6 +39,7 @@ from cunibs.solver import (
 if TYPE_CHECKING:
     import numpy.typing as npt
 
+    from cunibs.coil import Coil
     from cunibs.fem.solve import SolverContext
 
 # Contact points are grouped into cubes this size in the coil frame, and the clusters into cubes of
@@ -93,9 +93,6 @@ class ContactClusters:
         return self.reach_mm + self.super_radius_mm + TILE_STEP_MM[1] + 4.0 * MAP_STEP_MM
 
 
-_cluster_cache: dict[int, ContactClusters] = {}
-
-
 def _oriented_boxes(pts: np.ndarray, starts: np.ndarray) -> np.ndarray:
     """Each group's box along its points' principal axes ``(G, 12)``: centre, then the three
     half-axis vectors. Groups are runs of ``pts`` from ``starts``."""
@@ -115,14 +112,11 @@ def _oriented_boxes(pts: np.ndarray, starts: np.ndarray) -> np.ndarray:
     return np.concatenate([centre, vectors], axis=1)
 
 
-def contact_clusters(contact_m: npt.NDArray[np.float64]) -> ContactClusters:
-    """``contact_m`` grouped into :data:`CLUSTER_MM` cubes, and those into cubes of
-    :data:`SUPER_CELLS` of them, cached for as long as the array lives."""
-    key = id(contact_m)
-    cached = _cluster_cache.get(key)
-    if cached is not None:
-        return cached
-    pts = np.asarray(contact_m, dtype=np.float64) * 1e3
+@weak_cache
+def contact_clusters(coil: Coil) -> ContactClusters:
+    """A coil's contact points grouped into :data:`CLUSTER_MM` cubes, and those into cubes of
+    :data:`SUPER_CELLS` of them."""
+    pts = coil.contact_m * 1e3
     cell = np.floor(pts / CLUSTER_MM).astype(np.int64)
     sup = np.floor_divide(cell, SUPER_CELLS)
     # Sorted by supercluster, then cluster, then descending z, the coil frame's direction to the
@@ -147,7 +141,7 @@ def contact_clusters(contact_m: npt.NDArray[np.float64]) -> ContactClusters:
     def radius(rows: np.ndarray) -> float:
         return float(np.sqrt((rows[:, 3:] ** 2).sum(axis=1)).max())
 
-    clusters = ContactClusters(
+    return ContactClusters(
         boxes=cp.asarray(boxes, dtype=cp.float32),
         ptr=cp.asarray(np.append(starts, len(pts)), dtype=cp.int32),
         points=cp.asarray(np.pad(pts, ((0, 0), (0, 1))), dtype=cp.float32),
@@ -158,12 +152,6 @@ def contact_clusters(contact_m: npt.NDArray[np.float64]) -> ContactClusters:
         super_radius_mm=radius(supers),
         reach_mm=float(np.linalg.norm(pts, axis=1).max()),
     )
-    try:
-        weakref.finalize(contact_m, _cluster_cache.pop, key, None)
-    except TypeError:
-        return clusters
-    _cluster_cache[key] = clusters
-    return clusters
 
 
 @dataclass(frozen=True, eq=False)
@@ -195,25 +183,16 @@ class _SkinGeometry:
     weighted: cp.ndarray
 
 
-_skin_cache: dict[int, _SkinGeometry] = {}
-
-
+@weak_cache
 def _skin_geometry(ctx: SolverContext) -> _SkinGeometry:
-    key = id(ctx)
-    cached = _skin_cache.get(key)
-    if cached is not None:
-        return cached
     verts = ctx.skin_verts
     area2 = cp.linalg.norm(
         cp.cross(verts[:, 1] - verts[:, 0], verts[:, 2] - verts[:, 0]), axis=1
     )
-    geom = _SkinGeometry(
+    return _SkinGeometry(
         centroid=cp.ascontiguousarray(verts.mean(axis=1)),
         weighted=cp.ascontiguousarray(ctx.skin_tri_normals * area2[:, None]),
     )
-    _skin_cache[key] = geom
-    weakref.finalize(ctx, _skin_cache.pop, key, None)
-    return geom
 
 
 # A triangle's weighted normal where its centroid lies within r of p and it faces along f, else 0.
@@ -625,14 +604,8 @@ class ScalpBins:
     sphere: cp.ndarray
 
 
-_bins_cache: dict[int, ScalpBins] = {}
-
-
+@weak_cache
 def scalp_bins(ctx: SolverContext) -> ScalpBins:
-    key = id(ctx)
-    cached = _bins_cache.get(key)
-    if cached is not None:
-        return cached
     verts = ctx.skin_verts
     origin = cp.asnumpy(verts.reshape(-1, 3).min(0)) - _BIN_MM
     rel = verts - cp.asarray(origin)
@@ -657,7 +630,7 @@ def scalp_bins(ctx: SolverContext) -> ScalpBins:
     centre = tris.mean(axis=1)
     radius = cp.sqrt(((tris - centre[:, None]) ** 2).sum(axis=2).max(axis=1))
     cell_tri = cp.ascontiguousarray(owner[order], dtype=cp.int32)
-    bins = ScalpBins(
+    return ScalpBins(
         origin=origin,
         size=_BIN_MM,
         shape=shape,
@@ -669,9 +642,6 @@ def scalp_bins(ctx: SolverContext) -> ScalpBins:
             cp.concatenate([centre, radius[:, None]], axis=1)[cell_tri]
         ),
     )
-    _bins_cache[key] = bins
-    weakref.finalize(ctx, _bins_cache.pop, key, None)
-    return bins
 
 
 def casing_contacts(
@@ -763,16 +733,23 @@ _CERT_REACH_MM = 0.05
 # Casing triangles are split until no edge is longer than this for the certificate, so a triangle's
 # bounding box, and with it the scalp it is tested against, stays small.
 _CERT_EDGE_MM = 6.0
-_casing_cache: dict[int, cp.ndarray] = {}
+# Each dipole of a coil without a casing is placed as a triangle this small, so the exact clearance
+# kernel measures it as a point.
+_POINT_TRI_MM = 1e-3
 
 
-def certificate_casing(casing_m: npt.NDArray[np.float64]) -> cp.ndarray:
-    """A coil's casing triangles in fp32 mm, split to edges of at most :data:`_CERT_EDGE_MM`."""
-    key = id(casing_m)
-    cached = _casing_cache.get(key)
-    if cached is not None:
-        return cached
-    tri = np.asarray(casing_m, dtype=np.float64) * 1e3
+@weak_cache
+def casing_triangles(coil: Coil) -> cp.ndarray:
+    """The triangles ``(T, 3, 3)`` (coil frame, fp32 mm) a coil's clearance is measured on: its
+    casing split to edges of at most :data:`_CERT_EDGE_MM`, or its dipoles as points for a coil
+    without one."""
+    if coil.casing_m is None:
+        p = coil.positions_m * 1e3
+        tri = np.stack(
+            [p, p + [_POINT_TRI_MM, 0.0, 0.0], p + [0.0, _POINT_TRI_MM, 0.0]], axis=1
+        )
+        return cp.asarray(tri, dtype=cp.float32)
+    tri = coil.casing_m * 1e3
     while True:
         edge = np.linalg.norm(tri - np.roll(tri, -1, axis=1), axis=2).max(axis=1)
         big = edge > _CERT_EDGE_MM
@@ -798,13 +775,7 @@ def certificate_casing(casing_m: npt.NDArray[np.float64]) -> cp.ndarray:
     for b in range(16):
         for d in range(3):
             code |= ((q[:, d] >> b) & 1) << (3 * b + d)
-    tri = tri[np.argsort(code, kind="stable")]
-    out = cp.asarray(tri, dtype=cp.float32)
-    _casing_cache[key] = out
-    # A plain ndarray takes a finalizer; a view of a read-only buffer may not, and then stays cached.
-    with contextlib.suppress(TypeError):
-        weakref.finalize(casing_m, _casing_cache.pop, key, None)
-    return out
+    return cp.asarray(tri[np.argsort(code, kind="stable")], dtype=cp.float32)
 
 
 def certify_frames(

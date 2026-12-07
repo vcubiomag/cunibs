@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import weakref
 from contextlib import contextmanager
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -12,7 +14,7 @@ import numpy.typing as npt
 from cunibs import metrics
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
     from pathlib import Path
 
     import h5py
@@ -41,6 +43,24 @@ PROVENANCE_KEYS = (
 DEFAULT_REGION: metrics.Region = "gray_matter"
 
 NO_ROIS: Mapping[str, ResolvedTarget] = MappingProxyType({})
+
+
+def weak_cache[K, V](fn: Callable[[K], V]) -> Callable[[K], V]:
+    """Cache ``fn`` of one argument for as long as that argument lives.
+
+    For device state derived from a coil or a solver context, which must go when its owner does.
+    """
+    cache: weakref.WeakKeyDictionary[K, V] = weakref.WeakKeyDictionary()
+
+    @functools.wraps(fn)
+    def cached(key: K) -> V:
+        try:
+            return cache[key]
+        except KeyError:
+            value = cache[key] = fn(key)
+            return value
+
+    return cached
 
 
 def write_provenance(h5f: h5py.File, provenance: Mapping[str, object]) -> None:

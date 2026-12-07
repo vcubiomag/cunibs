@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import math
 import time
-import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -31,12 +30,13 @@ import cupy as cp
 import cupyx
 import numpy as np
 
+from cunibs._common import weak_cache
 from cunibs.adm.qtree import adjoint_tree_field, source_tree
 from cunibs.adm.target import resolve_target
 from cunibs.fem.solve import context_of
 from cunibs.placement.contact import (
     build_contact_map,
-    certificate_casing,
+    casing_triangles,
     certify_frames,
     contact_clusters,
     contact_frames,
@@ -69,7 +69,6 @@ _HOTSPOT_DEPTH_MM = 20.0
 # The exact functional's dipoles are grouped for the tree code in cubes this size, a warp's worth of
 # them in each.
 _EXACT_GROUP_MM = 12.0
-_hotspot_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 # Poses more than this fraction below the best surrogate are not certified: between poses the
 # surrogate's error varies by a fraction of this.
 _CERT_MARGIN = 0.003
@@ -200,13 +199,11 @@ def _apart(q: np.ndarray, f: np.ndarray, on_rim: np.ndarray, lever_mm: float) ->
     return q[picked]
 
 
+@weak_cache
 def coil_hotspot_mm(coil: Coil) -> npt.NDArray[np.float64]:
     """Where in its own plane a coil stimulates most, ``(x, y, 0)`` in mm: the peak of its vector
     potential's magnitude, which is the induced field's primary part, on a plane
     :data:`_HOTSPOT_DEPTH_MM` below its lowest contact point."""
-    cached = _hotspot_cache.get(coil)
-    if cached is not None:
-        return cached
     pos = cp.asarray(coil.positions_m * 1e3)
     mom = cp.asarray(coil.moments)
     z = float(coil.contact_m[:, 2].min() * 1e3) - _HOTSPOT_DEPTH_MM
@@ -223,7 +220,6 @@ def coil_hotspot_mm(coil: Coil) -> npt.NDArray[np.float64]:
         best = np.array([grid[k, 0], grid[k, 1], 0.0])
         lo, hi = best[:2] - 2.0 * step, best[:2] + 2.0 * step
         step /= 4.0
-    _hotspot_cache[coil] = best
     return best
 
 
@@ -418,7 +414,7 @@ def search_contact(
     hotspot = coil_hotspot_mm(coil)[:2]
     lever = coil_lever_mm(coil)
     offset = float(np.hypot(*hotspot))
-    clusters = contact_clusters(coil.contact_m)
+    clusters = contact_clusters(coil)
     dipoles = coil_arrays(coil)
     cmap = build_contact_map(
         ctx,
@@ -523,12 +519,7 @@ def _certify(ctx, coil, tf, cmap, clusters, x, f, didt, magnitude) -> ContactSea
     order = order[f[order] >= f.max() - _CERT_MARGIN * abs(f.max())]
     keep = np.array(_distinct(x, order))
     frames, _, flags = contact_frames(cmap, clusters, cp.asarray(x[keep]))
-    if coil.casing_m is not None:
-        frames, clear_k = certify_frames(
-            ctx, certificate_casing(coil.casing_m), cmap.clearance_mm, frames
-        )
-    else:
-        clear_k = np.full(len(keep), np.nan)
+    frames, clear_k = certify_frames(ctx, casing_triangles(coil), cmap.clearance_mm, frames)
     exact_k = exact_functional(tf, coil, frames, didt)
     obj_k = cp.linalg.norm(exact_k, axis=1) if magnitude else exact_k[:, 0]
     obj_k, exact_h, frames_h, bad = _fetch(obj_k, exact_k, frames, flags.max())
@@ -552,5 +543,5 @@ def _certify(ctx, coil, tf, cmap, clusters, x, f, didt, magnitude) -> ContactSea
         n_agree=0,
         n_scored=0,
         n_sampled=0,
-        clearance_mm=float(np.asarray(clear_k)[k]),
+        clearance_mm=float(clear_k[k]),
     )

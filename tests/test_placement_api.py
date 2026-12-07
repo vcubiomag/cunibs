@@ -141,7 +141,7 @@ def test_a_rest_is_the_lowest_seat_and_clears_the_scalp(cp, sphere, coil_name):
         for az, polar in ((180.0, 40.0), (60.0, 10.0), (-30.0, 55.0))
     ]
     poses, rests = _place(sphere, coil, *sites)
-    clusters = contact_clusters(coil.contact_m)
+    clusters = contact_clusters(coil)
     for pose, rest in zip(poses, rests, strict=True):
         assert pose.clearance_mm >= 4.0 - 1e-3
         assert pose.tilt_deg <= 20.0 + 1e-9

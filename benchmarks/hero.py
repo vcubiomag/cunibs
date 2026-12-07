@@ -49,7 +49,7 @@ def _sweep_frames(subject, coil, roi, radius_mm: float, angle_deg: float):
     ctx = subject.context
     hotspot = coil_hotspot_mm(coil)[:2]
     offset = float(np.hypot(*hotspot))
-    clusters = contact_clusters(coil.contact_m)
+    clusters = contact_clusters(coil)
     press = press_frame(ctx, cp.asnumpy(roi.barycenter_mm))
     cmap = build_contact_map(
         ctx,

@@ -21,12 +21,13 @@ from cunibs.placement.contact import (
     CERTIFY_TOL_MM,
     PressFrame,
     casing_contacts,
+    casing_triangles,
     certify_frames,
     contact_clusters,
     contact_frames,
 )
 from cunibs.placement.pose import CoilIntersectsHeadWarning, CoilPose
-from cunibs.placement.rest import axis_map, casing_triangles
+from cunibs.placement.rest import axis_map
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -63,7 +64,7 @@ def axis_lifts(
     """How far each pose's coil must move out along its own axis for its casing samples to clear
     the scalp by ``clearance_mm``, negative where it could move in; ``-inf`` where nothing on
     the scalp lies under any sample."""
-    clusters = contact_clusters(coil.contact_m)
+    clusters = contact_clusters(coil)
     seats = []
     for m in matrices:
         cmap = axis_map(ctx, _axis_frame(m), clusters, clearance_mm)

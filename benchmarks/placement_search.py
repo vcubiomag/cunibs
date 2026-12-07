@@ -83,7 +83,7 @@ def _grid(subject, coil, roi, clearance_mm: float):
     ctx = subject.context
     hotspot = coil_hotspot_mm(coil)[:2]
     offset = float(np.hypot(*hotspot))
-    clusters = contact_clusters(coil.contact_m)
+    clusters = contact_clusters(coil)
     cmap = build_contact_map(
         ctx,
         press_frame(ctx, cp.asnumpy(roi.barycenter_mm)),

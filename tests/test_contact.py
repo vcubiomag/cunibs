@@ -118,7 +118,7 @@ def test_contact_map_is_exact_at_its_nodes(cp, sphere):
         t2=np.array([0.0, 1.0, 0.0]),
         n0=np.array([0.0, 0.0, 1.0]),
     )
-    clusters = contact_clusters(Coil.load("MagStim_D70").contact_m)
+    clusters = contact_clusters(Coil.load("MagStim_D70"))
     cmap = build_contact_map(sphere, frame, CLEARANCE_MM, 40.0, 20.0, clusters)
     nx, ny = cmap.shape
     h = cp.asnumpy(cmap.height).reshape(nx, ny)
@@ -157,7 +157,7 @@ def test_a_pose_rests_only_where_scalp_lies_under_its_origin(cp, sphere):
         t2=np.array([0.0, 1.0, 0.0]),
         n0=np.array([0.0, 0.0, 1.0]),
     )
-    clusters = contact_clusters(Coil.load("MagStim_D70").contact_m)
+    clusters = contact_clusters(Coil.load("MagStim_D70"))
     tri = cp.asnumpy(sphere.skin_verts)
     hole = np.array([30.0, 0.0, math.sqrt(R_MM**2 - 30.0**2)])
     # On the axis, near the outline, over the hole, and past the outline at 94 mm.
@@ -201,7 +201,7 @@ def test_seated_poses_rest_at_the_clearance(cp, sphere):
     from cunibs import Coil
     from cunibs.placement.contact import (
         build_contact_map,
-        certificate_casing,
+        casing_triangles,
         certify_frames,
         contact_clusters,
         contact_frames,
@@ -209,7 +209,7 @@ def test_seated_poses_rest_at_the_clearance(cp, sphere):
     )
 
     coil = Coil.load("MagStim_D70")
-    clusters = contact_clusters(coil.contact_m)
+    clusters = contact_clusters(coil)
     frame = press_frame(sphere, np.array([0.0, 0.0, R_MM]))
     cmap = build_contact_map(
         sphere,
@@ -240,9 +240,7 @@ def test_seated_poses_rest_at_the_clearance(cp, sphere):
         assert near.size, "a seated coil touches the scalp"
         d = _point_tri_dist(near, tri).min()
         assert CLEARANCE_MM - 0.02 <= d <= CLEARANCE_MM + 0.02
-    certified, clearance = certify_frames(
-        sphere, certificate_casing(coil.casing_m), CLEARANCE_MM, frames
-    )
+    certified, clearance = certify_frames(sphere, casing_triangles(coil), CLEARANCE_MM, frames)
     assert (clearance >= CLEARANCE_MM - 1e-3).all()
     moved = cp.asnumpy(cp.linalg.norm(certified[:, :3, 3] - frames[:, :3, 3], axis=1))
     assert (moved <= 0.1).all()
@@ -319,7 +317,7 @@ def test_seats_match_the_highest_contact_point(cp, sphere):
     )
 
     for name in ("MagStim_D70", "MagStim_DCC"):
-        clusters = contact_clusters(Coil.load(name).contact_m)
+        clusters = contact_clusters(Coil.load(name))
         frame = press_frame(sphere, np.array([0.0, 0.0, R_MM]))
         cmap = build_contact_map(
             sphere, frame, CLEARANCE_MM, 25.0 + clusters.margin_mm, 30.0, clusters

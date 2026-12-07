@@ -9,13 +9,13 @@ does not depend on what is evaluated with it.
 
 from __future__ import annotations
 
-import weakref
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
+from cunibs._common import weak_cache
 from cunibs.solver import (
     adjoint_records,
     qtree_at,
@@ -191,18 +191,10 @@ def build_source_tree(nodes_mm: cp.ndarray, leaf_size: int = LEAF_SIZE) -> Sourc
     )
 
 
-_tree_cache: dict[int, SourceTree] = {}
-
-
+@weak_cache
 def source_tree(ctx: SolverContext) -> SourceTree:
     """The subject's node octree, built once per context."""
-    key = id(ctx)
-    tree = _tree_cache.get(key)
-    if tree is None:
-        tree = build_source_tree(ctx.nodes_mm)
-        _tree_cache[key] = tree
-        weakref.finalize(ctx, _tree_cache.pop, key, None)
-    return tree
+    return build_source_tree(ctx.nodes_mm)
 
 
 @dataclass(frozen=True, eq=False)

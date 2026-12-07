@@ -40,7 +40,7 @@ class _Problem:
         self.coil = Coil.load("MagStim_D70")
         self.hotspot = coil_hotspot_mm(self.coil)[:2]
         self.lever = coil_lever_mm(self.coil)
-        self.clusters = contact_clusters(self.coil.contact_m)
+        self.clusters = contact_clusters(self.coil)
         self.dipoles = coil_arrays(self.coil)
         offset = float(np.hypot(*self.hotspot))
         frame = press_frame(sphere, np.array([0.0, 0.0, radius]))

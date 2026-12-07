@@ -15,7 +15,6 @@ exact casing triangles.
 from __future__ import annotations
 
 import math
-import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -28,7 +27,7 @@ from cunibs.placement.contact import (
     ContactMap,
     PressFrame,
     build_contact_map,
-    certificate_casing,
+    casing_triangles,
     certify_frames,
     contact_clusters,
     contact_frames,
@@ -67,28 +66,6 @@ MIDLINE_MM = 5.0
 # A posterior direction shorter than this fraction of the site's distance from the ear axis is
 # too close to that axis to define one.
 _POSTERIOR_MIN = 0.05
-# Each casing point is placed as a triangle this small when a coil has no casing, so the exact
-# clearance kernel measures its dipoles as points.
-_POINT_TRI_MM = 1e-3
-_point_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-
-
-def casing_triangles(coil: Coil) -> cp.ndarray:
-    """The triangles ``(T, 3, 3)`` (coil frame, fp32 mm) that a coil's clearance is measured on:
-    its casing, or its dipoles as points for a coil without one."""
-    if coil.casing_m is not None:
-        return certificate_casing(coil.casing_m)
-    cached = _point_cache.get(coil)
-    if cached is None:
-        p = coil.positions_m * 1e3
-        tri = np.stack(
-            [p, p + [_POINT_TRI_MM, 0.0, 0.0], p + [0.0, _POINT_TRI_MM, 0.0]], axis=1
-        )
-        cached = cp.asarray(tri, dtype=cp.float32)
-        _point_cache[coil] = cached
-    return cached
-
-
 # Each scalp triangle's area-weighted normal when its closest point lies within the radius of p and
 # it faces along f, else zero; the sum is the disc's mean normal. The closest point, not the
 # centroid, decides, so a mesh coarser than the disc still has the triangle under p in it.
@@ -378,7 +355,7 @@ def place_sites(
     centers = [_resolve_center(s, electrodes) for s in sites]
     frames = site_frames(ctx, np.stack(centers))
     axes = [handle_axis(f, s, fiducials) for f, s in zip(frames, sites, strict=True)]
-    clusters = contact_clusters(coil.contact_m)
+    clusters = contact_clusters(coil)
     rests = []
     for frame, site, h in zip(frames, sites, axes, strict=True):
         theta = math.atan2(float(h @ frame.t2), float(h @ frame.t1))
