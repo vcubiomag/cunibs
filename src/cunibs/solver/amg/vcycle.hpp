@@ -16,7 +16,8 @@
 // Per level l (finest = 0, all but the coarsest): A_l as fp16 CSR with a per-row fp32 scale,
 // dinv_l = 1 / guard(d_l) with the l1 diagonal d (the relaxation is in the Chebyshev
 // coefficients, not here), and the smoothed prolongator P_l with its transpose R_l, both fp32
-// CSR. The coarsest level is only the precomputed dense inverse.
+// CSR, which the finest level also packs to fp16. The coarsest level is only the precomputed
+// dense inverse.
 //
 // The operator is stored as a_ij / max_j|a_ij| in fp16, and the row total is scaled back up after
 // the reduction. The row scale is not optional: the stiffness spans more dynamic range than fp16

@@ -85,8 +85,6 @@ PcgAmgSolver::PcgAmgSolver(int n, int nnz, const int* row_ptr, const int* col_id
                "create(join_event)");
     join_event_.reset(event);
 
-    // The deflation support: rows whose sum is more than a rounding residue of their l1 norm. On a
-    // grounded conductivity operator that is the ground node's neighbours.
     // Everything here is on the caller's stream, which a non-blocking solve_stream_ does not
     // wait for, so it is drained before any solve can start.
     {

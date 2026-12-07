@@ -66,70 +66,6 @@ static_assert(std::ranges::all_of(kTprChoices,
                                   [](int tpr) { return kWarp % tpr == 0 && kBlock % tpr == 0; }),
               "every threads-per-row choice must divide both the warp and the block");
 
-// One warp fraction per row: strided partial products over the row's nonzeros, then a
-// fixed-order shuffle reduction leaving the row total in lane 0. Threads whose row is past the
-// end still reach the shuffle with zero accumulators, which is why the mask is the full warp.
-// The fixed order is what keeps an apply run-to-run deterministic.
-//
-// TPR is a template argument so the strided loop and the shuffle tree fold. It is a property of
-// the level's operator and never of K, which is what keeps a placement's result identical at every
-// block width.
-// acc plus the term a slot adds: in the plain form v x_col; in the difference form (DIFF)
-// v (x_col - x_row), except for the diagonal slot, which only a row with a nonzero sum keeps,
-// holding that sum.
-template <bool DIFF>
-__device__ __forceinline__ float slot_term(int raw, float v, float xc, float xr, float acc) {
-    if constexpr (DIFF) return __fmaf_rn(v, (raw == 0) ? xc : xc - xr, acc);
-    return __fmaf_rn(v, xc, acc);
-}
-
-template <int K, int TPR, bool DIFF>
-__device__ __forceinline__ void row_spmv(int n, const int* __restrict__ row_ptr,
-                                         const std::int16_t* __restrict__ cols,
-                                         const __half* __restrict__ vals,
-                                         const float* __restrict__ x, int row, int lane,
-                                         cuda::std::array<float, K>& sum) {
-    constexpr int U = kRoundSlots<K, TPR>;
-    sum = {};
-    if (row < n) {
-        const WidthView<const float, K> xv_rows(x, n);
-        cuda::std::array<float, K> xr{};
-        if constexpr (DIFF) load_row<K>(&xv_rows(row, 0), xr);
-        const int row_e = row_ptr[row + 1];
-        if constexpr (U == 1) {
-            for (int j = row_ptr[row] + lane; j < row_e; j += TPR) {
-                const float v = __half2float(vals[j]);
-                const int raw = DIFF ? cols[j] : 0;
-                cuda::std::array<float, K> xv;
-                load_row<K>(&xv_rows(slot_column(cols, j, row), 0), xv);
-#pragma unroll
-                for (int c = 0; c < K; ++c) sum[c] = slot_term<DIFF>(raw, v, xv[c], xr[c], sum[c]);
-            }
-        }
-        for (int j = row_ptr[row] + lane; U > 1 && j < row_e; j += U * TPR) {
-            int col[U], raw[U];
-            slot_columns<U>(cols, row, j, TPR, row_e, col, raw);
-            float v[U];
-            cuda::std::array<float, K> xv[U];
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                const bool in = j + u * TPR < row_e;
-                v[u] = in ? __half2float(vals[j + u * TPR]) : 0.0f;
-                if (in) load_row<K>(&xv_rows(col[u], 0), xv[u]);
-            }
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                if (j + u * TPR < row_e) {
-#pragma unroll
-                    for (int c = 0; c < K; ++c)
-                        sum[c] = slot_term<DIFF>(raw[u], v[u], xv[u][c], xr[c], sum[c]);
-                }
-            }
-        }
-    }
-    warp_reduce_sum<TPR>(sum);
-}
-
 // Whether the operator kernels issue the row's own operands before the gather instead of after the
 // reduction. Single width only: there the row-local loads are a few words whose latency the gather
 // can hide, while at k = 8 they are 24 live floats per row and cost more occupancy than they save.
@@ -183,7 +119,7 @@ __global__ void __launch_bounds__(kBlock)
     };
     if (kHoistEpilogue<K> && owner) load_operands();
     cuda::std::array<float, K> sum;
-    row_spmv<K, TPR, DIFF>(n, row_ptr, cols, vals, x, row, lane, sum);
+    row_spmv<K, TPR, DIFF, __half>(n, row_ptr, cols, vals, x, row, lane, sum);
     if (owner) {
         if (!kHoistEpilogue<K>) load_operands();
         cuda::std::array<float, K> res;
@@ -307,7 +243,7 @@ __global__ void __launch_bounds__(kBlock)
     };
     if (kHoistEpilogue<K> && owner) load_operands();
     cuda::std::array<float, K> sum;
-    row_spmv<K, TPR, DIFF>(n, row_ptr, cols, vals, x_cur, row, lane, sum);
+    row_spmv<K, TPR, DIFF, __half>(n, row_ptr, cols, vals, x_cur, row, lane, sum);
     if (owner) {
         if (!kHoistEpilogue<K>) load_operands();
         // Plain, not __restrict__: x_out is allowed to alias x_prev, and from the second step

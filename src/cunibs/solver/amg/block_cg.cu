@@ -1,7 +1,7 @@
 // Mixed-precision CG kernels, templated on the number of right-hand sides K, following the
 // policy vcycle.cu sets: every step is written once and the single-RHS path is the K = 1
 // instantiation. K chains run in lockstep sharing each matrix read. All dense operands are
-// row-major (n, k) so the k values of one mesh node are contiguous; col_idx/vals are read
+// row-major (n, k) so the k values of one mesh node are contiguous; cols/vals are read
 // once per nnz and reused across the k columns. Every reduction is a fixed-order two-stage
 // tree per column, so results are run-to-run deterministic and each column's arithmetic is
 // independent of its neighbours.
@@ -62,7 +62,7 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
 // eight-byte loads at x[col * K + c] per nonzero, to addresses unrelated to its warp
 // neighbours'. A warp then generates up to 32 distinct wavefronts for data occupying eight and
 // the kernel saturates L1 request throughput well before DRAM. Giving each lane one column
-// instead makes col_idx[j] and vals[j] broadcasts across a row's K lanes and turns the gather
+// instead makes cols[j] and vals[j] broadcasts across a row's K lanes and turns the gather
 // into one coalesced wavefront. Below K = 4 the strided form still wins, because two lanes per
 // row cannot hide the row loop.
 //
@@ -125,12 +125,7 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
 // zero either way. The operator iterated on is therefore the fp64 one with its off-diagonals
 // rounded to fp32: an exact conductivity operator for edge weights perturbed by 6e-8. The fp64
 // operator still decides convergence, through the true-residual check in solver.cpp.
-__device__ __forceinline__ float diff_term(const std::int16_t* __restrict__ cols, int j, float v,
-                                           float xc, float xr, float acc) {
-    const float d = (cols[j] == 0) ? xc : xc - xr;
-    return __fmaf_rn(v, d, acc);
-}
-
+//
 // Every width runs this strided form. With fp32 operands a row's K values are one or two vector
 // loads, so the L1 request limit that sends the fp64 kernel to column lanes at K >= 4 does not
 // bind, and one kernel gives every width the same association by construction.
@@ -141,48 +136,8 @@ __global__ void __launch_bounds__(kBlock, kSpmvMinBlocks)
                        const float* __restrict__ x, float* __restrict__ y) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) / kTpr;
     const int lane = threadIdx.x % kTpr;
-    cuda::std::array<float, K> sum{};
-    if (row < n) {
-        const WidthView<const float, K> xv(x, n);
-        cuda::std::array<float, K> xr;
-        load_row<K>(&xv(row, 0), xr);
-        // Rounds of U slots, every load of a round issued before any is used; each lane still
-        // takes its slots in order, so the sums are the plain strided loop's.
-        constexpr int U = kRoundSlots<K, kTpr>;
-        const int row_e = row_ptr[row + 1];
-        if constexpr (U == 1) {
-            for (int j = row_ptr[row] + lane; j < row_e; j += kTpr) {
-                const float v = vals[j];
-                cuda::std::array<float, K> xc;
-                load_row<K>(&xv(slot_column(cols, j, row), 0), xc);
-#pragma unroll
-                for (int c = 0; c < K; ++c) sum[c] = diff_term(cols, j, v, xc[c], xr[c], sum[c]);
-            }
-        }
-        for (int j = row_ptr[row] + lane; U > 1 && j < row_e; j += U * kTpr) {
-            int col[U], raw[U];
-            slot_columns<U>(cols, row, j, kTpr, row_e, col, raw);
-            float v[U];
-            cuda::std::array<float, K> xc[U];
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                const bool in = j + u * kTpr < row_e;
-                v[u] = in ? vals[j + u * kTpr] : 0.0f;
-                if (in) load_row<K>(&xv(col[u], 0), xc[u]);
-            }
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                if (j + u * kTpr < row_e) {
-#pragma unroll
-                    for (int c = 0; c < K; ++c) {
-                        const float d = (raw[u] == 0) ? xc[u][c] : xc[u][c] - xr[c];
-                        sum[c] = __fmaf_rn(v[u], d, sum[c]);
-                    }
-                }
-            }
-        }
-    }
-    warp_reduce_sum<kTpr>(sum);
+    cuda::std::array<float, K> sum;
+    row_spmv<K, kTpr, true, float>(n, row_ptr, cols, vals, x, row, lane, sum);
     if (row < n && lane == 0) store_row<K>(&WidthView<float, K>(y, n)(row, 0), sum);
 }
 
@@ -217,7 +172,9 @@ __global__ void __launch_bounds__(kBlock, K >= 8 ? 4 : kSpmvMinBlocks)
                 cuda::std::array<float, K> xc;
                 load_row<K>(&xv(slot_column(cols, j, row), 0), xc);
 #pragma unroll
-                for (int c = 0; c < K; ++c) part[c] = diff_term(cols, j, v, xc[c], xr[c], part[c]);
+                for (int c = 0; c < K; ++c) {
+                    part[c] = slot_term<true>(cols[j], v, xc[c], xr[c], part[c]);
+                }
             }
             const int term = seg_term[g];
 #pragma unroll
@@ -795,7 +752,7 @@ __global__ void bcg_residual_kernel(int n, const double* __restrict__ b,
     const WidthView<float, K> rv(r, n);
     cuda::std::array<bool, K> keep;
 #pragma unroll
-    for (int c = 0; c < K; ++c) keep[c] = write == nullptr || write[c] != 0.0;
+    for (int c = 0; c < K; ++c) keep[c] = marked(write, c);
     cuda::std::array<double, K> local;
 #pragma unroll
     for (int c = 0; c < K; ++c) local[c] = 0.0;
