@@ -137,6 +137,44 @@ def test_device_push_matches_the_host_solve(cp):
 
 
 @pytest.mark.gpu
+def test_a_flat_coil_on_a_flat_scalp_is_pushed_clear(cp, sphere, monkeypatch):
+    """A flat casing resting on a flat scalp has thousands of triangles at the clearance at once,
+    more than the device's push holds, so the host solves that pose."""
+    from cunibs import Coil
+    from cunibs.placement import contact
+
+    lattice = np.arange(-200.0, 200.0, 5.0)
+    x, y = (g.ravel() for g in np.meshgrid(lattice, lattice, indexing="ij"))
+    corner = np.stack([x, y, np.zeros_like(x)], axis=1)
+    dx, dy = np.array([5.0, 0.0, 0.0]), np.array([0.0, 5.0, 0.0])
+    tri = np.concatenate(
+        [
+            np.stack([corner, corner + dx, corner + dx + dy], axis=1),
+            np.stack([corner, corner + dx + dy, corner + dy], axis=1),
+        ]
+    )
+    scalp = type(sphere)(tri, cp)
+    casing = contact.casing_triangles(Coil.load("MagStim_D70"))
+
+    solved = []
+    host_solve = contact._min_push
+    monkeypatch.setattr(
+        contact, "_min_push", lambda n, need: solved.append(len(need)) or host_solve(n, need)
+    )
+    # The coil's z axis points down at the scalp, its lowest face 10 um short of the clearance.
+    frame = np.diag([1.0, -1.0, -1.0, 1.0])
+    frame[2, 3] = float(casing[:, :, 2].max()) + CLEARANCE_MM - 0.01
+    out, clear = contact.certify_frames(scalp, casing, CLEARANCE_MM, cp.asarray(frame[None]))
+
+    assert solved and solved[0] > 512
+    assert clear[0] >= CLEARANCE_MM - contact.CERTIFY_TOL_MM
+    moved = cp.asnumpy(out[0, :3, 3]) - frame[:3, 3]
+    np.testing.assert_allclose(
+        moved, [0.0, 0.0, 0.01 + 0.5 * contact.CERTIFY_TOL_MM], atol=1e-5
+    )
+
+
+@pytest.mark.gpu
 def test_contact_map_is_exact_at_its_nodes(cp, sphere):
     """Each node's height is the highest point of its vertical line within the clearance of a
     scalp triangle, checked against the closed form of the thickened sphere and a brute force."""
