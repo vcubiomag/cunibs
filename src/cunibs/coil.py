@@ -44,24 +44,31 @@ class Coil:
     _equivalent: npt.NDArray[np.float64] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        positions = np.asarray(self.positions_m, dtype=np.float64)
-        moments = np.asarray(self.moments, dtype=np.float64)
+        # Copies, read-only: the device arrays cached per coil would not follow an edit.
+        positions = np.array(self.positions_m, dtype=np.float64)
+        moments = np.array(self.moments, dtype=np.float64)
         if positions.ndim != 2 or positions.shape[1] != 3 or moments.shape != positions.shape:
             raise ValueError(
                 f"Coil positions and moments must both be (n, 3), got {positions.shape} and "
                 f"{moments.shape}."
             )
-        object.__setattr__(self, "positions_m", positions)
-        object.__setattr__(self, "moments", moments)
-        if not (np.isfinite(self.positions_m).all() and np.isfinite(self.moments).all()):
+        if not (np.isfinite(positions).all() and np.isfinite(moments).all()):
             raise ValueError("Coil positions and moments must be finite.")
+        casing = None
         if self.casing_m is not None:
-            casing = np.ascontiguousarray(self.casing_m, dtype=np.float64)
+            casing = np.array(self.casing_m, dtype=np.float64, order="C")
             if casing.ndim != 3 or casing.shape[1:] != (3, 3) or not np.isfinite(casing).all():
                 raise ValueError(
                     f"Coil casing must be finite (T, 3, 3) triangles, got shape {casing.shape}."
                 )
-            object.__setattr__(self, "casing_m", casing)
+        for name, array in (
+            ("positions_m", positions),
+            ("moments", moments),
+            ("casing_m", casing),
+        ):
+            if array is not None:
+                array.setflags(write=False)
+            object.__setattr__(self, name, array)
 
     @cached_property
     def contact_m(self) -> npt.NDArray[np.float64]:

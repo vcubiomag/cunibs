@@ -193,6 +193,19 @@ def test_coil_rejects_dipoles_that_are_not_paired_three_vectors(positions, momen
         Coil(positions, moments)
 
 
+def test_coil_keeps_its_own_read_only_arrays():
+    """The device arrays cached per coil would not follow an edit of the host ones."""
+    positions, moments = np.zeros((2, 3)), np.ones((2, 3))
+    casing = np.zeros((1, 3, 3))
+    coil = Coil(positions, moments, casing_m=casing)
+    positions += 1.0
+    casing += 1.0
+    assert not coil.positions_m.any() and not coil.casing_m.any()
+    for array in (coil.positions_m, coil.moments, coil.casing_m):
+        with pytest.raises(ValueError, match="read-only"):
+            array[0] = 5.0
+
+
 def test_coil_takes_any_array_like_as_float64():
     c = Coil([[0, 0, 0]], np.ones((1, 3), np.float32))
     assert c.positions_m.dtype == c.moments.dtype == np.float64
