@@ -24,8 +24,6 @@ from cunibs.fem.assembly import (
     stiffness_pattern,
 )
 from cunibs.fem.solve import (
-    DEFAULT_MAX_ITERS,
-    DEFAULT_TOLERANCE,
     GroundedSolver,
     SolverContext,
     build_native_vcycle,
@@ -181,8 +179,8 @@ def build_conductivity_uq_precompute(
         perturbed_tags=perturbed_tags,
         solver=solver,
         terms=terms,
-        tolerance=DEFAULT_TOLERANCE,
-        max_iters=DEFAULT_MAX_ITERS,
+        tolerance=solver.tolerance,
+        max_iters=solver.max_iters,
         affine_has_base=has_base,
         tet_part=tet_part,
         neg_vc=cp.ascontiguousarray(-(ctx.vols * cond)),
