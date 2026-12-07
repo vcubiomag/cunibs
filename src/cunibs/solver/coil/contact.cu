@@ -445,6 +445,9 @@ __device__ __forceinline__ int field_level(float rho, float r0, int n_levels) {
 }
 
 constexpr int kUnsampled = 4;
+// A generation raises its run's flags this far up, where no team reads them on entry, and the
+// update folds them down: every team of a run sees the run as it was when its launch began.
+constexpr int kRaisedShift = 16;
 
 // A pose is scored by a team of kTeamWarps warps, a whole block: a fixed split, so a pose's
 // arithmetic does not depend on how many poses are scored with it. red is the block's shared
@@ -910,7 +913,7 @@ __global__ void __launch_bounds__(kTeam, 6)
             const double f = objective_of<D>(e, magnitude);
             if (isnan(f)) flags |= kUnsampled;
             S.score[blockIdx.x] = flags ? -CUDART_INF : f;
-            if (flags) atomicOr(S.flags + run, flags);
+            if (flags) atomicOr(S.flags + run, flags << kRaisedShift);
         }
     }
 }
@@ -928,8 +931,13 @@ __global__ void __launch_bounds__(kEvolveBlock)
     const int run = static_cast<int>(blockIdx.x);
     if (S.done[run]) return;
     if (S.flags[run]) {
-        // Anything but an unsampled node is a fault the search cannot resume from.
-        if (threadIdx.x == 0 && (S.flags[run] & ~kUnsampled)) S.done[run] = 1;
+        if (threadIdx.x == 0) {
+            const int raised = S.flags[run];
+            const int folded = (raised | raised >> kRaisedShift) & ((1 << kRaisedShift) - 1);
+            S.flags[run] = folded;
+            // Anything but an unsampled node is a fault the search cannot resume from.
+            if (folded & ~kUnsampled) S.done[run] = 1;
+        }
         return;
     }
     const double* score = S.score + static_cast<std::int64_t>(run) * K.lam;
@@ -1548,6 +1556,8 @@ __global__ void __launch_bounds__(kBlock)
     __shared__ int n_rows, n_groups, n_idx;
     __shared__ int idx[kPushRows];
     __shared__ float red_f[kBlock / kWarp];
+    // Its own array: a warp can reach the count below while another still reads red_f above.
+    __shared__ int red_n[kBlock / kWarp];
     __shared__ double red_d[kBlock / kWarp];
     __shared__ long long red_r[kBlock / kWarp];
     const int p = static_cast<int>(blockIdx.x);
@@ -1575,10 +1585,10 @@ __global__ void __launch_bounds__(kBlock)
         const int t = base + tid;
         const bool take = t < n_casing && con[t].x < lim;
         const unsigned bal = __ballot_sync(kFullWarp, take);
-        if (lane == 0) red_f[warp] = __int_as_float(__popc(bal));
+        if (lane == 0) red_n[warp] = __popc(bal);
         __syncthreads();
         int before = n_rows;
-        for (int w = 0; w < warp; ++w) before += __float_as_int(red_f[w]);
+        for (int w = 0; w < warp; ++w) before += red_n[w];
         const int r = before + __popc(bal & ((1u << lane) - 1u));
         if (take && r < kPushRows) {
             const float4 c = con[t];
@@ -1592,7 +1602,7 @@ __global__ void __launch_bounds__(kBlock)
         __syncthreads();
         if (tid == 0) {
             int add = 0;
-            for (int w = 0; w < kBlock / kWarp; ++w) add += __float_as_int(red_f[w]);
+            for (int w = 0; w < kBlock / kWarp; ++w) add += red_n[w];
             n_rows += add;
         }
         __syncthreads();
