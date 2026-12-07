@@ -133,8 +133,7 @@ def test_draw_stats_moments_over_a_subset(cp):
     np.testing.assert_allclose(q, ref_sq, rtol=1e-15)
 
 
-def test_roi_means_match_the_forward_roi_mean(cp):
-    from cunibs import metrics
+def test_roi_means_match_numpy(cp):
     from cunibs.solver import roi_means
 
     rng = np.random.default_rng(7)
@@ -152,8 +151,10 @@ def test_roi_means_match_the_forward_roi_mean(cp):
     )  # fmt: skip
     for c, f in enumerate(fields):
         for r in range(2):
-            want = float(metrics.roi_mean(f, rois[r], weights[r]))
-            assert float(out[c, r]) == pytest.approx(want, rel=1e-13)
+            terms = cp.asnumpy(f)[cp.asnumpy(rois[r])].astype(np.float64) * cp.asnumpy(
+                weights[r]
+            )
+            assert float(out[c, r]) == pytest.approx(terms.sum(), rel=1e-13)
 
 
 def test_gram_matches_a_matrix_product(cp):

@@ -128,22 +128,14 @@ def _environment() -> dict[str, str]:
 
 
 def _roi_means(
-    fields: Sequence[cp.ndarray], record_rois: Mapping[str, ResolvedTarget]
+    fields: Sequence[cp.ndarray], rois: metrics.RoiSet
 ) -> list[dict[str, float] | None]:
     """Each field's volume-weighted mean ``|E|`` per ROI, reduced on the device and copied back
     together."""
-    if not record_rois:
+    if not rois.names:
         return [None] * len(fields)
-    means = cp.asnumpy(
-        cp.stack(
-            [
-                metrics.roi_mean(magn, roi.elem_idx, roi.weights)
-                for magn in fields
-                for roi in record_rois.values()
-            ]
-        )
-    ).reshape(len(fields), len(record_rois))
-    return [dict(zip(record_rois, row.tolist(), strict=True)) for row in means]
+    means = cp.asnumpy(metrics.roi_means(fields, rois))
+    return [dict(zip(rois.names, row.tolist(), strict=True)) for row in means]
 
 
 def _sites(
@@ -715,6 +707,7 @@ class Subject:
             tissues = self._needed_tissues(
                 retain.magnitude or retain.vectors or retain.nodal, record_rois
             )
+            rois = metrics.pack_rois(record_rois)
         op = self._recovery_operator(recovery, tissues)
         provenance = self._provenance(coil)
         # nodal_field resolves its region against tet_tags, so a nodal result needs the host
@@ -784,7 +777,7 @@ class Subject:
                     chunk_poses,
                     outs,
                     summaries,
-                    _roi_means(fields, record_rois),
+                    _roi_means(fields, rois),
                     strict=True,
                 )
             ]

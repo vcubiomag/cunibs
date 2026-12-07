@@ -27,7 +27,6 @@ from cunibs.solver import (
     gram_work_size,
     reconstruct_e_nodal_block,
     rhs_assemble_parts,
-    roi_means,
     row_dot_f32,
 )
 from cunibs.uq.result import ConductivityUQResult, SobolMaps, check_output_names
@@ -673,19 +672,8 @@ def run_conductivity_uq(
     stats_work = cp.empty(
         draw_stats_work_size(width, len(qs), int(gm.index.shape[0])), dtype=cp.uint8
     )
-    roi_names = list(record_rois)
-    roi_ptr = cp.asarray(
-        np.cumsum([0] + [int(record_rois[r].elem_idx.shape[0]) for r in roi_names]),
-        dtype=cp.int32,
-    )
-    roi_elem = cp.concatenate(
-        [cp.asarray(record_rois[r].elem_idx, dtype=cp.int32) for r in roi_names]
-        or [cp.empty(0, dtype=cp.int32)]
-    )
-    roi_weight = cp.concatenate(
-        [cp.asarray(record_rois[r].weights, dtype=cp.float64) for r in roi_names]
-        or [cp.empty(0, dtype=cp.float64)]
-    )
+    rois = metrics.pack_rois(record_rois)
+    roi_names = rois.names
     roi_out = cp.empty((width, len(roi_names)), dtype=cp.float64)
     roi_s = cp.empty((n_draws, len(roi_names)), dtype=cp.float64)
     pct_s = cp.empty((n_draws, len(percentiles)), dtype=cp.float64)
@@ -817,7 +805,7 @@ def run_conductivity_uq(
             foc_s[drawn] = out[:, n_pct]
             cog_s[drawn] = out[:, n_pct + 1 :]
         if roi_names:
-            roi_means(fields, roi_ptr, roi_elem, roi_weight, roi_out[: len(block)], stream)
+            metrics.roi_means(fields, rois, roi_out[: len(block)])
             roi_s[drawn] = roi_out[: len(block)]
 
     del b_blk, x_blk, v_blk, e_bufs, magns, rec, magn_stat
