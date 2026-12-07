@@ -193,10 +193,9 @@ def read_stl(stl_file: str | Path) -> npt.NDArray[np.float64]:
     )
 
 
-def sample_casing(
-    triangles_mm: npt.ArrayLike, spacing_mm: float = CASING_SPACING_MM
-) -> npt.NDArray[np.float64]:
-    """Points ``(M, 3)`` in mm covering the casing triangles at most ``spacing_mm`` apart.
+def sample_casing(triangles_mm: npt.ArrayLike) -> npt.NDArray[np.float64]:
+    """Points ``(M, 3)`` in mm covering the casing triangles at most :data:`CASING_SPACING_MM`
+    apart.
 
     Each triangle is sampled on a lattice stepped along its shortest edge and one long edge from
     their shared corner, each at its own count so a long thin triangle is not oversampled across
@@ -214,7 +213,9 @@ def sample_casing(
     a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
 
     def count(u: np.ndarray) -> np.ndarray:
-        return np.maximum(1, np.ceil(np.linalg.norm(u, axis=1) / spacing_mm)).astype(np.int64)
+        return np.maximum(1, np.ceil(np.linalg.norm(u, axis=1) / CASING_SPACING_MM)).astype(
+            np.int64
+        )
 
     n_ab, n_ac, n_bc = count(b - a), count(c - a), count(c - b)
     points = []

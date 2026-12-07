@@ -239,6 +239,12 @@ def _node_id_error(path: Path, what: str) -> ValueError:
     return ValueError(f"{path}: {what} references a node id outside the node table")
 
 
+def _check_node_ids(index: npt.NDArray[np.int32], n_nodes: int, path: Path, what: str) -> None:
+    # Viewed as unsigned, a negative index is a huge one, so one comparison covers both ends.
+    if index.size and index.view(np.dtype(np.uint32)).max() >= n_nodes:
+        raise _node_id_error(path, what)
+
+
 def _reindex_nodes(
     nodes_xyz: npt.NDArray[np.float64],
     tet_nodes: npt.NDArray[np.int32],
@@ -253,16 +259,15 @@ def _reindex_nodes(
     """
     num_nodes = nodes_xyz.shape[0]
     used = np.zeros(num_nodes, dtype=bool)
-    # Viewing as unsigned turns a negative index, meaning a node id of 0 or less in the
-    # file, into a huge one, so numpy's own bounds check covers both ends in one pass.
+    # A negative index, meaning a node id of 0 or less in the file, is a huge one viewed as
+    # unsigned, so numpy's own bounds check covers both ends in one pass.
     try:
         used[tet_nodes.view(np.dtype(np.uint32))] = True
     except IndexError:
         raise _node_id_error(path, "a tetrahedron") from None
 
     if used.all():
-        if surf_tris.size and surf_tris.view(np.dtype(np.uint32)).max() >= num_nodes:
-            raise _node_id_error(path, "a surface triangle")
+        _check_node_ids(surf_tris, num_nodes, path, "a surface triangle")
         return np.array(nodes_xyz), tet_nodes, surf_tris
 
     unique_ids = np.flatnonzero(used)
@@ -433,12 +438,8 @@ def parse_h5(mesh_file: Path) -> MeshArrays:
         raise ValueError(f"{mesh_file}: no tetrahedra")
     _reject_unknown_volume_tags(arrays.tet_tags, mesh_file)
     n_nodes = arrays.nodes_mm.shape[0]
-    for index, what in (
-        (arrays.tet_nodes, "a tetrahedron"),
-        (arrays.surf_tris, "a surface triangle"),
-    ):
-        if index.size and index.view(np.dtype(np.uint32)).max() >= n_nodes:
-            raise _node_id_error(mesh_file, what)
+    _check_node_ids(arrays.tet_nodes, n_nodes, mesh_file, "a tetrahedron")
+    _check_node_ids(arrays.surf_tris, n_nodes, mesh_file, "a surface triangle")
     _reject_nonfinite_nodes(arrays.nodes_mm, mesh_file)
     return arrays
 

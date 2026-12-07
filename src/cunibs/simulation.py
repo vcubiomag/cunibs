@@ -20,6 +20,7 @@ from cunibs import _files, metrics
 from cunibs._common import DEFAULT_REGION, NO_ROIS, as_point, check_didt
 from cunibs._memory import (
     library_memory_errors,
+    release_free_blocks,
     release_scratch,
     scratch_pool,
     unpooled,
@@ -419,21 +420,11 @@ class Subject:
                 self._copier = AsyncCopier()
             return self._copier
 
-    def _release_free_blocks(self) -> None:
-        """Return every free block a pool holds to the device, after an allocation failed.
-
-        Each pool only reclaims its own blocks when it runs out, so memory cached by one is out of
-        reach of the others until handed back. The default pool is the caller's, but its free
-        blocks are unused memory, and a failed allocation is the moment they are needed.
-        """
-        release_scratch()
-        cp.get_default_memory_pool().free_all_blocks()
-
     def _build[T](self, build: Callable[[], T]) -> T:
         """Run a build of cached state, giving each array it keeps its own allocation.
 
         Its temporaries come from the build's own arena (see :mod:`cunibs._memory`). A build that
-        runs out of memory is retried once after :meth:`_release_free_blocks`. Callers hold the
+        runs out of memory is retried once after :func:`release_free_blocks`. Callers hold the
         subject's lock.
         """
         with cp.cuda.using_allocator(unpooled):
@@ -442,7 +433,7 @@ class Subject:
             except MemoryError:
                 pass
             # Outside the handler, whose traceback keeps the failed attempt's arrays alive.
-            self._release_free_blocks()
+            release_free_blocks()
             return _published(build())
 
     @property
@@ -814,7 +805,7 @@ class Subject:
                     if copier is not None:
                         copier.drain()
                     held.clear()
-                    self._release_free_blocks()
+                    release_free_blocks()
                     continue
                 start += len(chunk)
                 if copier is None:
@@ -1040,7 +1031,7 @@ class Subject:
                 if reduced is None:
                     # Outside the handler, whose traceback keeps the failed attempt's arrays alive.
                     width //= 2
-                    self._release_free_blocks()
+                    release_free_blocks()
             yield reduced
 
     def iter_simulate_conductivity_uq(

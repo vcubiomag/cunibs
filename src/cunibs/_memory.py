@@ -69,6 +69,17 @@ def release_scratch() -> None:
             _scratch.free_all_blocks()
 
 
+def release_free_blocks() -> None:
+    """Return every free block a pool holds to the device, after an allocation failed.
+
+    Each pool only reclaims its own blocks when it runs out, so memory cached by one is out of
+    reach of the others until handed back. The default pool is the caller's, but its free blocks
+    are unused memory, and a failed allocation is the moment they are needed.
+    """
+    release_scratch()
+    cp.get_default_memory_pool().free_all_blocks()
+
+
 def _reraise(error: cp.cuda.runtime.CUDARuntimeError, size: int) -> NoReturn:
     """Raise a failed allocation: only CuPy's pools raise a MemoryError themselves."""
     if error.status == _CUDA_ERROR_MEMORY_ALLOCATION:
