@@ -898,11 +898,11 @@ def solve_placements_block(
 ) -> list[PlacementResult]:
     """Solve up to MAX_BLOCK placements with block kernels end to end.
 
-    ``transforms`` are the placements' ``(k, 4, 4)`` coil-to-head affines in mm, on the host:
+    ``transforms`` are the placements' ``(k, 4, 4)`` coil-to-head affines in mm:
     :attr:`~cunibs.CoilPose.matrix`, or :func:`~cunibs.fem.compute_coil_transforms` for scalp
-    points. All stages that read large placement-independent arrays (tet connectivity, weighted
-    gradients, node2corner, g) run once per chunk rather than once per placement, and the
-    linear solve shares every stiffness/hierarchy read across the k columns.
+    points. All stages that read large placement-independent arrays (tet connectivity, the RHS
+    operator, g) run once per chunk rather than once per placement, and the linear solve shares
+    every stiffness/hierarchy read across the k columns.
 
     Every chunk width reaches the same arithmetic, and :func:`solve_placement` is k = 1.
 
@@ -917,7 +917,7 @@ def solve_placements_block(
     always computed; ``E`` is otherwise neither stored nor, where the field is reconstructed per
     element and nothing else reads it, written.
     """
-    transforms = np.ascontiguousarray(transforms, dtype=np.float64)
+    transforms = np.ascontiguousarray(cp.asnumpy(transforms), dtype=np.float64)
     if transforms.ndim != 3 or transforms.shape[1:] != (4, 4):
         raise ValueError(
             f"solve_placements_block: transforms must be (k, 4, 4), got {transforms.shape}"

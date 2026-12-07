@@ -24,7 +24,7 @@ class SweptCoverage:
     margin_m: float
 
 
-@dataclass(eq=False)
+@dataclass(frozen=True, eq=False)
 class Grid:
     """Axis-aligned regular grid in metres.
 
@@ -35,8 +35,6 @@ class Grid:
     origin_m: tuple[float, float, float]
     spacing_m: tuple[float, float, float]
     shape: tuple[int, int, int]
-    # When set, sampling covers only the points this region can reach rather than the whole box.
-    coverage: SweptCoverage | None = None
 
     @property
     def n_points(self) -> int:
@@ -54,10 +52,6 @@ class Grid:
             o + s * (n - 1)
             for o, s, n in zip(self.origin_m, self.spacing_m, self.shape, strict=True)
         )
-
-    def world_to_index(self, points_m: cp.ndarray) -> cp.ndarray:
-        """Fractional index coordinates ``(3, N)``, one row per axis in order."""
-        return ((points_m - cp.asarray(self.origin_m)) / cp.asarray(self.spacing_m)).T
 
 
 def build_grid(dipole_positions_m: cp.ndarray, spacing_mm: float, margin_mm: float) -> Grid:

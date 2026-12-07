@@ -5,8 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from cunibs.adm.evaluate import place_coil_dipoles_batch
-from cunibs.adm.grid import Grid, build_grid
+from cunibs.adm.grid import build_grid
 
 pytestmark = pytest.mark.gpu
 
@@ -45,90 +44,7 @@ def test_build_grid_keeps_a_cell_on_an_axis_with_no_extent(cp):
     assert grid.shape[1:] == (2, 2)
 
 
-def test_world_to_index_roundtrip_is_integral(cp, dipole_cloud):
-    grid = build_grid(dipole_cloud, spacing_mm=3.0, margin_mm=8.0)
-    idx = cp.asnumpy(grid.world_to_index(_points_m(grid)))
-    assert idx.shape == (3, grid.n_points)
-
-    expected = np.stack(np.unravel_index(np.arange(grid.n_points), grid.shape))
-    np.testing.assert_allclose(idx, expected, atol=1e-9)
-
-
-def test_world_to_index_uses_each_axis_own_origin_and_spacing(cp):
-    grid = Grid(
-        origin_m=(-0.02, 0.05, 0.11),
-        spacing_m=(2e-3, 3e-3, 5e-3),
-        shape=(9, 7, 5),
-    )
-    query = np.array([[-0.02, 0.05, 0.11], [-0.018, 0.056, 0.125], [-0.004, 0.068, 0.13]])
-    np.testing.assert_allclose(
-        cp.asnumpy(grid.world_to_index(cp.asarray(query))),
-        [[0.0, 1.0, 8.0], [0.0, 2.0, 6.0], [0.0, 3.0, 4.0]],
-        atol=1e-9,
-    )
-
-
-def test_upper_m_is_the_last_sample_on_each_axis(cp, dipole_cloud):
-    """The last index is the bound the evaluate check compares against, so it must be a real sample."""
-    grid = build_grid(dipole_cloud, spacing_mm=3.0, margin_mm=8.0)
-    idx = grid.world_to_index(cp.asarray([grid.upper_m]))
-    np.testing.assert_allclose(cp.asnumpy(idx).ravel(), np.asarray(grid.shape) - 1.0, atol=1e-9)
-
-
-def test_place_coil_dipoles_batch_matches_numpy(cp, synthetic_coil):
-    rng = np.random.default_rng(3)
-    transforms = np.zeros((4, 4, 4))
-    for p in range(4):
-        q, _ = np.linalg.qr(rng.standard_normal((3, 3)))
-        transforms[p, :3, :3] = q * np.sign(np.linalg.det(q))
-        transforms[p, :3, 3] = rng.uniform(-100, 100, 3)
-        transforms[p, 3, 3] = 1.0
-
-    s, m = place_coil_dipoles_batch(
-        cp.asarray(transforms), synthetic_coil.positions_m, synthetic_coil.moments
-    )
-    for p in range(4):
-        rot, trans = transforms[p, :3, :3], transforms[p, :3, 3]
-        expected_s = (synthetic_coil.positions_m * 1e3 @ rot.T + trans) * 1e-3
-        np.testing.assert_allclose(cp.asnumpy(s[p]), expected_s, atol=1e-12)
-        np.testing.assert_allclose(cp.asnumpy(m[p]), synthetic_coil.moments @ rot.T, atol=1e-12)
-
-
-def test_place_batch_leaves_moments_alone_under_pure_translation(cp, synthetic_coil):
-    tf = cp.asarray(np.eye(4)[None].repeat(2, axis=0))
-    tf[:, :3, 3] = cp.asarray([[10.0, 20.0, 30.0], [-5.0, 0.0, 1.0]])
-    s, m = place_coil_dipoles_batch(tf, synthetic_coil.positions_m, synthetic_coil.moments)
-    for p in range(2):
-        np.testing.assert_array_equal(cp.asnumpy(m[p]), synthetic_coil.moments)
-    np.testing.assert_allclose(
-        cp.asnumpy(s[0]) - cp.asnumpy(s[1]), np.full((2, 3), [15e-3, 20e-3, 29e-3]), atol=1e-15
-    )
-
-
-def test_place_batch_agrees_with_the_dadt_placement(cp, cube_subject, figure8_coil):
-    """Dipoles placed here and then translated only give the dA/dt the kernel's own placement does."""
-    from cunibs.fem.placement import coil_dadt_at_nodes, compute_coil_transform
-
-    ctx = cube_subject.context
-    tf = compute_coil_transform(ctx, [50, 50, 120], [90, 150, 100], 4.0)
-    s, m = place_coil_dipoles_batch(
-        cp.asarray(tf[None]), figure8_coil.positions_m, figure8_coil.moments
-    )
-    trans = np.eye(4)
-    trans[:3, 3] = tf[:3, 3]
-    local = cp.asnumpy(s[0]) - tf[:3, 3] * 1e-3
-
-    placed = cp.asnumpy(coil_dadt_at_nodes(local, m[0], trans, 1e6, ctx.nodes_mm))
-    direct = cp.asnumpy(
-        coil_dadt_at_nodes(
-            figure8_coil.positions_m, figure8_coil.moments, tf, 1e6, ctx.nodes_mm
-        )
-    )
-    assert np.linalg.norm(direct) > 0.0
-    assert np.linalg.norm(placed - direct) / np.linalg.norm(direct) < 1e-6
-
-
-def test_coverage_grid_contains_all_rotations(cp, cube_subject, figure8_coil):
+def test_coverage_grid_contains_all_rotations(cube_subject, figure8_coil):
     """``_coverage_grid`` dilates by max|position| so any in-plane rotation stays inside."""
     from cunibs.adm.reciprocity import _coverage_grid
     from cunibs.fem.placement import compute_coil_transform
@@ -136,7 +52,7 @@ def test_coverage_grid_contains_all_rotations(cp, cube_subject, figure8_coil):
 
     ctx = cube_subject.context
     center = np.array([50.0, 50.0, 120.0])
-    grid = _coverage_grid(ctx, figure8_coil, center[None], 4.0, 3.0, 8.0)
+    grid, _ = _coverage_grid(ctx, figure8_coil, center[None], 4.0, 3.0, 8.0)
 
     tf = compute_coil_transform(ctx, center, center + [0, 50, 0], 4.0)
     x0, y0 = tf[:3, 0], tf[:3, 1]
@@ -148,8 +64,7 @@ def test_coverage_grid_contains_all_rotations(cp, cube_subject, figure8_coil):
         [proj + 50 * (np.cos(a) * y0 + np.sin(a) * x0) for a in angles],
         4.0,
     )
-    frames = cp.asarray(np.stack([p.matrix for p in sweep]))
-    s, _ = place_coil_dipoles_batch(frames, figure8_coil.positions_m, figure8_coil.moments)
-
-    pts = cp.asnumpy(s).reshape(-1, 3)
+    frames = np.stack([p.matrix for p in sweep])
+    placed_mm = np.einsum("nj,pij->pni", figure8_coil.positions_m * 1e3, frames[:, :3, :3])
+    pts = (placed_mm + frames[:, None, :3, 3]).reshape(-1, 3) * 1e-3
     assert np.all(pts >= grid.origin_m) and np.all(pts <= grid.upper_m)

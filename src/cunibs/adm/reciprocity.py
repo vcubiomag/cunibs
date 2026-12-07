@@ -49,7 +49,6 @@ if TYPE_CHECKING:
 # maximum, against the surrogate's own ~1e-3 error to a forward solve, and never changes the best
 # candidate.
 ADJOINT_TOLERANCE = DEFAULT_TOLERANCE
-ADJOINT_MAX_ITERS = 3000
 
 # One byte per (rho, h) raster cell: whether some profile entry lies within reach of its centre.
 # Each step is rounded on its own so that no contraction moves a cell on the edge.
@@ -182,7 +181,6 @@ def adjoint_potentials(
     ctx: SolverContext,
     target: ResolvedTarget,
     tolerance: float = ADJOINT_TOLERANCE,
-    max_iters: int = ADJOINT_MAX_ITERS,
 ) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
     """The adjoint potentials ``(D, n_nodes)``, every direction solved in one block, with the
     target's sorted elements and their order (see :func:`_sorted_roi`).
@@ -197,7 +195,7 @@ def adjoint_potentials(
     roi, roi_order = _sorted_roi(target)
     reduced = _adjoint_rhs(ctx, target, roi, roi_order)[solver.idx]
     # A direction the target cannot see has a zero right-hand side and solves to zero.
-    x, _ = solve_reduced(solver, reduced, tolerance=tolerance, max_iters=max_iters)
+    x, _ = solve_reduced(solver, reduced, tolerance=tolerance)
     del reduced
     lams = cp.zeros((n_dir, ctx.n_nodes), dtype=cp.float64)
     lams[:, solver.idx] = x.T
@@ -209,10 +207,9 @@ def solve_adjoint(
     target: ResolvedTarget,
     *,
     tolerance: float = ADJOINT_TOLERANCE,
-    max_iters: int = ADJOINT_MAX_ITERS,
 ) -> AdjointField:
     """Run the adjoint solves (:func:`adjoint_potentials`) and return the nodal weights ``W_n``."""
-    lams, roi, roi_order = adjoint_potentials(ctx, target, tolerance, max_iters)
+    lams, roi, roi_order = adjoint_potentials(ctx, target, tolerance)
     n_dir = int(lams.shape[0])
 
     # W_n = ¼ Σ_{e∋n} w_e with w_e = vol_e·σ_e·(G_e λ), less α_e ê on the ROI elements: the
@@ -413,8 +410,8 @@ def _reachable(grid: Grid, coverage: SweptCoverage) -> cp.ndarray:
     rho_hi = float(prof[:, 0].max()) + margin + cell
     h_lo = float(prof[:, 1].min()) - margin - cell
     h_hi = float(prof[:, 1].max()) + margin + cell
-    n_rho = int(cp.ceil(rho_hi / cell)) + 1
-    n_h = int(cp.ceil((h_hi - h_lo) / cell)) + 1
+    n_rho = math.ceil(rho_hi / cell) + 1
+    n_h = math.ceil((h_hi - h_lo) / cell) + 1
     rc = (cp.arange(n_rho, dtype=cp.float64) + 0.5) * cell
     hc = h_lo + (cp.arange(n_h, dtype=cp.float64) + 0.5) * cell
     reach_sq = (margin + cell * 0.5 * 2.0**0.5) ** 2
@@ -480,13 +477,6 @@ def _binned_sources(
     return src, w, cell_ptr, tile_box, near.astype(cp.uint8).ravel()
 
 
-def _reach_points(grid: Grid) -> cp.ndarray:
-    """The flat indices of the grid points to sample up front: the coverage's, or all of them."""
-    if grid.coverage is None:
-        return cp.arange(grid.n_points, dtype=cp.int64)
-    return cp.flatnonzero(_reachable(grid, grid.coverage))
-
-
 def _sampled_field(
     ctx: SolverContext,
     target: ResolvedTarget,
@@ -528,8 +518,9 @@ def _coverage_grid(
     distance_mm: float,
     spacing_mm: float,
     margin_mm: float,
-) -> Grid:
-    """Grid covering every coil dipole for the coil placed at any rotation on each center."""
+) -> tuple[Grid, SweptCoverage]:
+    """Grid covering every coil dipole for the coil placed at any rotation on each center, and
+    the part of it those dipoles can reach."""
     centers = cp.ascontiguousarray(cp.asarray(centers_mm, dtype=cp.float64).reshape(-1, 3))
     # No handle: only the translation and coil axis are read, which a rotation about it keeps.
     base = compute_coil_transforms(ctx, centers, None, distance_mm)
@@ -538,7 +529,7 @@ def _coverage_grid(
     pos = cp.asarray(coil.positions_m, dtype=cp.float64)
     reach_mm = float(cp.linalg.norm(pos, axis=1).max()) * 1e3
     grid = build_grid(origins_m, spacing_mm=spacing_mm, margin_mm=reach_mm + margin_mm)
-    grid.coverage = SweptCoverage(
+    coverage = SweptCoverage(
         origins_m=cp.ascontiguousarray(origins_m),
         axes=cp.ascontiguousarray(base[:, :3, 2]),
         profile_m=cp.ascontiguousarray(
@@ -546,7 +537,7 @@ def _coverage_grid(
         ),
         margin_m=margin_mm * 1e-3,
     )
-    return grid
+    return grid, coverage
 
 
 def build_reciprocity(
@@ -571,6 +562,8 @@ def build_reciprocity(
         raise ValueError(f"distance_mm must be non-negative and finite, got {distance_mm!r}.")
     if not (math.isfinite(tolerance) and tolerance > 0.0):
         raise ValueError(f"tolerance must be positive and finite, got {tolerance!r}.")
+    if not (math.isfinite(margin_mm) and margin_mm >= 0.0):
+        raise ValueError(f"margin_mm must be non-negative and finite, got {margin_mm!r}.")
     ctx = context_of(subject)
     centers = np.ascontiguousarray(cp.asnumpy(centers_mm), dtype=np.float64).reshape(-1, 3)
     # The field and what it holds come from the caller's allocator; the adjoint solve, the binning
@@ -578,8 +571,9 @@ def build_reciprocity(
     with build_arena() as arena:
         with arena.resident():
             resolved = resolve_target(ctx, target)
-            grid = _coverage_grid(ctx, coil, centers, distance_mm, spacing_mm, margin_mm)
-        points = _reach_points(grid)
+        grid, coverage = _coverage_grid(ctx, coil, centers, distance_mm, spacing_mm, margin_mm)
+        points = cp.flatnonzero(_reachable(grid, coverage))
+        del coverage
         adjoint = solve_adjoint(ctx, resolved, tolerance=tolerance)
         binned = tuple(arena.keep(a) for a in _binned_sources(adjoint, grid))
         # The float64 node weights are spent once binned, so they go before q is allocated.

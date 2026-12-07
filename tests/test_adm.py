@@ -6,6 +6,8 @@ oracle. Run on the small synthetic ``cube_mesh``.
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -48,21 +50,24 @@ def _pose_grid(coil, pose, spacing_mm, margin_mm):
     """A grid covering the coil's dipoles at ``pose``."""
     import cupy as cp
 
-    from cunibs.adm.evaluate import place_coil_dipoles_batch
     from cunibs.adm.grid import build_grid
 
-    s, _ = place_coil_dipoles_batch(
-        cp.asarray(pose.matrix[None]), coil.positions_m, coil.moments
-    )
-    return build_grid(s[0], spacing_mm=spacing_mm, margin_mm=margin_mm)
+    placed_mm = coil.positions_m * 1e3 @ pose.matrix[:3, :3].T + pose.matrix[:3, 3]
+    return build_grid(cp.asarray(placed_mm * 1e-3), spacing_mm=spacing_mm, margin_mm=margin_mm)
 
 
 def _sampled(adjoint, grid):
-    """The reciprocity field of ``adjoint`` on ``grid``, sampled wherever its coverage reaches."""
-    from cunibs.adm.reciprocity import _binned_sources, _reach_points, _sampled_field
+    """The reciprocity field of ``adjoint`` on ``grid``, sampled at every point."""
+    import cupy as cp
+
+    from cunibs.adm.reciprocity import _binned_sources, _sampled_field
 
     return _sampled_field(
-        adjoint.ctx, adjoint.target, grid, _binned_sources(adjoint, grid), _reach_points(grid)
+        adjoint.ctx,
+        adjoint.target,
+        grid,
+        _binned_sources(adjoint, grid),
+        cp.arange(grid.n_points, dtype=cp.int64),
     )
 
 
@@ -637,7 +642,9 @@ def test_dipoles_beside_the_scalp_with_a_grid_point_on_a_node(
     grid = build_grid(node_m[None], spacing_mm=3.0, margin_mm=8.0)
     origin, spacing = cp.asarray(grid.origin_m), cp.asarray(grid.spacing_m)
     nearest = origin + cp.rint((node_m - origin) / spacing) * spacing
-    grid.origin_m = tuple(cp.asnumpy(origin + (node_m - nearest) + 1e-8).tolist())
+    grid = dataclasses.replace(
+        grid, origin_m=tuple(cp.asnumpy(origin + (node_m - nearest) + 1e-8).tolist())
+    )
     recip = _sampled(adj, grid)
 
     coil = Coil(
@@ -754,7 +761,6 @@ def test_masked_sampling_matches_the_full_box_and_fills_off_coverage_frames(
     the coverage skipped; those are sampled on demand, and the result has to equal the one from a
     grid sampled everywhere, bit for bit, since every point is the same N-body either way.
     """
-    import dataclasses
 
     from cunibs.adm import Target, build_reciprocity
     from cunibs.adm.evaluate import evaluate_frames
@@ -766,11 +772,10 @@ def test_masked_sampling_matches_the_full_box_and_fills_off_coverage_frames(
     target = Target(patch_target, region="gray_matter")
     centers = patch_top_mm[None]
     masked = build_reciprocity(ctx, d70_coil, target, centers, spacing_mm=4.0)
-    assert masked.grid.coverage is not None
     assert int(masked.sampled.sum()) < masked.grid.n_points
 
     adj = solve_adjoint(ctx, resolve_target(ctx, target))
-    full = _sampled(adj, dataclasses.replace(masked.grid, coverage=None))
+    full = _sampled(adj, masked.grid)
 
     proj, normal, u, v = _project(ctx, cp.asarray(centers), 4.0)
     frames = _frames(proj, normal, u, v, cp.linspace(0.0, 6.0, 5), 4.0)

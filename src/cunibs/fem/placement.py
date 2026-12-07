@@ -88,13 +88,12 @@ def compute_coil_transforms(
         raise ValueError(
             f"handles_mm must match centers_mm's shape {centers.shape}, got {handles.shape}."
         )
-    dists = cp.asarray(distances_mm, dtype=cp.float64)
-    # The kernel reads one distance per placement, so a short array is an out-of-bounds read.
-    if dists.ndim == 0:
-        dists = cp.full(n_pl, float(dists), dtype=cp.float64)
-    if dists.shape != (n_pl,):
-        raise ValueError(f"distances_mm must be one value or ({n_pl},), got {dists.shape}.")
-    dists = cp.ascontiguousarray(dists)
+    if np.ndim(distances_mm) == 0:
+        dists = cp.full(n_pl, distances_mm, dtype=cp.float64)
+    else:
+        dists = cp.ascontiguousarray(cp.asarray(distances_mm, dtype=cp.float64))
+        if dists.shape != (n_pl,):
+            raise ValueError(f"distances_mm must be one value or ({n_pl},), got {dists.shape}.")
     transforms = cp.empty((n_pl, 4, 4), dtype=cp.float64)
     degenerate = None if handles is None else cp.empty(n_pl, dtype=cp.int32)
     place_transforms(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import cupy as cp
 import cupyx.scipy.sparse as csp
+import numpy as np
 
 from cunibs.solver import (
     assemble_stiffness_values,
@@ -56,10 +57,9 @@ def conductivity_per_tet(tet_tags: cp.ndarray) -> cp.ndarray:
     """Map tetrahedron tags to isotropic conductivities (S/m)."""
     # NaN entries detect missing tags after the table lookup.
     max_tag = max(TISSUE_CONDUCTIVITY)
-    lut = cp.full(max_tag + 1, cp.nan, dtype=cp.float64)
-    for tag, sigma in TISSUE_CONDUCTIVITY.items():
-        lut[tag] = sigma
-    cond = lut[cp.clip(tet_tags, 0, max_tag)]
+    lut = np.full(max_tag + 1, np.nan)
+    lut[list(TISSUE_CONDUCTIVITY)] = list(TISSUE_CONDUCTIVITY.values())
+    cond = cp.asarray(lut)[cp.clip(tet_tags, 0, max_tag)]
     unknown = cp.isnan(cond) | (tet_tags < 0) | (tet_tags > max_tag)
     if bool(unknown.any()):
         raise ValueError(f"Tetrahedra with unknown tags: {cp.unique(tet_tags[unknown])}")

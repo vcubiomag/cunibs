@@ -16,7 +16,6 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
 
-    from cunibs.adm.grid import Grid
     from cunibs.adm.reciprocity import ReciprocityField
     from cunibs.coil import Coil
 
@@ -29,58 +28,34 @@ def _pose_frames(poses: Sequence[CoilPose]) -> cp.ndarray:
     return cp.asarray(np.stack([p.matrix for p in poses]))
 
 
-def place_coil_dipoles_batch(
-    transforms: cp.ndarray, positions_m: npt.ArrayLike, moments: npt.ArrayLike
-) -> tuple[cp.ndarray, cp.ndarray]:
-    """Apply ``(P,4,4)`` affines to coil dipoles: return positions ``(P,N,3)`` (m) and moments."""
-    rot = transforms[:, :3, :3]  # (P,3,3)
-    trans = transforms[:, :3, 3]  # (P,3)
-    pos = cp.asarray(positions_m) * 1e3  # (N,3) in mm
-    mom = cp.asarray(moments)
-    s = (cp.einsum("nj,pij->pni", pos, rot) + trans[:, None, :]) * 1e-3
-    m = cp.einsum("nj,pij->pni", mom, rot)
-    return s, m
-
-
-# Slack on the fractional index bounds. At a 3 mm spacing this is 3 nm (noise). The kernel's is
+# Slack on the grid bounds, in cells. At a 3 mm spacing this is 3 nm (noise). The kernel's is
 # wider, since it rounds to fp32, so a dipole it faults on always fails this check too.
 _INDEX_TOL = 1e-6
 
 
-def _require_in_grid(
-    grid: Grid, coords: cp.ndarray, offset: int, n_dip: int, n_total: int
-) -> None:
-    """Raise if any sample falls outside ``grid``, naming the first one."""
+def _raise_off_grid(recip: ReciprocityField, coil: Coil, frames: cp.ndarray, cand: int) -> None:
+    """Raise the off-grid error for candidate ``cand``, naming its first dipole outside."""
+    grid = recip.grid
+    frame = cp.asnumpy(frames[cand])
+    pos_mm = coil.positions_m * 1e3 @ frame[:3, :3].T + frame[:3, 3]
+    origin_mm = np.asarray(grid.origin_m) * 1e3
+    upper_mm = np.asarray(grid.upper_m) * 1e3
+    slack_mm = _INDEX_TOL * np.asarray(grid.spacing_m) * 1e3
     # >= / <= so that a non-finite coordinate compares false and fails.
-    ok = (coords >= -_INDEX_TOL) & (coords <= cp.asarray(grid.shape)[:, None] - 1 + _INDEX_TOL)
-    if bool(ok.all()):
-        return
-
-    bad = ~ok
-    axis = int(cp.argmax(bad.any(axis=1)))
-    flat = int(cp.argmax(bad[axis]))
-    sample = offset + flat // n_dip
-    origin_mm = grid.origin_m[axis] * 1e3
-    upper_mm = grid.upper_m[axis] * 1e3
-    pos_mm = origin_mm + float(coords[axis, flat]) * grid.spacing_m[axis] * 1e3
-    outside_mm = origin_mm - pos_mm if pos_mm < origin_mm else pos_mm - upper_mm
+    bad = ~((pos_mm >= origin_mm - slack_mm) & (pos_mm <= upper_mm + slack_mm))
+    if not bad.any():
+        raise AssertionError(
+            "the evaluator reported a dipole off the grid that the host check passed"
+        )
+    axis = int(np.argmax(bad.any(axis=0)))
+    at = float(pos_mm[np.argmax(bad[:, axis]), axis])
+    lo, hi = float(origin_mm[axis]), float(upper_mm[axis])
     raise ValueError(
-        f"A coil dipole falls outside the reciprocity grid: sample {sample} of {n_total} on "
-        f"axis {axis} ({'xyz'[axis]}), dipole at {pos_mm:.3f} mm against a grid spanning "
-        f"[{origin_mm:.3f}, {upper_mm:.3f}] mm ({outside_mm:.3f} mm outside). Rebuild the "
+        f"A coil dipole falls outside the reciprocity grid: sample {cand} of {frames.shape[0]} "
+        f"on axis {axis} ({'xyz'[axis]}), dipole at {at:.3f} mm against a grid spanning "
+        f"[{lo:.3f}, {hi:.3f}] mm ({lo - at if at < lo else at - hi:.3f} mm outside). Rebuild the "
         "reciprocity field so the grid covers it: widen centers_mm or margin_mm, or "
         "evaluate poses at the distance_mm the grid was built with."
-    )
-
-
-def _raise_off_grid(recip: ReciprocityField, coil: Coil, frames: cp.ndarray, cand: int) -> None:
-    """Raise the off-grid error for candidate ``cand``, with its own dipoles' coordinates."""
-    s, _ = place_coil_dipoles_batch(frames[cand : cand + 1], coil.positions_m, coil.moments)
-    n_dip = int(s.shape[1])
-    coords = recip.grid.world_to_index(s.reshape(-1, 3))
-    _require_in_grid(recip.grid, coords, cand, n_dip, int(frames.shape[0]))
-    raise AssertionError(
-        "the evaluator reported a dipole off the grid that the host check passed"
     )
 
 
@@ -144,8 +119,8 @@ def evaluate(
     """Target E-vector (component per adjoint direction) for each pose via grid interpolation.
 
     Returns ``(P, D)``, or ``(D,)`` for a single pose: for magnitude targets ``D=3``
-    (orthonormal basis, ``|E| = ‖row‖``); for a directional target ``D=1``. No FEM solve, only
-    trilinear sampling of the cached Q-field.
+    (orthonormal basis, ``|E| = ‖row‖``); for a directional target ``D=1``. No FEM solve: the
+    cached Q-field is interpolated, with the mesh nodes nearest each dipole summed directly.
 
     ``didt`` is the coil current's rate of change in A/s; the field is linear in it.
     """
