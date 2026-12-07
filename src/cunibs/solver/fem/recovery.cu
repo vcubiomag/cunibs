@@ -228,32 +228,25 @@ __global__ void spr_weights_kernel(const double* __restrict__ nodes_mm,
         for (int p = begin; p < end; ++p) {
             double d[3];
             barycentre_offset(nodes, tn, idx[p] >> 2, xn, d);
-            lebesgue += fabs(spr_corner_weight(z, d, inv_h));
+            const double wc = spr_corner_weight(z, d, inv_h);
+            w[p] = static_cast<float>(wc);
+            lebesgue += fabs(wc);
         }
-        fit = lebesgue <= kMaxLebesgue;
+        if (lebesgue <= kMaxLebesgue) return;
     }
 
-    if (!fit) {
-        // Diagnostic only, and read after the stream drains, so relaxed is the whole ordering.
-        cuda::atomic_ref<int, cuda::thread_scope_device> fallbacks(*n_fallback);
-        fallbacks.fetch_add(1, cuda::std::memory_order_relaxed);
-        double total = 0.0;
-        for (int p = begin; p < end; ++p) total += static_cast<double>(vols[idx[p] >> 2]);
-        // A zero-volume patch cannot be averaged either; fall back once more to a plain mean so
-        // the weights still sum to one and no slot is left holding a NaN.
-        const bool by_volume = total > 0.0;
-        const double inv = by_volume ? 1.0 / total : 1.0 / static_cast<double>(count);
-        for (int p = begin; p < end; ++p) {
-            const double num = by_volume ? static_cast<double>(vols[idx[p] >> 2]) : 1.0;
-            w[p] = static_cast<float>(num * inv);
-        }
-        return;
-    }
-
+    // Diagnostic only, and read after the stream drains, so relaxed is the whole ordering.
+    cuda::atomic_ref<int, cuda::thread_scope_device> fallbacks(*n_fallback);
+    fallbacks.fetch_add(1, cuda::std::memory_order_relaxed);
+    double total = 0.0;
+    for (int p = begin; p < end; ++p) total += static_cast<double>(vols[idx[p] >> 2]);
+    // A zero-volume patch cannot be averaged either; fall back once more to a plain mean so the
+    // weights still sum to one and no slot is left holding a NaN.
+    const bool by_volume = total > 0.0;
+    const double inv = by_volume ? 1.0 / total : 1.0 / static_cast<double>(count);
     for (int p = begin; p < end; ++p) {
-        double d[3];
-        barycentre_offset(nodes, tn, idx[p] >> 2, xn, d);
-        w[p] = static_cast<float>(spr_corner_weight(z, d, inv_h));
+        const double num = by_volume ? static_cast<double>(vols[idx[p] >> 2]) : 1.0;
+        w[p] = static_cast<float>(num * inv);
     }
 }
 
