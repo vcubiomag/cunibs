@@ -648,23 +648,18 @@ __global__ void __launch_bounds__(kBlock)
     }
 }
 
-__global__ void __launch_bounds__(kBlock)
-    vc_round_half_kernel(int n, const float* __restrict__ src, __half* __restrict__ dst) {
-    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < n) dst[i] = __float2half_rn(src[i]);
-}
-
 // The largest |src|, as the bits of a non-negative float, which order as unsigned integers do.
 __global__ void __launch_bounds__(kBlock)
-    vc_abs_max_kernel(int n, const float* __restrict__ src, unsigned int* __restrict__ out) {
-    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    vc_abs_max_kernel(std::int64_t n, const float* __restrict__ src,
+                      unsigned int* __restrict__ out) {
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) atomicMax(out, __float_as_uint(fabsf(src[i])));
 }
 
 __global__ void __launch_bounds__(kBlock)
-    vc_scale_half_kernel(int n, const float* __restrict__ src, float inv,
+    vc_scale_half_kernel(std::int64_t n, const float* __restrict__ src, float inv,
                          __half* __restrict__ dst) {
-    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half_rn(src[i] * inv);
 }
 
@@ -794,7 +789,7 @@ void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const
         launch_threads(n_rows, vc_pack_p_kernel, stream, n_rows, lvl.p_row_ptr.get(),
                        lvl.p_col_idx.get(), lvl.p_values.get(), lvl.p_base.get(), lvl.p_off.get(),
                        lvl.p_half.get(), wide.get());
-        launch_threads(p_nnz, vc_round_half_kernel, stream, p_nnz, lvl.r_values.get(),
+        launch_threads(p_nnz, vc_scale_half_kernel, stream, p_nnz, lvl.r_values.get(), 1.0f,
                        lvl.r_half.get());
         if (read_back(wide.get(), stream, "vcycle", "P wide") != 0) {
             lvl.p_base.reset();
@@ -818,20 +813,15 @@ void NativeVCycle::set_coarse(int n, const float* ainv, cudaStream_t stream) {
     // preconditioner, and the inverse of a few thousand rows is tens of MB the product reads every
     // cycle. One scale for the whole matrix rounds a_ij and a_ji alike, so it stays symmetric, and
     // with it the cycle.
-    const std::size_t count = static_cast<std::size_t>(n) * n;
-    const ScratchBuffer<float> staged =
-        scratch_alloc<float>(count, stream, "vcycle", "coarse ainv");
-    copy_async(staged.get(), ainv, count, stream, "vcycle", "coarse ainv");
+    const std::int64_t count = static_cast<std::int64_t>(n) * n;
     const ScratchBuffer<unsigned int> amax =
         scratch_alloc<unsigned int>(1, stream, "vcycle", "amax");
     zero_async(amax.get(), 1, stream, "vcycle", "amax");
-    launch_threads(static_cast<std::int64_t>(count), vc_abs_max_kernel, stream,
-                   static_cast<int>(count), staged.get(), amax.get());
+    launch_threads(count, vc_abs_max_kernel, stream, count, ainv, amax.get());
     const unsigned int bits = read_back(amax.get(), stream, "vcycle", "amax");
     coarse_scale_ = bits != 0 ? __builtin_bit_cast(float, bits) : 1.0f;
     coarse_ainv_ = device_alloc<__half>(count, "coarse ainv");
-    launch_threads(static_cast<std::int64_t>(count), vc_scale_half_kernel, stream,
-                   static_cast<int>(count), staged.get(), 1.0f / coarse_scale_,
+    launch_threads(count, vc_scale_half_kernel, stream, count, ainv, 1.0f / coarse_scale_,
                    coarse_ainv_.get());
     sync_stream(stream, "vcycle", "coarse copy");
     coarse_n_ = n;
