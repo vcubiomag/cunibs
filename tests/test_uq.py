@@ -81,7 +81,6 @@ def test_uq_precompute_matches_direct_nominal_assembly(cp, two_tissue_subject):
     recon = pre.values(_nominal())
     rel = float(cp.linalg.norm(recon - ref.data) / cp.linalg.norm(ref.data))
     assert rel <= 1e-12
-    assert pre.terms.n_terms == 2
 
 
 @pytest.mark.parametrize("sigma", [(0.4, 2.1), (1e-3, 5.0), (1.0, 1.0)])

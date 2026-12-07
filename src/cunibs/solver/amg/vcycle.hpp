@@ -77,13 +77,14 @@ public:
         DeviceBuffer<float> r;
     };
 
-    NativeVCycle();
+    // The Chebyshev degree and the lower end of its interval, as a divisor of the smoother's
+    // spectral upper bound.
+    NativeVCycle(int degree, float lower_ratio);
 
     NativeVCycle(const NativeVCycle&) = delete;
     NativeVCycle& operator=(const NativeVCycle&) = delete;
 
-    // Chebyshev shape. Required before the first add_level.
-    void set_smoother(int degree, float lower_ratio);
+    // Levels go in finest first, then the coarse inverse, which completes the hierarchy.
     // All pointers are device memory; contents are copied into solver-owned buffers on `stream`,
     // which is synchronised before return so the caller may drop its arrays.
     // P is (n_rows, n_coarse) CSR and R is P^T, so both hold p_nnz entries.
@@ -94,7 +95,6 @@ public:
                    cudaStream_t stream);
     // ainv is the dense inverse of the coarsest-level matrix, row-major (n x n).
     void set_coarse(int n, const float* ainv, cudaStream_t stream);
-    void finalize();
 
     // B and X are row-major (n, k), k in {1, 2, 4, 8}.
     void apply_block(int n, int k, const float* B, float* X, cudaStream_t stream);
@@ -123,8 +123,7 @@ private:
 
     std::vector<Level> levels_;
     Cheby cheby_;
-    int degree_ = 1;
-    bool smoother_set_ = false;
+    int degree_;
     int coarse_n_ = 0;
     // The coarse inverse / coarse_scale_, in fp16 (see set_coarse).
     DeviceBuffer<__half> coarse_ainv_;
@@ -132,7 +131,6 @@ private:
     DeviceBuffer<float> coarse_b_;
     DeviceBuffer<float> coarse_x_;
     int block_k_ = 0;
-    int generation_ = 0;
-    bool finalized_ = false;
+    int generation_;
     std::mutex mutex_;
 };

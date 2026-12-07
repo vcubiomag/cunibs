@@ -325,10 +325,9 @@ NB_MODULE(_solver_ext, m) {
         std::apply([](auto... w) { return nb::make_tuple(w...); }, kBlockWidths);
 
     nb::class_<NativeVCycle>(m, "NativeVCycle")
-        .def(nb::init<>())
-        .def("set_smoother", &NativeVCycle::set_smoother, nb::arg("degree"), nb::arg("lower_ratio"),
-             "Set the Chebyshev degree and the lower end of its interval, as a divisor of the "
-             "smoother's spectral upper bound. Must precede the first add_level.")
+        .def(nb::init<int, float>(), nb::arg("degree"), nb::arg("lower_ratio"),
+             "An empty hierarchy smoothed by Chebyshev of this degree, the lower end of its "
+             "interval a divisor of the smoother's spectral upper bound.")
         .def(
             "add_level",
             [](NativeVCycle& self, const In<i32_1d>& row_ptr, const In<i32_1d>& col_idx,
@@ -361,9 +360,8 @@ NB_MODULE(_solver_ext, m) {
                 self.set_coarse(extent(ainv), ainv.data(), stream);
             },
             native_call, dev("ainv"), nb::arg("stream"),
-            "Set the dense (row-major) inverse of the coarsest matrix.")
-        .def("finalize", &NativeVCycle::finalize,
-             "Validate level chain consistency; required before a solve.")
+            "Set the dense (row-major) inverse of the coarsest matrix, which completes the "
+            "hierarchy.")
         .def("n_levels", &NativeVCycle::n_levels,
              "Number of coarsening levels, excluding the coarsest (dense-inverse) one.");
 
@@ -397,17 +395,15 @@ NB_MODULE(_solver_ext, m) {
         .def_prop_ro("nnz", &PcgAmgSolver::nnz, "Nonzeros of the matrix's entry CSR.")
         .def(
             "export_csr",
-            [](PcgAmgSolver& self, const i32_1d& row_ptr, const std::optional<i32_1d>& col_idx,
+            [](PcgAmgSolver& self, const i32_1d& row_ptr, const i32_1d& col_idx,
                const std::optional<f64_1d>& values, Stream stream) {
-                require(extent(row_ptr) == self.n() + 1 &&
-                            (!col_idx || extent(*col_idx) == self.nnz()) &&
+                require(extent(row_ptr) == self.n() + 1 && extent(col_idx) == self.nnz() &&
                             (!values || extent(*values) == self.nnz()),
                         "export_csr: row_ptr must be (n + 1), col_idx and values (nnz)");
-                self.export_csr(row_ptr.data(), data_or_null(col_idx), data_or_null(values),
-                                stream);
+                self.export_csr(row_ptr.data(), col_idx.data(), data_or_null(values), stream);
             },
             native_call, dev("row_ptr"), dev("col_idx"), dev("values"), nb::arg("stream"),
-            "Write the matrix's entry CSR into caller arrays; col_idx or values may be None.")
+            "Write the matrix's entry CSR into caller arrays; values may be None.")
         .def(
             "solve_mixed_block",
             [](PcgAmgSolver& self, NativeVCycle& preconditioner, const In<f64_2d>& B,
@@ -465,7 +461,6 @@ NB_MODULE(_solver_ext, m) {
             "An operator affine in per-column coefficients over solver's pattern, "
             "A(sigma) = sum_t sigma_t A_t, from its parts' values in entry order (n_terms, nnz). "
             "Keeps solver alive.")
-        .def_prop_ro("n_terms", &AffineTerms::n_terms)
         .def(
             "values",
             [](const AffineTerms& self, const Host<1>& sigma, const f64_1d& out, Stream stream) {

@@ -153,10 +153,8 @@ void AffineTerms::matmul(int term, const double* x, double* y, int m, cudaStream
 void PcgAmgSolver::export_csr(int* row_ptr, int* col_idx, double* values, cudaStream_t stream) {
     const std::lock_guard lock(mutex_);
     copy(row_ptr, row_ptr_.get(), static_cast<size_t>(n_) + 1, stream, "copy(export row_ptr)");
-    if (col_idx != nullptr || values != nullptr) {
-        launch_slot_gather(n_, row_ptr_.get(), slots_.ptr.get(), slots_.cols.get(), values_.get(),
-                           col_idx, values, stream);
-    }
+    launch_slot_gather(n_, row_ptr_.get(), slots_.ptr.get(), slots_.cols.get(), values_.get(),
+                       col_idx, values, stream);
 }
 
 void PcgAmgSolver::apply_operator(int k, const AffineTerms* terms, const double* x, double* y,

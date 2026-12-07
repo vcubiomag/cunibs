@@ -720,8 +720,7 @@ def test_vcycle_level_rejects_arrays_that_do_not_match(cp):
         ("r_col_idx", "one column per value"),
         ("dinv", "one entry per row"),
     ):
-        vcycle = NativeVCycle()
-        vcycle.set_smoother(2, 30.0)
+        vcycle = NativeVCycle(2, 30.0)
         with pytest.raises(ValueError, match=match):
             vcycle.add_level(**(args | {name: args[name][:-1]}), stream=stream)
 

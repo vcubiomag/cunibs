@@ -277,8 +277,7 @@ def build_native_vcycle(
     with build_arena():
         levels, coarse = aggregation_levels(row_ptr, col_idx, values_f32, params)
         stream = cp.cuda.get_current_stream().ptr
-        vc = NativeVCycle()
-        vc.set_smoother(smoother.degree, smoother.lower_ratio)
+        vc = NativeVCycle(smoother.degree, smoother.lower_ratio)
         for level in levels:
             a, p = level.a, level.p
             r = p.T.tocsr()
@@ -286,7 +285,6 @@ def build_native_vcycle(
             vc.add_level(*_csr_f32(a), level.dinv, *_csr_f32(p), *_csr_f32(r), stream)
         ainv = cp.linalg.inv(coarse.todense().astype(cp.float32))
         vc.set_coarse(cp.ascontiguousarray(ainv), stream)
-        vc.finalize()
     return vc
 
 

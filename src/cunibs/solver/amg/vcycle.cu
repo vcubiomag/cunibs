@@ -605,8 +605,6 @@ std::atomic<int> g_vcycle_generation{0};
 
 }  // namespace
 
-NativeVCycle::NativeVCycle() : generation_(++g_vcycle_generation) {}
-
 // Chebyshev over [1 / lower_ratio, 1], rewritten from the usual d-recurrence into the
 // x-recurrence the step kernel takes:
 //     x_{i+1} = (1 + beta_i) x_i - beta_i x_{i-1} + alpha_i D^-1 (b - A x_i).
@@ -617,10 +615,8 @@ NativeVCycle::NativeVCycle() : generation_(++g_vcycle_generation) {}
 // reach 2/rho: the smoother is A-convergent and the cycle SPD on every level and every mesh.
 // An estimated rho would be the footgun, since an under-estimate over-relaxes the smoother
 // badly enough to stall the cycle.
-void NativeVCycle::set_smoother(int degree, float lower_ratio) {
-    if (!levels_.empty()) {
-        throw std::runtime_error("NativeVCycle: set_smoother after add_level");
-    }
+NativeVCycle::NativeVCycle(int degree, float lower_ratio)
+    : degree_(degree), generation_(++g_vcycle_generation) {
     if (degree < 1 || degree > kMaxSmootherDegree) {
         throw std::invalid_argument("NativeVCycle: smoother degree out of range");
     }
@@ -634,7 +630,6 @@ void NativeVCycle::set_smoother(int degree, float lower_ratio) {
     const float theta = 0.5f * (hi + lo);
     const float delta = 0.5f * (hi - lo);
     const float sigma = theta / delta;
-    cheby_ = Cheby{};
     cheby_.alpha0 = 1.0f / theta;
     float rho = 1.0f / sigma;
     for (int j = 0; j + 1 < degree; ++j) {
@@ -645,8 +640,6 @@ void NativeVCycle::set_smoother(int degree, float lower_ratio) {
         cheby_.alpha[j] = 2.0f * rho_next / delta;
         rho = rho_next;
     }
-    degree_ = degree;
-    smoother_set_ = true;
 }
 
 void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const int* row_ptr,
@@ -654,8 +647,10 @@ void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const
                              const int* p_row_ptr, const int* p_col_idx, const float* p_values,
                              const int* r_row_ptr, const int* r_col_idx,
                              const float* r_values, cudaStream_t stream) {
-    if (finalized_) throw std::runtime_error("NativeVCycle: add_level after finalize");
-    if (!smoother_set_) throw std::runtime_error("NativeVCycle: add_level before set_smoother");
+    if (coarse_ainv_) throw std::runtime_error("NativeVCycle: add_level after set_coarse");
+    if (!levels_.empty() && levels_.back().n_coarse != n_rows) {
+        throw std::invalid_argument("NativeVCycle: a level must have its parent's coarse size");
+    }
     if (n_rows <= 0 || n_coarse <= 0 || nnz < 0 || p_nnz < 0) {
         throw std::invalid_argument("NativeVCycle: level dimensions must be positive");
     }
@@ -743,8 +738,12 @@ void NativeVCycle::add_level(int n_rows, int nnz, int n_coarse, int p_nnz, const
 }
 
 void NativeVCycle::set_coarse(int n, const float* ainv, cudaStream_t stream) {
-    if (finalized_) throw std::runtime_error("NativeVCycle: set_coarse after finalize");
+    if (coarse_ainv_) throw std::runtime_error("NativeVCycle: set_coarse called twice");
     if (n <= 0) throw std::invalid_argument("NativeVCycle: coarse size must be positive");
+    if (!levels_.empty() && levels_.back().n_coarse != n) {
+        throw std::invalid_argument("NativeVCycle: the coarse inverse must have the last level's "
+                                    "coarse size");
+    }
     // In fp16 over one scale, its largest entry: the coarse solve is only part of a
     // preconditioner, and the inverse of a few thousand rows is tens of MB the product reads every
     // cycle. One scale for the whole matrix rounds a_ij and a_ji alike, so it stays symmetric, and
@@ -761,17 +760,6 @@ void NativeVCycle::set_coarse(int n, const float* ainv, cudaStream_t stream) {
                    coarse_ainv_.get());
     sync_stream(stream, "vcycle", "coarse copy");
     coarse_n_ = n;
-}
-
-void NativeVCycle::finalize() {
-    if (!coarse_ainv_) throw std::runtime_error("NativeVCycle: finalize without set_coarse");
-    for (std::size_t i = 0; i < levels_.size(); ++i) {
-        const int expected = (i + 1 < levels_.size()) ? levels_[i + 1].n : coarse_n_;
-        if (levels_[i].n_coarse != expected) {
-            throw std::runtime_error("NativeVCycle: inconsistent level dimensions");
-        }
-    }
-    finalized_ = true;
 }
 
 // Buffers sized for a larger k serve a smaller one: a cycle only ever touches the first
@@ -881,7 +869,7 @@ void NativeVCycle::run_cycle(const float* b, float* x, cudaStream_t stream) {
 }
 
 void NativeVCycle::apply_block(int n, int k, const float* B, float* X, cudaStream_t stream) {
-    if (!finalized_) throw std::runtime_error("NativeVCycle: apply_block before finalize");
+    if (!coarse_ainv_) throw std::runtime_error("NativeVCycle: apply_block before set_coarse");
     if (n != (levels_.empty() ? coarse_n_ : levels_[0].n)) {
         throw std::runtime_error("NativeVCycle: size mismatch");
     }
