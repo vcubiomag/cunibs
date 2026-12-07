@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 
@@ -39,6 +39,8 @@ class Coil:
     didt_max: float | None = None
     metadata: dict[str, str | int | float] | None = None
     casing_m: npt.NDArray[np.float64] | None = None
+    # Outside the constructor, so a coil made by dataclasses.replace does not inherit it.
+    _equivalent: npt.NDArray[np.float64] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         positions = np.asarray(self.positions_m, dtype=np.float64)
@@ -95,7 +97,7 @@ class Coil:
                     f"{source!r} is neither a coil file nor a bundled model; bundled models are "
                     f"{sorted(bundled)}."
                 )
-        casing = None
+        casing = equivalent = None
         if path.suffix.lower() == ".ccd":
             data, ccd_attrs = _read_ccd(path)
             attrs: dict[str, str | int | float] = dict(ccd_attrs)
@@ -111,10 +113,12 @@ class Coil:
                 attrs = {k: plain(v) for k, v in dset.attrs.items()}
                 if "casing" in h5f:
                     casing = np.asarray(h5f["casing"], dtype=np.float64)
+                if "equivalent" in h5f:
+                    equivalent = np.asarray(h5f["equivalent"], dtype=np.float64)
         if data.ndim != 2 or data.shape[1] != 6:
             raise ValueError(f"{path}: dipoles must be (n, 6), got shape {data.shape}.")
         didt_raw = attrs.get("dIdtmax")
-        return cls(
+        coil = cls(
             positions_m=np.ascontiguousarray(data[:, 0:3]),
             moments=np.ascontiguousarray(data[:, 3:6]),
             name=str(attrs.get("coilname", path.stem)),
@@ -126,6 +130,8 @@ class Coil:
             metadata=attrs,
             casing_m=None if casing is None else casing * 1e-3,
         )
+        object.__setattr__(coil, "_equivalent", equivalent)
+        return coil
 
 
 def bundled_coils() -> dict[str, Path]:
