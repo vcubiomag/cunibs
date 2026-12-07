@@ -2,9 +2,10 @@
 
 The synthetic cubes cannot exercise seven-tissue conductivity contrasts, a curved non-convex
 scalp or sliver tetrahedra. These tests run on ``tests/data/head_patch_r25.msh.gz``, a 25 mm ball
-cropped out of a SimNIBS CHARM head mesh around the vertex.
+cropped out of the published head 599671 around its topmost scalp point.
 
-Marked ``reference`` tests need the full 184 MB mesh via ``CUNIBS_REFERENCE_MESH``.
+Marked ``reference`` tests need the full 599671 mesh from the published dataset ``CUNIBS_HEADS``
+names.
 """
 
 from __future__ import annotations
@@ -24,23 +25,23 @@ pytestmark = pytest.mark.gpu
 # Pinned from a run of the committed fixture. Changing these means the pipeline changed. A peak
 # may move within the solve's 1e-5 tolerance, so PEAK_RTOL sits ten times above that.
 PEAK_RTOL = 1e-4
-PATCH_PEAK_MAGNE = 0.556405
-PATCH_PEAK_MAGNE_HARMONIC = 0.484461
-PATCH_PEAK_LOCATION_MM = np.array([11.794, -1.125, 77.349])
+PATCH_PEAK_MAGNE = 0.553850
+PATCH_PEAK_MAGNE_HARMONIC = 0.478073
+PATCH_PEAK_LOCATION_MM = np.array([-13.483, 41.033, 53.730])
 
-# Pinned from sub-001 at the same canonical placement.
-FULL_PEAK_MAGNE = 1.4368
-FULL_NODES = 881_456
-FULL_TETS = 4_943_304
-FULL_SKIN_TRIS = 75_058
+# Pinned from the full 599671 at the same canonical placement.
+FULL_PEAK_MAGNE = 1.4148
+FULL_NODES = 858_430
+FULL_TETS = 4_801_103
+FULL_SKIN_TRIS = 70_074
 
 
 @pytest.mark.realmesh
 def test_patch_counts_match_manifest(patch_mesh, patch_manifest):
     """Guards the crop tool and the parser together: any drift in either shows up here."""
-    assert patch_mesh.n_nodes == patch_manifest["n_nodes"] == 8404
+    assert patch_mesh.n_nodes == patch_manifest["n_nodes"] == 9281
     assert patch_mesh.tet_nodes.shape == (patch_manifest["n_tets"], 4)
-    assert patch_mesh.tet_nodes.shape[0] == 41_139
+    assert patch_mesh.tet_nodes.shape[0] == 45_116
     assert patch_mesh.skin_tris.shape == (patch_manifest["n_skin_tris"], 3)
 
     tags, counts = np.unique(patch_mesh.tet_tags, return_counts=True)
@@ -78,7 +79,7 @@ def test_patch_multi_tissue_conductivity_mapping(cp, patch_subject):
 
 @pytest.mark.realmesh
 def test_patch_skin_normals_point_outward(patch_mesh, patch_manifest, patch_skin_normals):
-    """All 1125 smoothed normals face away from the crop centre, so no triangle is inverted."""
+    """All 932 smoothed normals face away from the crop centre, so no triangle is inverted."""
     normals = patch_skin_normals
     centroids = patch_mesh.nodes_mm[patch_mesh.skin_tris].mean(axis=1)
     outward = centroids - np.asarray(patch_manifest["center_mm"])
@@ -91,7 +92,7 @@ def test_patch_no_degenerate_tets(cp, patch_subject):
     """Real meshes carry slivers; every element must still have strictly positive volume."""
     vols = cp.asnumpy(patch_subject.context.vols).astype(np.float64)
     assert (vols > 0).all()
-    assert vols.max() / vols.min() < 1e6  # measured ≈ 1.0e4
+    assert vols.max() / vols.min() < 1e6  # measured ≈ 9.5e3
 
 
 @pytest.mark.realmesh
@@ -107,7 +108,7 @@ def test_patch_stiffness_is_spd_after_grounding(cp, patch_subject):
         x = cp.asarray(rng.standard_normal(n))
         assert float(x @ a.dot(x)) > 0
 
-    # Symmetry, checked on a random projection rather than densifying 8403².
+    # Symmetry, checked on a random projection rather than densifying 9280².
     y = cp.asarray(rng.standard_normal(n))
     x = cp.asarray(rng.standard_normal(n))
     assert float(x @ a.dot(y)) == pytest.approx(float(y @ a.dot(x)), rel=1e-10)
@@ -338,7 +339,7 @@ def test_free_cycles_return_their_device_memory(
     """free() leaves a held context valid, and dropping it later must still return its memory.
 
     Read from the driver, since a leak in the native state shows in no CuPy pool. A context that
-    outlives its cycle costs 22 MiB here, so the bound catches one over three cycles and tolerates
+    outlives its cycle costs 24 MiB here, so the bound catches one over three cycles and tolerates
     another process's small movement. A stranded pool chunk is too small to see on this mesh, so
     that needs the full-mesh test below.
     """

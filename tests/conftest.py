@@ -21,6 +21,8 @@ from cunibs.mesh import SKIN_SURFACE_TAG, HeadMesh
 DATA_DIR = Path(__file__).parent / "data"
 PATCH_GZ = DATA_DIR / "head_patch_r25.msh.gz"
 PATCH_MANIFEST = DATA_DIR / "head_patch_r25.json"
+# The published head the patch is cropped from, read from the dataset ``CUNIBS_HEADS`` names.
+REFERENCE_SUBJECT = "599671"
 
 _CUBE_CORNERS = np.array(
     [
@@ -78,10 +80,10 @@ def has_gpu() -> bool:
 def pytest_collection_modifyitems(items):
     no_gpu = pytest.mark.skip(reason="no CUDA GPU available")
     no_patch = pytest.mark.skip(reason=f"missing {PATCH_GZ}")
-    no_reference = pytest.mark.skip(reason="CUNIBS_REFERENCE_MESH is not set")
+    no_reference = pytest.mark.skip(reason="CUNIBS_HEADS is not set")
     gpu_ok = has_gpu()
     patch_ok = PATCH_GZ.exists()
-    reference_ok = bool(os.environ.get("CUNIBS_REFERENCE_MESH"))
+    reference_ok = bool(os.environ.get("CUNIBS_HEADS"))
     for item in items:
         if "gpu" in item.keywords and not gpu_ok:
             item.add_marker(no_gpu)
@@ -430,7 +432,12 @@ def fresh_subject():
 
 @pytest.fixture(scope="session")
 def reference_mesh_path() -> Path:
-    return Path(os.environ["CUNIBS_REFERENCE_MESH"])
+    path = Path(os.environ["CUNIBS_HEADS"]) / "subjects" / f"{REFERENCE_SUBJECT}.h5"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} does not exist; is CUNIBS_HEADS the extracted dataset?"
+        )
+    return path
 
 
 @pytest.fixture

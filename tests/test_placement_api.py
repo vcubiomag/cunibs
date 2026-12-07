@@ -328,8 +328,8 @@ def test_simulate_checks_given_poses_and_trusts_placed_ones(cube_subject, synthe
 @pytest.mark.gpu
 @pytest.mark.reference
 def test_reference_head_places_at_its_cap(reference_mesh_path):
-    """CHARM's cap is found beside the mesh, a 45 degree C3 handle points back and left, and the
-    rests of a flat and a bent coil clear the scalp."""
+    """The head's own cap places C3, a 45 degree handle points back and left, and the rests of a
+    flat and a bent coil clear the scalp."""
     from cunibs import Coil, Subject
 
     with Subject.from_mesh(reference_mesh_path) as subject:

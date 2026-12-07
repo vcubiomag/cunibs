@@ -814,14 +814,27 @@ def test_patch_round_trips_through_h5(tmp_path, patch_mesh):
 
 @pytest.mark.reference
 def test_reference_mesh_round_trips_with_its_caps(tmp_path, reference_mesh_path):
+    """The published head laid out as CHARM writes it, a .msh beside ``eeg_positions/``, converts
+    back to the same mesh and caps."""
+    import h5py
+
     from cunibs.head import read_cap, read_subject_cap
+    from cunibs.mesh import EEG_POSITIONS_GROUP
 
     mesh = load_mesh(reference_mesh_path)
+    m2m = tmp_path / "m2m_subject"
+    (m2m / "eeg_positions").mkdir(parents=True)
+    with h5py.File(reference_mesh_path, "r") as f:
+        for cap, text in f[EEG_POSITIONS_GROUP].items():
+            (m2m / "eeg_positions" / f"{cap}.csv").write_bytes(text[()])
+    msh = m2m / "subject.msh"
+    mesh.save(msh)
+
     out = tmp_path / "subject.h5"
-    mesh.save(out, eeg_positions=reference_mesh_path.parent / "eeg_positions")
-    assert out.stat().st_size < reference_mesh_path.stat().st_size
+    load_mesh(msh).save(out, eeg_positions=m2m / "eeg_positions")
+    assert out.stat().st_size < msh.stat().st_size
     assert load_mesh(out).content_hash == mesh.content_hash
-    from_csv = read_subject_cap(reference_mesh_path.parent)
+    from_csv = read_subject_cap(m2m)
     from_h5 = read_cap(out)
     assert from_h5.keys() == from_csv.keys()
     for label, xyz in from_csv.items():

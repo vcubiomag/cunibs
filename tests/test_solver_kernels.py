@@ -661,7 +661,7 @@ def test_native_hierarchy_level_sizes(cp, patch_subject):
     a = solver.matrix()
     levels, _ = aggregation_levels(a.indptr, a.indices, a.data.astype(cp.float32))
     sizes = [int(solver.idx.shape[0])] + [level.n_coarse for level in levels]
-    assert sizes == [8403, 465], f"hierarchy shape changed: {sizes}"
+    assert sizes == [9280, 505], f"hierarchy shape changed: {sizes}"
 
 
 def test_dadt_of_a_coil_with_no_dipoles_is_zero(cp):

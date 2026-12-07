@@ -364,10 +364,10 @@ def test_a_column_stops_on_its_own_residual(cp, fresh_subject, patch_mesh):
     tolerance ball. That is over-convergence rather than error, but it makes the field a
     function of who else was in the batch, which a caller can neither control nor reproduce.
 
-    Every placement on the patch converges in the same 11 iterations, so composition alone
-    cannot show this. Two synthetic right-hand sides with different spectra can: the sine
+    Placements on the patch converge within an iteration of each other, so composition alone
+    barely shows this. Two synthetic right-hand sides with different spectra can: the sine
     needs 12 iterations and the two-point source 10, and the extra steps move the fast column
-    by ~3e-7, two orders above anything the arithmetic contributes.
+    by ~1e-6, orders above anything the arithmetic contributes.
     """
     solver = fresh_subject(patch_mesh).context.solver
     n = int(solver.idx.shape[0])
@@ -546,10 +546,10 @@ def test_rebuild_preconditioner_restores_the_full_hierarchy(
     accurate.
 
     The substitute is a hierarchy built from single pairwise passes rather than the composed
-    pairs production uses, so on the patch it coarsens 8403 -> 1936 -> 465 where production goes
-    straight to 465. Two coarsening levels against one, over the same matrix and down to the
-    same dense coarse solve: a different rate reaching the same answer, which is the property
-    under test. dense_rows=0 keeps the substitute coarsening past 1936. It also covers the
+    pairs production uses, so on the patch it coarsens 9280 -> 2108 -> 519 where production goes
+    straight to 505. Two coarsening levels against one over the same matrix: a different rate
+    reaching the same answer, which is the property under test. dense_rows=0 keeps the
+    substitute coarsening past 2108. It also covers the
     multi-level recursion, which the patch's own hierarchy does not reach.
     """
     from cunibs.fem.solve import AggregationParams, build_native_vcycle

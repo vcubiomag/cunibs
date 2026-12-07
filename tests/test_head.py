@@ -103,9 +103,9 @@ def test_scalp_to_cortex_at_real_electrode_sites(reference_mesh_path):
     than scalp-to-cortex distance. Needs the full mesh; the cropped patch has only the scalp.
     """
     from cunibs import Subject
-    from cunibs.head import depth_to_surface_mm, find_cap, read_cap
+    from cunibs.head import depth_to_surface_mm, read_cap
 
-    cap = read_cap(find_cap(reference_mesh_path.parent))
+    cap = read_cap(reference_mesh_path)
     lateral = [cap[k] for k in ("C3", "C4", "F3", "P3")]
 
     with Subject.from_mesh(reference_mesh_path) as subject:

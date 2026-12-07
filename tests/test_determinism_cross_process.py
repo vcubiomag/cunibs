@@ -90,7 +90,7 @@ def test_hierarchy_is_reproducible_across_processes(saved_operator, tmp_path):
     ``CUPY_CACHE_DIR`` is what a new machine has, and it is the state a user re-running the
     analysis tomorrow is most likely to be in.
 
-    Marked ``reference`` because at the patch's 8403 rows every stage is already bit-identical
+    Marked ``reference`` because at the patch's 9280 rows every stage is already bit-identical
     across processes: cuSPARSE only repartitions once rows get long.
     """
     runs = [
