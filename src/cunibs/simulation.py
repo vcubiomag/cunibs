@@ -665,86 +665,6 @@ class Subject:
             tags.update(int(t) for t in cp.asnumpy(cp.unique(tet_tags[target.elem_idx])))
         return frozenset(tags)
 
-    def _reduce_chunk(
-        self,
-        chunk: Sequence[Placement | CoilPose],
-        poses: Sequence[CoilPose],
-        outs: Sequence[PlacementResult],
-        coil: Coil,
-        didt: float,
-        retain: _Retain,
-        region: metrics.RegionSlice,
-        recovery: Recovery,
-        op: RecoveryOperator | None,
-        record_rois: Mapping[str, ResolvedTarget],
-        provenance: dict[str, Any] | None,
-        copier: AsyncCopier | None,
-        held: list[object],
-    ) -> list[FieldResult]:
-        """Turn one solved chunk into results, summarising on the device.
-
-        Runs inside the scratch pool, so nothing it returns may be device-backed.
-        ``RegionSlice.summarize`` satisfies that: it returns Python floats and host arrays even
-        when every input is on the device.
-
-        With a ``copier`` the retained arrays are queued behind the chunk's GPU work rather than
-        copied now, and are complete only once ``copier.fence()`` passes. ``held`` must keep what
-        they touch alive until then.
-        """
-        if copier is None:
-            to_host = cp.asnumpy
-        else:
-            produced = cp.cuda.Event(disable_timing=True)
-            produced.record()
-
-            def to_host(a: cp.ndarray) -> npt.NDArray[Any]:
-                return copier.copy(a, produced, held)
-
-        # nodal_field resolves its region against tet_tags, so a nodal result needs the host
-        # metric inputs even without magnitude.
-        host = self._host_metric_inputs if (retain.magnitude or retain.nodal) else None
-        slot_node, slot_tag = self._host_slot_maps(op) if retain.nodal else (None, None)
-        # Only per-node slots need the connectivity to say which nodes a region touches; a
-        # (node, tissue) slot carries its own tag.
-        tet_nodes = (
-            _read_only(self.context.mesh.tet_nodes)
-            if retain.nodal and slot_tag is None
-            else None
-        )
-        n_nodes = int(self.context.n_nodes) if retain.nodal else None
-        fields = [out["magnE"] for out in outs]
-        summaries = [None] * len(chunk) if region.empty else region.summarize_block(fields)
-        roi_means = _roi_means(fields, record_rois)
-        return [
-            FieldResult(
-                summary=summary,
-                roi_means=rois,
-                magnE=to_host(out["magnE"]) if retain.magnitude else None,
-                E=to_host(out["E"]) if retain.vectors else None,
-                v=to_host(out["v"]) if retain.potential else None,
-                transform=np.asarray(out["transform"]),
-                placement=site,
-                pose=pose,
-                coil_name=coil.name,
-                didt=didt,
-                vols=host[0] if host else None,
-                tet_tags=host[1] if host else None,
-                barycenters_mm=host[2] if host else None,
-                recovery=recovery,
-                iterations=int(out["iterations"]),
-                relative_residual=float(out["relative_residual"]),
-                provenance=provenance,
-                n_nodes=n_nodes,
-                E_slots=to_host(out["E_slots"]) if retain.nodal else None,
-                slot_node=slot_node,
-                slot_tag=slot_tag,
-                tet_nodes=tet_nodes,
-            )
-            for site, pose, out, summary, rois in zip(
-                chunk, poses, outs, summaries, roi_means, strict=True
-            )
-        ]
-
     def _host_slot_maps(
         self, op: RecoveryOperator | None
     ) -> tuple[npt.NDArray[np.int32] | None, npt.NDArray[np.int32] | None]:
@@ -785,7 +705,7 @@ class Subject:
         ctx = self.context
         region = self._region_slice
         # Every site placed and every pose checked before any result is yielded, so a bad site
-        # raises and an intersecting pose warns at the call.
+        # raises and an intersecting pose warns before the first solve.
         poses = self._poses(coil, sites)
         transforms = np.stack([p.matrix for p in poses])
         temp_pool = scratch_pool()
@@ -797,6 +717,78 @@ class Subject:
             )
         op = self._recovery_operator(recovery, tissues)
         provenance = self._provenance(coil)
+        # nodal_field resolves its region against tet_tags, so a nodal result needs the host
+        # metric inputs even without magnitude.
+        vols, tet_tags, barycenters_mm = (
+            self._host_metric_inputs if retain.magnitude or retain.nodal else (None, None, None)
+        )
+        slot_node, slot_tag = self._host_slot_maps(op) if retain.nodal else (None, None)
+        # Only per-node slots need the connectivity to say which nodes a region touches; a
+        # (node, tissue) slot carries its own tag.
+        tet_nodes = (
+            _read_only(ctx.mesh.tet_nodes) if retain.nodal and slot_tag is None else None
+        )
+
+        def reduce(
+            chunk: Sequence[Placement | CoilPose],
+            chunk_poses: Sequence[CoilPose],
+            outs: Sequence[PlacementResult],
+            copier: AsyncCopier | None,
+            held: list[object],
+        ) -> list[FieldResult]:
+            """Turn one solved chunk into results, summarising on the device.
+
+            Runs inside the scratch pool, so nothing it returns may be device-backed.
+
+            With a ``copier`` the retained arrays are queued behind the chunk's GPU work rather
+            than copied now, and are complete only once ``copier.fence()`` passes. ``held`` must
+            keep what they touch alive until then.
+            """
+            if copier is None:
+                to_host = cp.asnumpy
+            else:
+                produced = cp.cuda.Event(disable_timing=True)
+                produced.record()
+
+                def to_host(a: cp.ndarray) -> npt.NDArray[Any]:
+                    return copier.copy(a, produced, held)
+
+            fields = [out["magnE"] for out in outs]
+            summaries = [None] * len(chunk) if region.empty else region.summarize_block(fields)
+            return [
+                FieldResult(
+                    summary=summary,
+                    roi_means=rois,
+                    magnE=to_host(out["magnE"]) if retain.magnitude else None,
+                    E=to_host(out["E"]) if retain.vectors else None,
+                    v=to_host(out["v"]) if retain.potential else None,
+                    placement=site,
+                    pose=pose,
+                    coil_name=coil.name,
+                    didt=didt,
+                    vols=vols,
+                    tet_tags=tet_tags,
+                    barycenters_mm=barycenters_mm,
+                    recovery=recovery,
+                    iterations=int(out["iterations"]),
+                    relative_residual=float(out["relative_residual"]),
+                    provenance=provenance,
+                    n_nodes=int(ctx.n_nodes) if retain.nodal else None,
+                    E_slots=to_host(out["E_slots"]) if retain.nodal else None,
+                    slot_node=slot_node,
+                    slot_tag=slot_tag,
+                    tet_nodes=tet_nodes,
+                )
+                for site, pose, out, summary, rois in zip(
+                    chunk,
+                    chunk_poses,
+                    outs,
+                    summaries,
+                    _roi_means(fields, record_rois),
+                    strict=True,
+                )
+            ]
+
         # Placements share the stiffness matrix, so a chunk solves as one lockstep block CG that
         # reads the matrix and hierarchy once for all of it. A chunk starts as wide as the block
         # kernels go and halves when the device runs out of memory for it, which never moves a
@@ -829,21 +821,7 @@ class Subject:
                             vectors=retain.vectors,
                             potential=retain.potential,
                         )
-                        batch = self._reduce_chunk(
-                            chunk,
-                            chunk_poses,
-                            outs,
-                            coil,
-                            didt,
-                            retain,
-                            region,
-                            recovery,
-                            op,
-                            record_rois,
-                            provenance,
-                            copier,
-                            held,
-                        )
+                        batch = reduce(chunk, chunk_poses, outs, copier, held)
                         del outs
                 except MemoryError:
                     if width == 1:
@@ -922,7 +900,7 @@ class Subject:
         ``didt`` is the coil current's rate of change in A/s; the field is linear in it.
 
         Every result carries its gray-matter metrics; the flags say which of the full-volume
-        arrays to keep as well. All three default to off because they are what makes a result
+        arrays to keep as well. They default to off because they are what makes a result
         large: tens of megabytes on a head mesh, against about a kilobyte without them.
 
         Retaining ``magnitude`` also unlocks the metrics a precomputed summary cannot
@@ -1235,8 +1213,8 @@ class FieldResult:
     magnE: npt.NDArray[np.float32] | None
     E: npt.NDArray[np.float32] | None
     v: npt.NDArray[np.float64] | None
-    transform: npt.NDArray[np.float64]
     placement: Placement | CoilPose
+    pose: CoilPose
     coil_name: str
     didt: float
     vols: npt.NDArray[np.float32] | None
@@ -1252,10 +1230,14 @@ class FieldResult:
     slot_node: npt.NDArray[np.int32] | None = None
     slot_tag: npt.NDArray[np.int32] | None = None
     tet_nodes: npt.NDArray[np.int32] | None = None
-    pose: CoilPose | None = None
     _summaries: dict[str, metrics.FieldMetrics] = field(
         default_factory=dict, init=False, repr=False
     )
+
+    @property
+    def transform(self) -> npt.NDArray[np.float64]:
+        """The pose's matrix, with translation in millimetres."""
+        return self.pose.matrix
 
     def nodal_field(self, region: metrics.Region = DEFAULT_REGION) -> npt.NDArray[np.float32]:
         """The recovered field at the mesh nodes, on ``region``'s side of any boundary.
@@ -1385,7 +1367,7 @@ class FieldResult:
             h5f.attrs["coil_name"] = self.coil_name
             h5f.attrs["didt"] = self.didt
             write_request(h5f, self.placement)
-            if self.pose is not None and self.pose.clearance_mm is not None:
+            if self.pose.clearance_mm is not None:
                 h5f.attrs["pose_clearance_mm"] = self.pose.clearance_mm
                 if self.pose.tilt_deg is not None:
                     h5f.attrs["pose_tilt_deg"] = self.pose.tilt_deg
@@ -1423,7 +1405,6 @@ class FieldResult:
                 magnE=opt_array(h5f, "magnE"),
                 E=opt_array(h5f, "E"),
                 v=opt_array(h5f, "v"),
-                transform=transform,
                 placement=request,
                 pose=pose,
                 coil_name=str(h5f.attrs["coil_name"]),
