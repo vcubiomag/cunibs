@@ -672,6 +672,26 @@ def test_draws_stop_by_the_solver_rule_in_force_when_they_run(
     )
 
 
+def test_a_run_limited_to_tissues_refuses_statistics_outside_them(
+    two_tissue_subject, synthetic_coil
+):
+    """The recovery writes nothing outside ``tissues``, so a statistic there has no field."""
+    from cunibs import uq
+    from cunibs.fem import ensure_recovery
+
+    ctx = two_tissue_subject.context
+    pre = uq.build_conductivity_uq_precompute(ctx, (2, 3))
+    draws = _config(4).draw([2, 3])
+    csf = two_tissue_subject.roi([50.0, 50.0, 80.0], radius_mm=200.0, region="csf")
+    for tissues, rois in (([3], {}), ([2], {"csf": csf})):
+        with pytest.raises(ValueError, match="tissues must include"):
+            uq.run_conductivity_uq(
+                ctx, pre, synthetic_coil, _placement(), draws,
+                recovery=ensure_recovery(ctx, "harmonic", tissues),
+                tissues=tissues, record_rois=rois,
+            )  # fmt: skip
+
+
 class _FirstBlockMisses:
     """A solver whose first block of draws reports every column short of tolerance.
 

@@ -10,6 +10,7 @@ import numpy as np
 
 from cunibs import metrics
 from cunibs._common import NO_ROIS
+from cunibs.adm.target import check_elements
 from cunibs.fem.placement import coil_dadt_at_nodes
 from cunibs.fem.recovery import RecoveredField, RecoveryOperator, apply_recovery_into
 from cunibs.fem.solve import (
@@ -547,6 +548,8 @@ def run_conductivity_uq(
         )
     percentiles = check_percentiles(percentiles)
     check_output_names(record_rois)
+    for roi in record_rois.values():
+        check_elements(roi, int(ctx.tet_tags.shape[0]))
     sigmas_host = draws.sigma
     expansion = None
     if sobol_maps:
@@ -649,14 +652,19 @@ def run_conductivity_uq(
     )
     qs, anchor = metrics.probe_quantiles(percentiles)
     n_pct = len(percentiles)
-    # The moments cover the elements the recovery writes, which always include the region.
+    # The moments cover the elements the recovery writes, which the statistics must be among.
     if tissues is None:
         mom_idx = None
         n_mom = n_tet
     else:
-        mom_idx = cp.flatnonzero(cp.isin(ctx.tet_tags, cp.asarray(sorted(tissues)))).astype(
-            cp.int32
-        )
+        recovered = cp.isin(ctx.tet_tags, cp.asarray(sorted(tissues)))
+        read = [gm.index, *(roi.elem_idx for roi in record_rois.values())]
+        if not all(bool(recovered[cp.asarray(elements)].all()) for elements in read):
+            raise ValueError(
+                "tissues must include gray matter and the tissues of every ROI in record_rois, "
+                "which the per-draw statistics are taken over."
+            )
+        mom_idx = cp.flatnonzero(recovered).astype(cp.int32)
         n_mom = int(mom_idx.shape[0])
     sum_e = cp.zeros(n_mom, dtype=cp.float64)
     sumsq_e = cp.zeros(n_mom, dtype=cp.float64)

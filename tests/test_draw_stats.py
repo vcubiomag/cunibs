@@ -111,6 +111,66 @@ def test_draw_stats_are_deterministic_and_per_field(cp):
         np.testing.assert_array_equal(alone[0], a[c])
 
 
+def test_draw_stats_at_two_widths_on_two_threads(cp):
+    """A block of eight needs more shared memory than the kernel's default limit, which a
+    narrower call on another thread must not lower before the wide one launches."""
+    import threading
+
+    from cunibs import metrics
+
+    rng, vols, bary, tags = _region(cp)
+    fields = [cp.asarray((rng.pareto(2.0, N) + 0.01).astype(np.float32)) for _ in range(8)]
+    gm = metrics.region_slice(vols, bary, tags, "gray_matter")
+    expected = {k: _draw_stats(cp, fields[:k], gm, (99.9,))[0] for k in (1, 8)}
+    failures = []
+
+    def worker(k):
+        try:
+            for _ in range(200):
+                np.testing.assert_array_equal(
+                    _draw_stats(cp, fields[:k], gm, (99.9,))[0], expected[k]
+                )
+        except (RuntimeError, AssertionError) as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(k,)) for k in (8, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not failures
+
+
+def test_draw_stats_of_a_region_outside_the_moments_are_nan(cp):
+    """With none of the region among the elements the pass covers, no element holds a quantile."""
+    from cunibs import metrics
+
+    rng, vols, bary, tags = _region(cp)
+    fields = [cp.asarray((rng.random(N) + 0.1).astype(np.float32))]
+    gm = metrics.region_slice(vols, bary, tags, "gray_matter")
+    out, _, _ = _draw_stats(
+        cp, fields, gm, (50.0, 99.9), mom_idx=cp.flatnonzero(tags == 3).astype(cp.int32)
+    )
+    assert np.isnan(out[0, :2]).all() and out[0, 2] == 0.0
+
+
+def test_draw_stats_rejects_a_quantile_outside_the_unit_interval(cp):
+    from cunibs import metrics
+    from cunibs.solver import draw_stats, draw_stats_work_size
+
+    _, vols, bary, tags = _region(cp)
+    gm = metrics.region_slice(vols, bary, tags, "gray_matter")
+    n = int(gm.index.shape[0])
+    for q in (float("nan"), -0.1, 1.5):
+        with pytest.raises(ValueError, match=r"\[0, 1\]"):
+            draw_stats(
+                [cp.zeros(N, dtype=cp.float32)], None, cp.zeros(N, dtype=cp.int32), cp.zeros(N),
+                cp.zeros(N), gm.index, cp.ones(n, dtype=cp.uint64), gm.vols, gm.barycenters_mm,
+                n, 1.0, [q], 1, 0, 0.5, cp.empty(draw_stats_work_size(1, 1, n), dtype=cp.uint8),
+                cp.empty((1, 5)), cp.cuda.get_current_stream().ptr,
+            )  # fmt: skip
+
+
 def test_draw_stats_moments_over_a_subset(cp):
     """The running sums at the elements named, each draw added in draw order."""
     from cunibs import metrics

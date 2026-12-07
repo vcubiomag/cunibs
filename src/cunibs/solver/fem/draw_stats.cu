@@ -17,7 +17,9 @@
 #include "fem/fem.hpp"
 
 #include <cuda/std/array>
+#include <math_constants.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -333,6 +335,12 @@ __global__ void stats_resolve_kernel(const Target* __restrict__ targets, int k, 
     const int c = q / nt;
     const int t = q % nt;
     const Target tg = targets[q];
+    // No element carries the key when none of the region is among the elements pass A covers.
+    if (tg.first == 0xffffffffu) {
+        if (t < n_q) out[static_cast<std::int64_t>(c) * n_out + t] = CUDART_NAN;
+        if (t == anchor) threshold[c] = CUDART_NAN_F;
+        return;
+    }
     const double xq = x.x[t];
     const double total_d = static_cast<double>(total);
     const double target = xq * total_d;
@@ -486,6 +494,10 @@ void launch_draw_stats(const float* const* fields, int k, int n_mom, const int* 
                                     std::to_string(kMaxSelectTargets) +
                                     " quantiles, counting the anchor");
     }
+    // Written to reject NaN, for which no bucket would be chosen.
+    if (region && !std::all_of(qs, qs + nt, [](double q) { return q >= 0.0 && q <= 1.0; })) {
+        throw std::invalid_argument("draw_stats: quantiles must lie in [0, 1]");
+    }
     Bump bump(static_cast<std::byte*>(work));
     const Workspace ws = lay_out(bump, k, region ? nt : 0, n);
     if (work_bytes < bump.bytes()) throw std::invalid_argument("draw_stats: workspace too small");
@@ -500,9 +512,11 @@ void launch_draw_stats(const float* const* fields, int k, int n_mom, const int* 
                    "zero");
         check_cuda(cudaMemsetAsync(volume, 0, sizeof(u64) * k, stream), "draw_stats", "zero");
         launch_threads(k * nt, stats_init_kernel, stream, targets, k * nt);
+        // The limit belongs to the kernel, not the call, so every call sets the widest block's:
+        // threads at different widths then never lower it under one another's launch.
         check_cuda(cudaFuncSetAttribute(stats_pass_a_kernel,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(smem)),
+                                        static_cast<int>(sizeof(u64) * kMaxStageBlock * kL1Buckets)),
                    "draw_stats", "shared memory");
     }
     if (n_mom > 0) {
