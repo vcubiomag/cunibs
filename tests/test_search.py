@@ -231,6 +231,41 @@ def test_evolution_passes_over_candidates_that_cannot_rest(sphere, cp):
 
 
 @pytest.mark.gpu
+def test_a_generation_never_waits_on_a_node_the_lattice_cannot_fill(sphere, cp):
+    """A dipole in the upper half of a cell reads the next cell's refinement, which the last cell
+    with a full stencil does not have. Lowering the lattices until the coil leaves through their
+    tops, a generation whose marked nodes were sampled never still waits: it scores or is off the
+    map."""
+    from cunibs.placement.field import LEVEL, UNSAMPLED
+
+    problem = _Problem(sphere, cp)
+    fld = problem.fld
+    levels = cp.asnumpy(fld.levels)
+    step = float(levels.view(LEVEL)["step"].min())
+
+    def generation(shift):
+        lowered = levels.copy()
+        lowered.view(LEVEL)["z0"] -= shift
+        fld.levels = cp.asarray(lowered)
+        fld.sampled[:] = 0
+        fld.need[:] = 0
+        fld.fine[:] = cp.nan
+        state = problem.first_generation(problem.headings(1), 1e-6, 8)
+        return int(state["flags"].max()), float(state["best_f"][0])
+
+    inside, outside = 0.0, 400.0
+    assert generation(inside) == (0, pytest.approx(generation(inside)[1]))
+    while outside - inside > 0.25 * step:
+        middle = 0.5 * (inside + outside)
+        flags, best = generation(middle)
+        inside, outside = (
+            (middle, outside) if flags == 0 and np.isfinite(best) else (inside, middle)
+        )
+    for shift in inside + 0.125 * step * np.arange(-8, 17):
+        assert not generation(shift)[0] & UNSAMPLED, shift
+
+
+@pytest.mark.gpu
 def test_tree_field_matches_direct_summation_and_is_deterministic(cp):
     from cunibs.adm.qtree import build_source_tree
 

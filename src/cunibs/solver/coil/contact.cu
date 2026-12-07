@@ -605,8 +605,10 @@ __device__ __forceinline__ void pose_functional(const PoseArgs& A, float u, floa
         const FieldLevel L = A.levels[field_level(sqrtf(fmaf(x, x, y * y)), A.r0, A.n_levels)];
         const float fx = (x - L.x0) * L.inv, fy = (y - L.y0) * L.inv, fz = (z - L.z0) * L.inv;
         const float ix = floorf(fx), iy = floorf(fy), iz = floorf(fz);
-        if (!(ix >= 1.0f && iy >= 1.0f && iz >= 1.0f && ix < static_cast<float>(L.nx - 2) &&
-              iy < static_cast<float>(L.ny - 2) && iz < static_cast<float>(L.nz - 2))) {
+        // The upper half of a cell reads the next cell's refinement too, and the refiner's stencil
+        // stops it at cell n - 3, so the last cell a read can start in is n - 4.
+        if (!(ix >= 1.0f && iy >= 1.0f && iz >= 1.0f && ix < static_cast<float>(L.nx - 3) &&
+              iy < static_cast<float>(L.ny - 3) && iz < static_cast<float>(L.nz - 3))) {
             flags |= kOffMap;
             continue;
         }
