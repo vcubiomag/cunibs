@@ -756,22 +756,6 @@ def test_native_call_ignores_an_error_left_by_a_failed_allocation(cp):
     )
 
 
-def test_dadt_block_rejects_a_column_that_overflows_int(cp):
-    from cunibs.solver import dadt_block
-
-    with pytest.raises(ValueError, match="room for k columns"):
-        dadt_block(
-            cp.zeros((1, 3), dtype=cp.float64),
-            cp.asarray([[0.0, 0.0, 1.0]]),
-            cp.eye(4, dtype=cp.float64)[None],
-            cp.ones((4, 3), dtype=cp.float64),
-            cp.empty((4, 3), dtype=cp.float32),
-            1e6,
-            cp.cuda.get_current_stream().ptr,
-            2**31 - 1,
-        )
-
-
 def test_reconstruct_rejects_gradients_for_too_few_tets(cp):
     """The kernels would otherwise read a short ``g`` past its end and return plausible fields."""
     from cunibs.solver import reconstruct_e_nodal_block

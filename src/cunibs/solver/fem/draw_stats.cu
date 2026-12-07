@@ -513,10 +513,7 @@ void launch_draw_stats(const float* const* fields, int k, int n_mom, const int* 
         stats_pass_a_kernel<<<kStatsGrid, kPassAThreads, smem, stream>>>(
             f, k, n_mom, mom_idx, gm_pos, wq_u, sum_e, sumsq_e, region, hist1);
     }
-    if (!region) {
-        check_cuda(cudaGetLastError(), "draw_stats", "launch");
-        return;
-    }
+    if (!region) return;
     Fractions x{};
     for (int t = 0; t < nt; ++t) x.x[t] = qs[t];
     const int n_out = n_q + 4;
@@ -539,7 +536,6 @@ void launch_draw_stats(const float* const* fields, int k, int n_mom, const int* 
     stats_pass_c_kernel<<<dim3(kStatsGrid, k), kBlock, 0, stream>>>(f, n, index, wq_u, w, bary,
                                                                    threshold, volume, part);
     stats_finish_kernel<<<k, kBlock, 0, stream>>>(volume, part, scale, n_q, out, n_out);
-    check_cuda(cudaGetLastError(), "draw_stats", "launch");
 }
 
 void launch_roi_means(const float* const* fields, int k, const int* roi_ptr, const int* elem,
@@ -549,5 +545,4 @@ void launch_roi_means(const float* const* fields, int k, const int* roi_ptr, con
     Fields f{};
     for (int c = 0; c < k; ++c) f[c] = fields[c];
     roi_means_kernel<<<dim3(n_roi, k), kBlock, 0, stream>>>(f, roi_ptr, elem, weight, n_roi, out);
-    check_cuda(cudaGetLastError(), "roi_means", "launch");
 }

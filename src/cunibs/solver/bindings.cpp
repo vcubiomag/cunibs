@@ -307,6 +307,9 @@ TreeField tree_field(const In<f64_1d>& center, const In<Rows4f>& box, const In<i
                 child_lo.shape(0) == n_cells && child_hi.shape(0) == n_cells &&
                 slot.shape(0) == n_cells,
             "tree_field: centre must be (3,) and the per-cell arrays must match box");
+    const std::size_t floats = static_cast<std::size_t>(qtree_record_floats(n_dir));
+    require(n_src >= 0 && rec.shape(0) % floats == 0 && rec.shape(0) / floats >= static_cast<std::size_t>(n_src),
+            "tree_field: rec must hold a record for every source");
     return TreeField{center.data(), box.data(), pt_lo.data(), pt_hi.data(), child_lo.data(),
                      child_hi.data(), slot.data(), theta, n_src, order, rec.data(), n_dir, scale};
 }
@@ -503,24 +506,21 @@ NB_MODULE(_solver_ext, m) {
     m.def(
         "dadt_block",
         [](const In<Rows3d>& pos_m, const In<Rows3d>& mom, const In<Frames>& transforms,
-           const In<Rows3d>& nodes_mm, const f32_2d& out, float didt, Stream stream, int column) {
+           const In<Rows3d>& nodes_mm, const f32_2d& out, float didt, Stream stream) {
             const std::size_t n_nodes = nodes_mm.shape(0);
             const int k = extent(transforms);
-            const int stride = extent(out, 1);
             require(mom.shape(0) == pos_m.shape(0),
                     "dadt_block: pos_m and mom must have one row per dipole");
-            require(out.shape(0) == n_nodes && stride % 3 == 0 && column >= 0 &&
-                        3 * (static_cast<std::int64_t>(column) + k) <= stride,
-                    "dadt_block: out must be (n_nodes, 3m) with room for k columns from column");
+            require(out.shape(0) == n_nodes && out.shape(1) == 3 * transforms.shape(0),
+                    "dadt_block: out must be (n_nodes, 3k)");
             launch_dadt_block(pos_m.data(), mom.data(), transforms.data(), extent(pos_m), k,
-                              nodes_mm.data(), narrow(n_nodes), out.data() + 3 * column, stride,
-                              didt, stream);
+                              nodes_mm.data(), narrow(n_nodes), out.data(), 3 * k, didt, stream);
         },
         native_call, dev("pos_m"), dev("mom"), dev("transforms"), dev("nodes_mm"), dev("out"),
-        nb::arg("didt"), nb::arg("stream"), nb::arg("column") = 0,
+        nb::arg("didt"), nb::arg("stream"),
         "dA/dt at nodes (mm) for k placements of one coil: coil-frame dipoles (m) and moments, "
-        "and (k, 4, 4) coil-to-head affines in mm. out is (n_nodes, 3m), an interleaved "
-        "(n_nodes, m, 3) block, and placement i fills column column + i.");
+        "and (k, 4, 4) coil-to-head affines in mm. out is (n_nodes, 3k), an interleaved "
+        "(n_nodes, k, 3) block.");
 
     m.def(
         "rhs_operator_fill",
@@ -580,8 +580,8 @@ NB_MODULE(_solver_ext, m) {
         },
         native_call, dev("dadt_elm"), dev("g"), dev("neg_vc"), dev("part"), dev("ptr"), dev("idx"),
         dev("b"), nb::arg("stream"),
-        "Every part's RHS in one pass: b[q] sums, in rhs_assemble's order, the contributions of "
-        "the elements with part[e] == q.");
+        "Every part's RHS in one pass: b[q] sums, corner by corner in each node's CSR order, the "
+        "contributions of the elements with part[e] == q.");
 
     m.def(
         "tet_lowest_node",
@@ -657,7 +657,8 @@ NB_MODULE(_solver_ext, m) {
         [](const In<TetGradd>& g, const In<f64_1d>& scale, const In<Tets>& tet_nodes,
            const In<i32_1d>& ptr, const In<i32_1d>& idx, const In<i32_1d>& indptr,
            const In<i32_1d>& indices, const f64_1d& data, Stream stream) {
-            require(data.shape(0) == indices.shape(0) && ptr.shape(0) == indptr.shape(0),
+            require(data.shape(0) == indices.shape(0) && ptr.shape(0) == indptr.shape(0) &&
+                        scale.shape(0) == g.shape(0) && tet_nodes.shape(0) == g.shape(0),
                     "assemble_stiffness_values: shape mismatch");
             launch_stiffness_rows(g.data(), scale.data(), tet_nodes.data(), ptr.data(), idx.data(),
                                   indptr.data(), indices.data(), data.data(), extent(indptr) - 1,
@@ -731,6 +732,8 @@ NB_MODULE(_solver_ext, m) {
            Stream stream) {
             const std::size_t n_slots = ptr.shape(0) - 1;
             require(w.shape(0) == idx.shape(0), "spr_weights: w must have one entry per corner");
+            require(vols.shape(0) == tet_nodes.shape(0),
+                    "spr_weights: vols must have one entry per tet");
             require(!slot_node || slot_node->shape(0) == n_slots,
                     "spr_weights: slot_node must have one entry per slot");
             require(is_boundary.shape(0) == nodes_mm.shape(0),
@@ -754,6 +757,8 @@ NB_MODULE(_solver_ext, m) {
             require(out.shape(0) == n_tri, "skin_normals: tris and out must be (n_tri, 3)");
             require(node_idx.shape(0) == 3 * n_tri,
                     "skin_normals: node_idx must hold every corner");
+            require(node_ptr.shape(0) == nodes_mm.shape(0) + 1,
+                    "skin_normals: node_ptr must have one entry per node and one more");
             launch_skin_normals(nodes_mm.data(), tris.data(), node_ptr.data(), node_idx.data(),
                                 out.data(), narrow(n_tri), extent(node_ptr) - 1, stream);
         },
@@ -1362,7 +1367,7 @@ NB_MODULE(_solver_ext, m) {
                     "lattice_sample: shape mismatch");
             return launch_lattice_sample(
                 need.data(), sampled.data(), static_cast<std::int64_t>(n_all),
-                field_levels(levels), extent(levels), n_blocks, group_nodes, dilate,
+                field_levels(levels), extent(levels), narrow(n_blocks), group_nodes, dilate,
                 origin.data(), basis.data(),
                 tree_field(center, box, pt_lo, pt_hi, child_lo, child_hi, slot, theta, n_src,
                            order, rec, n_dir, scale),

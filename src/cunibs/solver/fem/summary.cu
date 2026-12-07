@@ -250,8 +250,8 @@ __global__ void __launch_bounds__(kBlock)
 }
 
 struct Probes {
-    double q[kMaxSummaryQuantiles];
-    double frac[kMaxSummaryQuantiles];
+    double q[kMaxSummaryQuantiles] = {};
+    double frac[kMaxSummaryQuantiles] = {};
     int n_q;
     int n_f;
     int anchor;
@@ -500,7 +500,7 @@ void launch_region_summary(const void* const* fields, bool f64, int k, int n, co
     if (n_q < 1 || anchor < 0 || anchor >= n_q) {
         throw std::invalid_argument("region_summary: anchor must name one of the quantiles");
     }
-    Probes probes{.q = {}, .frac = {}, .n_q = n_q, .n_f = n_f, .anchor = anchor};
+    Probes probes{.n_q = n_q, .n_f = n_f, .anchor = anchor};
     std::copy_n(qs, n_q, probes.q);
     std::copy_n(fracs, n_f, probes.frac);
     const int n_out = kSummaryQuantiles + n_q + n_f;

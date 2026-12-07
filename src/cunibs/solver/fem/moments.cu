@@ -8,6 +8,11 @@
 
 namespace {
 
+constexpr int kGramRows = 32;
+constexpr int kGramThreads = 256;
+constexpr int kGramBlocks = 256;
+constexpr int kRowDotRows = 32;
+
 // The warm start's guess out (n, k) fp64 = a s^T for an fp32 basis a (n, p) and fp32 coordinates s
 // (k, p), staged through shared memory in coalesced loads and summed in term order. The guess only
 // seeds the solve, so fp32 rounding of it sits far below the solve tolerance, and it halves the
@@ -133,8 +138,8 @@ void launch_row_dot_f32(const float* a, const float* s, double* out, int n, int 
         throw std::invalid_argument("row_dot_f32: at most " + std::to_string(kGramMaxCols) +
                                     " terms and " + std::to_string(kMaxStageBlock) + " columns");
     }
-    const int blocks = static_cast<int>(grid_for(n, kRowDotRows));
-    row_dot_f32_kernel<<<blocks, kRowDotRows * kMaxStageBlock, 0, stream>>>(a, s, out, n, p, k);
+    launch_threads<kRowDotRows * kMaxStageBlock>(std::int64_t{n} * kMaxStageBlock,
+                                                 row_dot_f32_kernel, stream, a, s, out, n, p, k);
 }
 
 std::size_t gram_work_size(int m, int k) {

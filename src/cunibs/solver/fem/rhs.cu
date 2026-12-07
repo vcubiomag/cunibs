@@ -6,9 +6,9 @@
 #include <stdexcept>
 #include <string>
 
-// Assign one thread per node to avoid atomic updates and fix the sum order.
+// One thread per node, so no update is atomic and the sum order is fixed:
 //   b[node] = Σ_{(e,i): tet_nodes[e,i]=node}  neg_vc[e] · dot(dadt_elm[e], g[e,i])
-// ``neg_vc[e] = -vols[e] * cond[e]``.
+// with neg_vc[e] = -vols[e] * cond[e].
 
 namespace {
 

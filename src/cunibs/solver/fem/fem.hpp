@@ -10,8 +10,6 @@ struct FieldLevel;
 void launch_p1_gradients(const double* nodes_mm, const int* tet_nodes, double* g, double* vols,
                          int n_tet, cudaStream_t stream);
 
-// The per-element RHS gathered at each node; UQ forms its per-tissue right-hand sides with it, one
-// call per tissue's conductivities.
 // One block of k <= kMaxStageBlock conductivity draws, in three passes over the fields. The running
 // moments: sum_e and sumsq_e (n_mom) take every draw's |E| and |E|^2, in draw order, at the
 // elements mom_idx (every element when null). Over the region (n elements, index; gm_pos maps each
@@ -61,7 +59,7 @@ void launch_tet_lowest_node(const int* inverse, const int* tet_nodes, int* lowes
 // sizes its shared-memory sort from the widest segment, and `count` also reads back nnz.
 
 // Distinct nodes of the tetrahedra in each segment of a corner CSR (c = 4e + i), every corner of
-// a segment being one of the same node's. ptr/idx is rhs.cu's node2corner map for the stiffness
+// a segment being one of the same node's. ptr/idx is the node2corner map for the stiffness
 // pattern, or a per-(node, tissue) corner CSR for the recovery slots.
 int count_incident_node_csr(const int* tet_nodes, const int* ptr, const int* idx, int* out_ptr,
                             int n_seg, cudaStream_t stream);
@@ -78,7 +76,7 @@ void fill_patch_csr(const int* r1_ptr, const int* r1_idx, const int* neighbour, 
 
 // indptr/indices must have sorted column indices per row and cover every (i, j) the tets touch;
 // nothing checks it, and a missing column corrupts a neighbouring entry.
-// data is overwritten. scale[e] = vols[e] * cond[e]. ptr/idx are rhs.cu's node2corner map.
+// data is overwritten. scale[e] = vols[e] * cond[e]. ptr/idx are the node2corner map.
 void launch_stiffness_rows(const double* g, const double* scale, const int* tet_nodes,
                            const int* ptr, const int* idx, const int* indptr, const int* indices,
                            double* data, int n_rows, cudaStream_t stream);
@@ -99,7 +97,7 @@ void launch_reconstruct_nodal_block(const double* v_block, const int* tet_nodes,
 // per-slot reduction order is fixed by the CSR's build.
 
 // Sets is_boundary[n] = 1 for every node of a face that only one tet owns; entries for other nodes
-// are left alone, so is_boundary arrives zeroed. ptr/idx is rhs.cu's node2corner map, over which
+// are left alone, so is_boundary arrives zeroed. ptr/idx is the node2corner map, over which
 // a face's owners are counted from the incidence list of one of its nodes.
 void launch_mark_outer_boundary(const int* tet_nodes, const int* ptr, const int* idx,
                                 int* is_boundary, int n_tet, cudaStream_t stream);
@@ -252,12 +250,8 @@ void launch_row_dot_f32(const float* a, const float* s, double* out, int n, int 
 // out (m, k) = v^T w for a tall, narrow fp64 v (n, m), with w given as column pieces in order, each
 // (n, k_i) or, transposed, (k_i, n). With `upper` (k == m) only a <= b is summed and mirrored.
 // Every entry is summed in an order set by n alone. work holds gram_work_size(m, k) doubles.
-inline constexpr int kGramRows = 32;
 inline constexpr int kGramMaxCols = 32;
-inline constexpr int kGramThreads = 256;
-inline constexpr int kGramBlocks = 256;
 inline constexpr int kGramMaxPieces = 4;
-inline constexpr int kRowDotRows = 32;
 struct GramPieces {
     const double* ptr[kGramMaxPieces];
     int k[kGramMaxPieces];

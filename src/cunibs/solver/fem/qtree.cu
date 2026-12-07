@@ -1015,9 +1015,9 @@ void launch_adjoint_records(const double* lam, int n_nodes, const int* tet_nodes
             static_cast<std::size_t>(n_tet) * D, stream, "adjoint_records", "elements");
         launch_threads(n_tet, adjoint_element_kernel<D>, stream, lam, n_nodes, tet_nodes, g,
                        neg_vc, n_tet, roi_slot, roi_alpha, dirs, w.get());
-        adjoint_record_kernel<D>
-            <<<grid_for(static_cast<std::int64_t>(n_src) * kRecordLanes, kRecordWarps * kWarp),
-               kRecordWarps * kWarp, 0, stream>>>(w.get(), ptr, idx, order, src, n_src, rec);
+        launch_threads<kRecordWarps * kWarp>(std::int64_t{n_src} * kRecordLanes,
+                                             adjoint_record_kernel<D>, stream, w.get(), ptr, idx,
+                                             order, src, n_src, rec);
     });
 }
 
