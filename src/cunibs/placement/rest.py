@@ -179,8 +179,9 @@ def handle_axis(
     The posterior direction at a site is the tangent of the circle about the axis through the
     preauricular points (LPA to RPA) that runs from the nasion over the vertex to the inion, so it
     stays parallel to the midsagittal plane and turns downward over the occiput. The lateral
-    direction points away from the midsagittal plane, the plane through the midpoint of the
-    preauricular points normal to the axis between them.
+    direction runs along the scalp away from the midsagittal plane, the plane through the midpoint
+    of the preauricular points normal to the axis between them, so it turns downward beside the
+    ears.
     """
     missing = [k for k in ("LPA", "RPA") if k not in fiducials]
     if missing:
@@ -218,9 +219,9 @@ def handle_axis(
                 else (f"The point {np.array2string(site.center, precision=1)} mm")
             )
             raise ValueError(midline_message(where, site.handle_deg))
-        lateral = np.cross(n0, post)
-        if (lateral @ left > 0.0) != (side > 0.0):
-            lateral = -lateral
+        # Away from the midsagittal plane along the scalp: outward over the vertex and downward
+        # beside the ears, where the scalp faces along the axis and has no outward tangent.
+        lateral = np.cross(post, n0) if side > 0.0 else np.cross(n0, post)
         h = math.cos(phi) * post + math.sin(phi) * lateral
     return h / np.linalg.norm(h)
 

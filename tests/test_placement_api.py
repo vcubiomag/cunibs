@@ -125,6 +125,28 @@ def test_handle_angles_follow_the_clinical_convention(sphere):
     np.testing.assert_allclose(handle[2] * [-1.0, 1.0, 1.0], handle[3], atol=1e-6)
 
 
+@pytest.mark.parametrize("tilt_left", [-0.02, 0.02])
+@pytest.mark.parametrize("tilt_right", [-0.02, 0.02])
+def test_lateral_handles_mirror_above_the_ears(tilt_left, tilt_right):
+    """Above an ear the scalp faces along the axis between the preauricular points, whichever way
+    its normal leans off it, and a lateral handle points down the side of the head on both
+    sides."""
+    from cunibs.placement.contact import PressFrame
+    from cunibs.placement.rest import handle_axis
+
+    def handle(side, tilt):
+        origin = np.array([side * R_MM, 0.0, 30.0])
+        n0 = np.array([side, 0.0, tilt]) / math.hypot(1.0, tilt)
+        t1 = np.array([0.0, 1.0, 0.0])
+        frame = PressFrame(origin, t1, np.cross(n0, t1), n0)
+        return handle_axis(frame, Placement(origin, 90.0), FIDUCIALS)
+
+    left, right = handle(-1.0, tilt_left), handle(1.0, tilt_right)
+    assert left[2] < -0.99 and right[2] < -0.99
+    np.testing.assert_allclose(left[1], 0.0, atol=1e-12)
+    np.testing.assert_allclose(right[1], 0.0, atol=1e-12)
+
+
 @pytest.mark.gpu
 def test_a_midline_point_takes_only_midline_handles(sphere):
     """A point within 5 mm of the midsagittal plane has no lateral side."""
