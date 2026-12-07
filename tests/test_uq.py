@@ -572,7 +572,7 @@ def test_uq_reduced_basis_guess_tracks_the_solution(cp, two_tissue_subject):
             x,
             pre.affine_coefficients(sigma[None]),
             1e-11,
-            pre.max_iters,
+            pre.solver.max_iters,
             stream,
         )
         return x[:, 0]
@@ -642,11 +642,34 @@ def test_uq_unreachable_tolerance_rebuilds_then_raises(
     rebuilds = []
     build = pre.preconditioner_for
     monkeypatch.setattr(pre, "preconditioner_for", lambda s: rebuilds.append(s) or build(s))
-    pre.tolerance = 0.0
-    pre.max_iters = 5
+    pre.solver.tolerance = 0.0
+    pre.solver.max_iters = 5
     with pytest.raises(SolverConvergenceError):
         subj.simulate_conductivity_uq(_coil(), _placement(), **kw)
     assert len(rebuilds) == 1
+
+
+@pytest.mark.realmesh
+def test_draws_stop_by_the_solver_rule_in_force_when_they_run(
+    fresh_subject, patch_mesh, d70_coil, patch_placement
+):
+    """The precompute is cached per tissue set, so it cannot keep the rule it was built under."""
+    from cunibs import uq
+
+    kw = {"conductivity": uq.ConductivityUQConfig(n_samples=8, seed=2), "moments": True}
+    subj = fresh_subject(patch_mesh)
+    loose = subj.simulate_conductivity_uq(d70_coil, patch_placement, **kw)
+    subj.context.solver.tolerance = 1e-11
+    tight = subj.simulate_conductivity_uq(d70_coil, patch_placement, **kw)
+    assert tight.provenance["solver_tolerance"] == 1e-11
+    assert not np.array_equal(tight.mean_magnE, loose.mean_magnE)
+
+    reference = fresh_subject(patch_mesh)
+    reference.context.solver.tolerance = 1e-11
+    np.testing.assert_array_equal(
+        reference.simulate_conductivity_uq(d70_coil, patch_placement, **kw).mean_magnE,
+        tight.mean_magnE,
+    )
 
 
 class _FirstBlockMisses:
@@ -689,7 +712,9 @@ def test_uq_retried_draws_solve_against_their_own_matrix(
     rebuilds = []
     build = pre.preconditioner_for
     monkeypatch.setattr(pre, "preconditioner_for", lambda s: rebuilds.append(s) or build(s))
-    monkeypatch.setattr(pre.solver, "pcg", _FirstBlockMisses(pre.solver.pcg, pre.tolerance))
+    monkeypatch.setattr(
+        pre.solver, "pcg", _FirstBlockMisses(pre.solver.pcg, pre.solver.tolerance)
+    )
     got = subj.simulate_conductivity_uq(_coil(), _placement(), config).percentile_samples
 
     assert len(rebuilds) == 8
@@ -719,11 +744,11 @@ def test_uq_draw_preconditioner_solves_its_own_sample(cp, fresh_subject, two_tis
             b,
             x,
             pre.affine_coefficients(extreme[None]),
-            pre.tolerance,
-            pre.max_iters,
+            pre.solver.tolerance,
+            pre.solver.max_iters,
             cp.cuda.get_current_stream().ptr,
         )
-        assert rels[0] <= pre.tolerance
+        assert rels[0] <= pre.solver.tolerance
         return int(iters)
 
     assert solve_with(pre.preconditioner_for(extreme)) < solve_with(pre.solver.precond)
@@ -783,7 +808,14 @@ def test_affine_block_solves_each_draw_against_its_own_matrix(cp, two_tissue_sub
     pcg, precond = pre.solver.pcg, pre.solver.precond
     x = cp.empty_like(b)
     _, rels, _ = pcg.solve_affine_block(
-        precond, pre.terms, b, x, pre.affine_coefficients(sigmas), 1e-10, pre.max_iters, stream
+        precond,
+        pre.terms,
+        b,
+        x,
+        pre.affine_coefficients(sigmas),
+        1e-10,
+        pre.solver.max_iters,
+        stream,
     )
     assert max(rels) <= 1e-10
 
@@ -792,7 +824,12 @@ def test_affine_block_solves_each_draw_against_its_own_matrix(cp, two_tissue_sub
         assembled = PcgAmgSolver(pattern.indptr, pattern.indices, pre.values(sigmas[c]), stream)
         ref = cp.empty((n_red, 1), dtype=cp.float64)
         assembled.solve_mixed_block(
-            precond, cp.ascontiguousarray(b[:, c : c + 1]), ref, 1e-12, pre.max_iters, stream
+            precond,
+            cp.ascontiguousarray(b[:, c : c + 1]),
+            ref,
+            1e-12,
+            pre.solver.max_iters,
+            stream,
         )
         np.testing.assert_allclose(
             cp.asnumpy(x[:, c]), cp.asnumpy(ref[:, 0]), rtol=1e-7, atol=1e-12
@@ -806,7 +843,7 @@ def test_affine_block_solves_each_draw_against_its_own_matrix(cp, two_tissue_sub
             alone,
             pre.affine_coefficients(sigmas[c : c + 1]),
             1e-10,
-            pre.max_iters,
+            pre.solver.max_iters,
             stream,
         )
         np.testing.assert_array_equal(cp.asnumpy(alone[:, 0]), cp.asnumpy(x[:, c]))
@@ -828,7 +865,7 @@ def test_a_block_solve_after_a_wider_one_reads_the_current_buffers(cp, two_tissu
     def solve_narrow(pcg):
         b = cp.asarray(np.random.default_rng(6).standard_normal((n_red, k)))
         x = cp.empty_like(b)
-        pcg.solve_mixed_block(precond, b, x, 1e-10, pre.max_iters, stream)
+        pcg.solve_mixed_block(precond, b, x, 1e-10, pre.solver.max_iters, stream)
         return cp.asnumpy(x)
 
     solve_narrow(pre.solver.pcg)
@@ -841,7 +878,7 @@ def test_a_block_solve_after_a_wider_one_reads_the_current_buffers(cp, two_tissu
         cp.empty_like(wide),
         pre.affine_coefficients(sigmas),
         1e-10,
-        pre.max_iters,
+        pre.solver.max_iters,
         stream,
     )
     after = solve_narrow(pre.solver.pcg)
@@ -868,7 +905,7 @@ def test_affine_terms_only_solve_on_their_own_solver(cp, two_tissue_subject):
             cp.empty_like(b),
             pre.affine_coefficients(_nominal()[None]),
             1e-10,
-            pre.max_iters,
+            pre.solver.max_iters,
             stream,
         )
 

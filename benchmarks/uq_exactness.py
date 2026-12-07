@@ -60,7 +60,7 @@ def run(ctx: _run.Context) -> dict:
         "subject": sid,
         "target": "C3",
         "n_draws": n,
-        "tolerance": {"production": pre.tolerance, "reference": REFERENCE_TOLERANCE},
+        "tolerance": {"production": pre.solver.tolerance, "reference": REFERENCE_TOLERANCE},
         "peak": _paired(peak, peak_t),
         "roi_mean": _paired(roi_mean, roi_mean_t),
         "mean_field_max": float(cp.abs(mean - mean_t).max() / cp.abs(mean_t).max()),

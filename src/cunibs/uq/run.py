@@ -46,7 +46,7 @@ if TYPE_CHECKING:
 
 # Tolerance for the sensitivity solves that span the warm-start basis. Deliberately far looser
 # than the draw tolerance: the basis only has to point in the right directions for an initial
-# guess that CG then refines to `pre.tolerance` anyway, so its accuracy sets the rate and never
+# guess that CG then refines to the solver's tolerance anyway, so its accuracy sets the rate and never
 # the answer.
 _SENSITIVITY_TOL = 1e-3
 
@@ -294,7 +294,7 @@ def _solve_columns(
         x = cp.empty_like(b)
         rows = np.ascontiguousarray(np.broadcast_to(coef, (b.shape[1], coef.shape[0])))
         pre.solver.pcg.solve_affine_block(
-            precond, pre.terms, b, x, rows, tolerance, pre.max_iters, stream
+            precond, pre.terms, b, x, rows, tolerance, pre.solver.max_iters, stream
         )
         out[:, start : start + columns] = x[:, :columns]
     return out
@@ -350,7 +350,7 @@ class _ReducedBasis:
 
     Every per-placement quantity is a function of the mesh, the placement, and the draws' centre
     and spread, and a draw's guess reads nothing else but its own sigma. Keep it that way. x0
-    cannot move a draw outside ``pre.tolerance``, but it does decide where inside it the draw
+    cannot move a draw outside the solver's tolerance, but it does decide where inside it the draw
     lands, so anything reaching x0 from the ensemble (a basis grown from earlier draws, a
     size-dependent batched solve) makes a draw's last digits depend on the batch.
     """
@@ -592,9 +592,9 @@ def run_conductivity_uq(
     coef_center = pre.affine_coefficients(center[None])[0]
     b_center = cp.empty((n_red, 1), dtype=cp.float64)
     _rhs_into(b_center, b_base, b_tissue, pre.idx, cp.asarray(center[None], dtype=cp.float32))
-    x_center = _solve_columns(pre, precond, b_center, coef_center, pre.tolerance, stream, 1)[
-        :, 0
-    ]
+    x_center = _solve_columns(
+        pre, precond, b_center, coef_center, pre.solver.tolerance, stream, 1
+    )[:, 0]
     del b_center
     basis = _ReducedBasis(
         pre, precond, b_base, b_tissue, x_center, coef_center, draws.spread, stream, width
@@ -727,13 +727,13 @@ def run_conductivity_uq(
             b_blk,
             x_blk,
             coef,
-            pre.tolerance,
-            pre.max_iters,
+            pre.solver.tolerance,
+            pre.solver.max_iters,
             stream,
             x_blk,
         )
         for c, k in enumerate(block):
-            if rels[c] <= pre.tolerance:
+            if rels[c] <= pre.solver.tolerance:
                 continue
             # Rare extreme draw: the shared preconditioner missed tolerance, so build one matched
             # to this sample and restart from the failed iterate against the draw's own operator,
@@ -747,13 +747,15 @@ def run_conductivity_uq(
                 b_red,
                 x_red,
                 pre.affine_coefficients(sigmas_host[k : k + 1]),
-                pre.tolerance,
-                pre.max_iters,
+                pre.solver.tolerance,
+                pre.solver.max_iters,
                 stream,
                 x_red,
             )
-            if not retry_rels[0] <= pre.tolerance:
-                raise SolverConvergenceError(int(retry_iters), retry_rels[0], pre.tolerance)
+            if not retry_rels[0] <= pre.solver.tolerance:
+                raise SolverConvergenceError(
+                    int(retry_iters), retry_rels[0], pre.solver.tolerance
+                )
             x_blk[:, c] = x_red[:, 0]
 
         v_blk[pre.idx] = x_blk

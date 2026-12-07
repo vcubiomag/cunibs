@@ -44,10 +44,9 @@ class ConductivityUQPrecompute:
     """
 
     perturbed_tags: tuple[int, ...]
-    solver: GroundedSolver  # the forward solver, whose ordering and pattern every draw uses
+    # The forward solver, whose ordering, pattern and stopping rule every draw uses.
+    solver: GroundedSolver
     terms: AffineTerms  # the parts of A(sigma) on solver.pcg, base first when there is one
-    tolerance: float
-    max_iters: int
     affine_has_base: bool  # whether terms lead with the fixed base, absent when all vary
     # Per tetrahedron, for the right-hand sides: the part it belongs to (the index of its tissue in
     # perturbed_tags, or P for the fixed base) and -volume x conductivity, with conductivity one in
@@ -179,8 +178,6 @@ def build_conductivity_uq_precompute(
         perturbed_tags=perturbed_tags,
         solver=solver,
         terms=terms,
-        tolerance=solver.tolerance,
-        max_iters=solver.max_iters,
         affine_has_base=has_base,
         tet_part=tet_part,
         neg_vc=cp.ascontiguousarray(-(ctx.vols * cond)),
