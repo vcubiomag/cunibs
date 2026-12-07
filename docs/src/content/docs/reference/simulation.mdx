@@ -42,7 +42,7 @@ A coil pose as a 4 × 4 matrix `[x | y | z | c]`, the layout SimNIBS calls `mats
 | `subject.electrodes`, `subject.fiducials` | Label to position in mm. Fiducials are `Nz`, `Iz`, `LPA`, and `RPA`. Empty when the subject has none. |
 | `subject.place(coil, placement)` | The `CoilPose` the coil rests in at a `Placement`, or a list for a sequence. |
 | `subject.seat(coil, pose, clearance_mm=4.0)` | Move a `CoilPose` along its own z axis until the casing is `clearance_mm` from the scalp, keeping its orientation. Accepts a sequence. |
-| `subject.clearance(coil, pose)` | The least casing-to-scalp distance in mm. Negative when the casing is inside the head, by how far it must back out along its own axis. `inf` past 50 mm. Accepts a sequence. |
+| `subject.clearance(coil, pose)` | The least casing-to-scalp distance in mm. Negative when scalp lies above the casing along the coil's own axis, by how far it must back out: the casing is inside the head, or the pose's z axis points out of it. `inf` past 50 mm. Accepts a sequence. |
 | `subject.target(coil, target, ...)` | Search for the pose resting on the scalp that gives the strongest field at a cortical target. See [Placement search](../optimization/#subjecttarget). |
 | `subject.mesh` | Get the mesh in result order. Creates the GPU context on first access. |
 | `subject.element_order`, `subject.node_order` | Map result-order indices to indices in the loaded mesh. |

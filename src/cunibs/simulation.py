@@ -318,8 +318,9 @@ class Subject:
         """The least distance in mm from the coil's casing to the scalp at a pose, or at each.
 
         It is exact over the casing's triangles, and ``inf`` past 50 mm. A negative value means
-        the casing enters the head, by that far along the coil's own axis. A coil without a
-        casing is measured at its dipoles.
+        scalp lies above the casing along the coil's own axis, by that far: the casing enters
+        the head, or the pose's z axis points out of the head instead of into it. A coil without
+        a casing is measured at its dipoles.
         """
         from cunibs.placement.clearance import pose_clearances
 

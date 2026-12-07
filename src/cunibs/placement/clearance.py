@@ -81,8 +81,9 @@ def pose_clearances(
     """Each pose's signed casing-to-scalp clearance in mm.
 
     Positive: the exact least distance between the casing triangles and the scalp triangles,
-    ``inf`` past :data:`MAX_REACH_MM`. Negative: the casing enters the head, and the value is how
-    far the coil must back out along its own axis to clear it."""
+    ``inf`` past :data:`MAX_REACH_MM`. Negative: scalp lies above the casing along the coil's own
+    axis, and the value is how far the coil must back out along it to clear. That is a casing in
+    the head, or a pose whose z axis points out of the head, which reads as the head's depth."""
     matrices = np.asarray(matrices, dtype=np.float64).reshape(-1, 4, 4)
     out = -axis_lifts(ctx, coil, matrices, 0.0)
     clear = np.flatnonzero(out >= 0.0)
@@ -133,14 +134,15 @@ def warn_if_intersecting(ctx: SolverContext, coil: Coil, poses: Sequence[CoilPos
     worst = int(bad[np.argmin(clear[bad])])
     depth = float(clear[worst])
     how = (
-        f"enters the head ({-depth:.2f} mm along its own axis)"
+        f"has scalp {-depth:.2f} mm above its casing along its own axis: it enters the head, "
+        "or its z axis points out of the head instead of into it"
         if depth < 0.0
         else f"touches the scalp ({depth:.3f} mm)"
     )
     warnings.warn(
         f"{bad.size} of {len(poses)} coil poses put the {coil.name or 'coil'} casing on or in "
-        f"the scalp; pose {unchecked[worst]} {how}. Its field is that of a coil inside the "
-        "head. Subject.seat moves a pose out along its own axis to a clearance, and "
+        f"the scalp; pose {unchecked[worst]} {how}. The field is computed for the pose as "
+        "given. Subject.seat moves a pose out along its own axis to a clearance, and "
         "Subject.clearance measures one.",
         CoilIntersectsHeadWarning,
         skip_file_prefixes=(_PACKAGE_DIR,),

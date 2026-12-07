@@ -28,11 +28,12 @@ An electrode label needs the subject's EEG cap, and `handle_deg` needs its LPA a
 ## `CoilIntersectsHeadWarning`
 
 ```
-CoilIntersectsHeadWarning: 1 of 1 coil poses put the D70 casing on or in the scalp; pose 0 enters
-the head (1.99 mm along its own axis). Its field is that of a coil inside the head.
+CoilIntersectsHeadWarning: 1 of 1 coil poses put the D70 casing on or in the scalp; pose 0 has
+scalp 1.99 mm above its casing along its own axis: it enters the head, or its z axis points out
+of the head instead of into it. The field is computed for the pose as given.
 ```
 
-A `CoilPose` you passed to `simulate` or `iter_simulate` puts the coil casing on or inside the scalp. The field is still computed, but for a coil no real head allows. Poses from neuronavigation or another tool are often a few millimetres off the scalp of the mesh. Measure one with `subject.clearance(coil, pose)`, and move it out along its own axis with `subject.seat(coil, pose, clearance_mm=4.0)`. Placements and poses from `subject.place`, `subject.seat`, and `subject.target` rest on the head and never warn. To turn the warning into an error, use `warnings.simplefilter("error", cunibs.CoilIntersectsHeadWarning)`.
+A `CoilPose` you passed to `simulate` or `iter_simulate` puts the coil casing on or inside the scalp. The field is still computed, but for a coil no real head allows. Poses from neuronavigation or another tool are often a few millimetres off the scalp of the mesh. A depth near the size of the head means the pose's z axis points out of the head: cuNIBS takes z into the head, so negate the x and z columns of a matrix exported with z outward. Measure one with `subject.clearance(coil, pose)`, and move it out along its own axis with `subject.seat(coil, pose, clearance_mm=4.0)`. Placements and poses from `subject.place`, `subject.seat`, and `subject.target` rest on the head and never warn. To turn the warning into an error, use `warnings.simplefilter("error", cunibs.CoilIntersectsHeadWarning)`.
 
 ## The target lies outside its region
 
