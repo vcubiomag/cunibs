@@ -304,6 +304,7 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
     }
     copy(d_converged, frozen.data(), k, s, "block:copy(converged)");
     if (n_zero) copy(d_ref_sq, h_ref, k, s, "block:copy(ref_norms)");
+    std::vector<double> rel(k, 0.0);
 
     if (X0 != nullptr) {
         copy(X_int, X0, nk, s, "block:copy(X0)");
@@ -316,14 +317,30 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
         launch_bcg_residual(n_, k, B, AP64, nullptr, R, partials, d_true_sq, s);
         copy(h_true, d_true_sq, k, s, "copy(norm r0)");
         sync(s, "sync(norm r0)");
-        // A column X0 solves exactly has no residual to step along: its first alpha would be 0/0.
-        bool exact = false;
+        // A column X0 already solves to tolerance is settled as it stands. Its residual can
+        // square to zero in fp32, and its first alpha would then be 0/0. With the residual
+        // cleared the deflation start leaves x alone, as it does a column X0 solves exactly.
+        bool settled = false;
         for (int c = 0; c < k; ++c) {
-            if (frozen[c] != 0.0 || h_true[c] != 0.0) continue;
+            if (frozen[c] != 0.0) continue;
+            const double true_rel = std::sqrt(h_true[c]) / norm_ref[c];
+            if (!(true_rel <= tolerance)) continue;
             frozen[c] = 1.0;
-            exact = true;
+            h_ref[c] = kInfiniteRef;
+            rel[c] = true_rel;
+            settled = true;
+            check_cuda(cudaMemset2DAsync(R + c, k * sizeof(float), 0, sizeof(float), n_, s),
+                       "solver", "block:zero(settled residual)");
         }
-        if (exact) copy(d_converged, frozen.data(), k, s, "block:copy(converged)");
+        if (settled) {
+            copy(d_converged, frozen.data(), k, s, "block:copy(converged)");
+            copy(d_ref_sq, h_ref, k, s, "block:copy(ref_norms)");
+            if (std::ranges::all_of(frozen, [](double f) { return f != 0.0; })) {
+                copy(X, X_int, nk, s, "block:copy(X_out)");
+                sync(s, "block:sync(X_out)");
+                return {0, std::move(rel), std::vector<int>(k, 0)};
+            }
+        }
     } else {
         zero(X_int, nk, s, "block:memset(X)");
         launch_bcg_residual(n_, k, B, nullptr, nullptr, R, partials, d_true_sq, s);
@@ -347,7 +364,6 @@ PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const dou
 
     GraphCache& graph = terms ? terms->graph_ : block_graph_;
     const GraphCache::Key key{preconditioner.generation(), k, block_buffers_};
-    std::vector<double> rel(k, 0.0);
     // max_iters for a column that never reaches tolerance.
     std::vector<int> col_iters(k, max_iters);
     // Whether the column's convergence has been settled: zero columns at the start, the rest once

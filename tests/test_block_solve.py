@@ -610,6 +610,35 @@ def test_block_solve_keeps_a_column_x0_solves_exactly(cp):
     np.testing.assert_array_equal(cp.asnumpy(x[:, 1]), cp.asnumpy(alone[:, 0]))
 
 
+def test_block_solve_keeps_a_column_x0_already_solves_to_tolerance(cp):
+    """On a system of small magnitude its residual squares to zero in fp32, so stepping it
+    would be 0/0. It is also what a sweep's warm start hands over when two poses coincide."""
+    pcg, vcycle, matmul = _integer_laplacian(cp)
+    stream = cp.cuda.get_current_stream().ptr
+    b = 1e-10 * np.random.default_rng(0).standard_normal((pcg.n, 2))
+    tight = cp.empty((pcg.n, 2), dtype=cp.float64)
+    pcg.solve_mixed_block(vcycle, cp.asarray(b), tight, 1e-12, 200, stream)
+    x0 = cp.asnumpy(tight)
+    x0[:, 1] = 0.0
+
+    x = cp.empty((pcg.n, 2), dtype=cp.float64)
+    iters, rels, col_iters = pcg.solve_mixed_block(
+        vcycle, cp.asarray(b), x, 1e-6, 200, stream, cp.asarray(x0)
+    )
+    true_rel = np.linalg.norm(b - matmul(cp.asnumpy(x)), axis=0) / np.linalg.norm(b, axis=0)
+    assert col_iters[0] == 0 and 0 < col_iters[1] == iters < 200
+    assert 0.0 < rels[0] <= 1e-11 and rels[0] == pytest.approx(true_rel[0], rel=1e-3)
+    assert true_rel[1] <= 1e-6
+    np.testing.assert_array_equal(cp.asnumpy(x[:, 0]), x0[:, 0])
+
+    both = cp.empty((pcg.n, 2), dtype=cp.float64)
+    iters, _, col_iters = pcg.solve_mixed_block(
+        vcycle, cp.asarray(b), both, 1e-6, 200, stream, tight
+    )
+    assert iters == 0 and col_iters == [0, 0]
+    np.testing.assert_array_equal(cp.asnumpy(both), cp.asnumpy(tight))
+
+
 def test_a_column_settled_above_its_recurrence_stops_moving(cp):
     """A column can meet tolerance on its true residual while its recurrence sits just above it.
 
