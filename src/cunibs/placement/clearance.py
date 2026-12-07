@@ -19,6 +19,7 @@ import numpy as np
 
 from cunibs.placement.contact import (
     CERTIFY_TOL_MM,
+    MAX_REACH_MM,
     PressFrame,
     casing_contacts,
     casing_triangles,
@@ -37,8 +38,6 @@ if TYPE_CHECKING:
     from cunibs.coil import Coil
     from cunibs.fem.solve import SolverContext
 
-# The exact distance is measured out to this far; a casing farther from the scalp reads inf.
-MAX_REACH_MM = 50.0
 # A casing closer to the scalp than this touches it.
 TOUCH_MM = CERTIFY_TOL_MM
 # The warning names the caller's line, outside the library.

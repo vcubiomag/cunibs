@@ -688,6 +688,8 @@ def _min_push(normals: np.ndarray, need: np.ndarray) -> np.ndarray:
 # A certified pose clears the scalp by at least the clearance less this, in mm: a micrometre,
 # far below the meshes' own resolution and above the fp32 distance's rounding.
 CERTIFY_TOL_MM = 1e-3
+# The exact distance is measured out to this far; a casing farther from the scalp reads inf.
+MAX_REACH_MM = 50.0
 # Pairs farther apart than the clearance plus this are not measured: the certificate only asks
 # whether the casing comes within the clearance, and a pose with no pair in reach clears it.
 _CERT_REACH_MM = 0.05
@@ -770,7 +772,14 @@ def certify_frames(
         if (st == 3).any():
             break
         if (st == 0).all():
-            return out, cp.asnumpy(clear).astype(np.float64)
+            exact = cp.asnumpy(clear).astype(np.float64)
+            far = np.flatnonzero(np.isinf(exact))
+            if far.size:
+                # The map seats on sampled points over a gridded scalp, which at a sharp edge
+                # leaves the casing further out than the certificate reaches.
+                con = casing_contacts(ctx, coil_casing_mm, out[cp.asarray(far)], MAX_REACH_MM)
+                exact[far] = cp.asnumpy(con[..., 0].min(axis=1))
+            return out, exact
         for i in np.flatnonzero(st == 2):
             dist = con[i, :, 0]
             near = cp.asnumpy(con[i][dist < d + _CERT_REACH_MM]).astype(np.float64)

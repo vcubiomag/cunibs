@@ -278,6 +278,24 @@ def test_simulate_checks_given_poses_and_trusts_placed_ones(cube_subject, synthe
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("clearance", [4.0, 0.0])
+def test_seat_reports_the_clearance_of_a_coil_the_map_seats_far_out(
+    refined_cube_subject, cube_pose, clearance
+):
+    """A bent coil over a cube rests on the map of its sharp edges, further out than the
+    certificate's reach, and still carries the distance it ends at."""
+    from cunibs import Coil
+
+    coil = Coil.load("MagStim_DCC")
+    start = cube_pose([50.0, 50.0, 100.0], [50.0, 100.0, 100.0], 30.0)
+    seated = refined_cube_subject.seat(coil, start, clearance)
+    assert seated.clearance_mm >= clearance - 1e-3
+    assert seated.clearance_mm == pytest.approx(
+        refined_cube_subject.clearance(coil, seated), abs=1e-5
+    )
+
+
+@pytest.mark.gpu
 def test_a_placed_pose_is_trusted_only_on_the_head_it_was_placed_on(
     cube_subject, cube_mesh, synthetic_coil
 ):
