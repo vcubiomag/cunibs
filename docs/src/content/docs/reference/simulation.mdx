@@ -21,7 +21,7 @@ The coil is lowered along the mean scalp normal of the 20 mm disc around the sit
 CoilPose(matrix_mm)
 ```
 
-A coil pose as a 4 × 4 matrix `[x | y | z | c]`, the layout SimNIBS calls `matsimnibs`. `c` is the coil origin in mm, `y` points along the handle, and `z` points into the head. The rotation must be proper and the last row `[0, 0, 0, 1]`.
+A coil pose as a 4 × 4 matrix `[x | y | z | c]`, the layout SimNIBS calls `matsimnibs`. `c` is the coil origin in mm, `y` points along the handle, and `z` points into the head. The rotation must be proper and the last row `[0, 0, 0, 1]`. A rotation written to four or more decimals, as in a text export, is accepted and replaced by the nearest proper rotation.
 
 | Attribute | Meaning |
 | --- | --- |
@@ -31,7 +31,7 @@ A coil pose as a 4 × 4 matrix `[x | y | z | c]`, the layout SimNIBS calls `mats
 | `tilt_deg` | Tilt from the scalp normal at the site, in degrees. `None` on a pose built from a matrix. |
 | `site` | The `Placement` a pose was placed at, or `None`. |
 
-`subject.simulate` solves a `CoilPose` as given. A pose you build from a matrix is checked first, and `cunibs.CoilIntersectsHeadWarning`, a `UserWarning`, names any pose whose casing touches or enters the scalp. Poses from `place`, `seat`, and `target` rest on the head and are not checked again.
+`subject.simulate` solves a `CoilPose` as given. A pose you build from a matrix is checked first, and `cunibs.CoilIntersectsHeadWarning`, a `UserWarning`, names any pose whose casing touches or enters the scalp. Poses from `place`, `seat`, and `target` rest on the head and are not checked again for the same coil and subject.
 
 ## `Subject`
 

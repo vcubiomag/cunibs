@@ -20,8 +20,10 @@ if TYPE_CHECKING:
     from cunibs.fem.solve import SolverContext
     from cunibs.simulation import Subject
 
-# A rotation whose columns are this far from orthonormal is not one.
-_ROTATION_TOL = 1e-6
+# A rotation whose columns are this far from orthonormal is not one: four decimals of a text
+# export stay within it. One within it but past round-off is replaced by the nearest rotation.
+_ROTATION_TOL = 1e-3
+_ROTATION_EXACT = 1e-9
 # A clinician holds the coil within this tilt of the scalp normal.
 DEFAULT_MAX_TILT_DEG = 20.0
 DEFAULT_CLEARANCE_MM = 4.0
@@ -36,7 +38,8 @@ class CoilPose:
     """A coil's pose in the head, as the 4x4 matrix ``[x | y | z | c]`` SimNIBS calls matsimnibs.
 
     ``c`` is the coil's origin in mm, ``z`` points into the head, ``y`` along the handle, and the
-    rotation is proper. Poses compare and hash by their matrix, which is read-only.
+    rotation is proper. One given to a few decimals, as a text export holds it, is replaced by the
+    nearest rotation. Poses compare and hash by their matrix, which is read-only.
 
     A pose from :meth:`~cunibs.Subject.place`, :meth:`~cunibs.Subject.seat` or
     :meth:`~cunibs.Subject.target` also records its exact casing-to-scalp ``clearance_mm``, its
@@ -62,11 +65,16 @@ class CoilPose:
         if not np.array_equal(m[3], [0.0, 0.0, 0.0, 1.0]):
             raise ValueError(f"A coil pose's last row must be [0, 0, 0, 1], got {m[3]}.")
         rot = m[:3, :3]
-        if np.abs(rot.T @ rot - np.eye(3)).max() > _ROTATION_TOL or np.linalg.det(rot) <= 0.0:
+        error = np.abs(rot.T @ rot - np.eye(3)).max()
+        if error > _ROTATION_TOL or np.linalg.det(rot) <= 0.0:
             raise ValueError(
                 "A coil pose's first three columns must be a proper rotation (orthonormal, "
                 "determinant +1); the translation goes in the fourth column, in mm."
             )
+        if error > _ROTATION_EXACT:
+            # Seating and clearance invert the rotation by its transpose.
+            u, _, vt = np.linalg.svd(rot)
+            m[:3, :3] = u @ vt
         m.setflags(write=False)
         object.__setattr__(self, "matrix", m)
         object.__setattr__(self, "clearance_mm", None)
