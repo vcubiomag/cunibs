@@ -27,6 +27,7 @@ import cupy as cp
 import numpy as np
 
 from cunibs._common import weak_cache
+from cunibs.fem.solve import morton_key
 from cunibs.head.geometry import _project_to_scalp
 from cunibs.solver import (
     casing_clearance,
@@ -803,12 +804,7 @@ def casing_triangles(coil: Coil) -> cp.ndarray:
     # In Morton order of their centroids, so that the certificate's runs of consecutive triangles
     # are compact and a run far from the scalp is dismissed at once.
     q = np.floor((tri.mean(axis=1) - tri.reshape(-1, 3).min(axis=0)) / _CERT_EDGE_MM)
-    q = q.astype(np.int64)
-    code = np.zeros(len(tri), dtype=np.int64)
-    for b in range(16):
-        for d in range(3):
-            code |= ((q[:, d] >> b) & 1) << (3 * b + d)
-    return cp.asarray(tri[np.argsort(code, kind="stable")], dtype=cp.float32)
+    return cp.asarray(tri[np.argsort(morton_key(q), kind="stable")], dtype=cp.float32)
 
 
 def certify_frames(

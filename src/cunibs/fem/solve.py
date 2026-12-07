@@ -323,15 +323,23 @@ def _spread3(v: cp.ndarray) -> cp.ndarray:
     return (v | (v << cp.uint64(2))) & cp.uint64(0x1249249249249249)
 
 
+def morton_key[A: (cp.ndarray, np.ndarray)](q: A) -> A:
+    """The Morton keys (uint64) of lattice coordinates ``(n, 3)`` below 2^21, on the host or the
+    device. Axis 0 takes the lowest bit of each triple."""
+    q = q.astype(np.uint64)
+    return (
+        _spread3(q[:, 0])
+        | (_spread3(q[:, 1]) << np.uint64(1))
+        | (_spread3(q[:, 2]) << np.uint64(2))
+    )
+
+
 def morton_order(points_mm: cp.ndarray) -> cp.ndarray:
     """Order rows along a 3-D Morton (Z-order) curve over the points' bounding box."""
     lo = points_mm.min(axis=0)
     span = cp.maximum(points_mm.max(axis=0) - lo, 1e-12)
     q = ((points_mm - lo) / span * float((1 << _MORTON_BITS) - 1)).astype(cp.uint64)
-    key = cp.zeros(int(points_mm.shape[0]), dtype=cp.uint64)
-    for axis in range(3):
-        key |= _spread3(q[:, axis]) << cp.uint64(axis)
-    return cp.argsort(key, kind="stable").astype(cp.int32)
+    return cp.argsort(morton_key(q), kind="stable").astype(cp.int32)
 
 
 def invert_permutation(perm: cp.ndarray) -> cp.ndarray:

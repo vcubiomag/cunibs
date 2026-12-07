@@ -16,6 +16,7 @@ import cupy as cp
 import numpy as np
 
 from cunibs._common import weak_cache
+from cunibs.fem.solve import _pad_block, _solve_grounded_block_mat, morton_key
 from cunibs.solver import (
     adjoint_records,
     qtree_at,
@@ -100,14 +101,6 @@ _point_records = cp.ElementwiseKernel(
 )
 
 
-def _morton(q: cp.ndarray) -> cp.ndarray:
-    code = cp.zeros(q.shape[0], dtype=cp.int64)
-    for b in range(_DEPTH):
-        for d in range(3):
-            code |= ((q[:, d] >> b) & 1) << (3 * b + (2 - d))
-    return code
-
-
 def build_source_tree(nodes_mm: cp.ndarray, leaf_size: int = LEAF_SIZE) -> SourceTree:
     """The octree of ``nodes_mm`` with leaves of at most ``leaf_size`` nodes."""
     nodes = cp.asarray(nodes_mm, dtype=cp.float64)
@@ -118,7 +111,8 @@ def build_source_tree(nodes_mm: cp.ndarray, leaf_size: int = LEAF_SIZE) -> Sourc
     q = cp.clip(
         ((rel + half) / (2.0 * half) * (1 << _DEPTH)).astype(cp.int64), 0, (1 << _DEPTH) - 1
     )
-    code = _morton(q)
+    # x leads each triple, which is the order the cells' prefixes are decoded in below.
+    code = morton_key(q[:, ::-1]).astype(cp.int64)
     order = cp.argsort(code, kind="stable")
     code = code[order]
     n = int(code.shape[0])
@@ -335,7 +329,6 @@ def adjoint_tree_field(
         _adjoint_rhs,
         _sorted_roi,
     )
-    from cunibs.fem.solve import _pad_block, _solve_grounded_block_mat
 
     solver = ctx.solver
     tree = source_tree(ctx)
