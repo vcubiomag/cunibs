@@ -115,6 +115,11 @@ class ResolvedTarget:
 
 def check_elements(target: ResolvedTarget, n_elements: int) -> None:
     """Reject elements past the mesh, which a target resolved on another subject can name."""
+    if not isinstance(target, ResolvedTarget):
+        raise TypeError(
+            f"Expected a region resolved on the subject, got {type(target).__name__}; resolve "
+            "it with Subject.roi or cunibs.adm.resolve_target."
+        )
     idx = target.elem_idx
     if idx.size and not (int(idx.min()) >= 0 and int(idx.max()) < n_elements):
         raise ValueError(

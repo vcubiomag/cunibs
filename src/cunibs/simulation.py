@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache
@@ -127,6 +128,19 @@ def _roi_means(fields: Sequence[cp.ndarray], rois: metrics.RoiSet) -> list[dict[
         return [{} for _ in fields]
     means = cp.asnumpy(metrics.roi_means(fields, rois))
     return [dict(zip(rois.names, row.tolist(), strict=True)) for row in means]
+
+
+def _one_or_many[T](value: T | Sequence[T], kind: type[T], method: str) -> tuple[list[T], bool]:
+    """``value`` as a list of ``kind``, and whether it was a single one."""
+    single = isinstance(value, kind)
+    items = [value] if single or not isinstance(value, Iterable) else list(value)
+    for item in items:
+        if not isinstance(item, kind):
+            raise TypeError(
+                f"{method}() takes a {kind.__name__} or a sequence of them, got "
+                f"{type(item).__name__}."
+            )
+    return items, single
 
 
 def _sites(
@@ -260,11 +274,7 @@ class Subject:
         ``tilt_deg`` from the site's scalp normal. :meth:`simulate` places a :class:`Placement`
         the same way.
         """
-        single = isinstance(site, Placement)
-        sites = [site] if single else list(site)
-        for s in sites:
-            if not isinstance(s, Placement):
-                raise TypeError(f"place() takes Placement sites, got {type(s).__name__}.")
+        sites, single = _one_or_many(site, Placement, "place")
         poses = self._place(coil, sites) if sites else []
         return poses[0] if single else poses
 
@@ -294,8 +304,7 @@ class Subject:
         """
         from cunibs.placement.clearance import seat_poses
 
-        single = isinstance(pose, CoilPose)
-        poses = [pose] if single else list(pose)
+        poses, single = _one_or_many(pose, CoilPose, "seat")
         out = seat_poses(self.context, coil, poses, clearance_mm) if poses else []
         return out[0] if single else out
 
@@ -314,8 +323,7 @@ class Subject:
         """
         from cunibs.placement.clearance import pose_clearances
 
-        single = isinstance(pose, CoilPose)
-        poses = [pose] if single else list(pose)
+        poses, single = _one_or_many(pose, CoilPose, "clearance")
         if not poses:
             return np.zeros(0)
         out = pose_clearances(self.context, coil, np.stack([p.matrix for p in poses]))

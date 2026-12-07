@@ -30,7 +30,7 @@ import cupy as cp
 import cupyx
 import numpy as np
 
-from cunibs._common import weak_cache
+from cunibs._common import check_didt, weak_cache
 from cunibs.adm.qtree import adjoint_tree_field, source_tree
 from cunibs.adm.target import resolve_target
 from cunibs.fem.solve import context_of
@@ -50,6 +50,7 @@ from cunibs.placement.field import (
     evolve_state,
     graded_field,
 )
+from cunibs.placement.pose import check_rest
 from cunibs.solver import CONTACT_HINTS
 
 if TYPE_CHECKING:
@@ -386,6 +387,14 @@ def search_contact(
 
     The window bounds the coil's hotspot, not its origin, and the origin must have scalp under
     it. Raises ``ValueError`` when no pose in the window does."""
+    check_rest(clearance_mm, max_tilt_deg)
+    check_didt(didt)
+    # A window with no width would grow by half of nothing for ever.
+    if not (math.isfinite(radius_mm) and radius_mm > 0.0 and max_radius_mm > 0.0):
+        raise ValueError(
+            f"radius_mm and max_radius_mm must be positive, got {radius_mm!r} and "
+            f"{max_radius_mm!r}."
+        )
     if n_headings < 1:
         raise ValueError(f"n_headings must be at least 1, got {n_headings!r}.")
     if population < CONTACT_HINTS:
@@ -404,6 +413,11 @@ def search_contact(
     frame = press_frames(ctx, roi.barycenter_mm)[0]
     hotspot = coil_hotspot_mm(coil)[:2]
     lever = coil_lever_mm(coil)
+    if lever == 0.0:
+        raise ValueError(
+            "The coil's dipoles all lie on its axis, so turning or tilting it moves none of "
+            "them and there is no pose to search for."
+        )
     offset = float(np.hypot(*hotspot))
     clusters = contact_clusters(coil)
     dipoles = coil_arrays(coil)

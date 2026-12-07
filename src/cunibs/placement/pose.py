@@ -133,6 +133,14 @@ def on_midline_axis(handle_deg: float) -> bool:
     return handle_deg % 180.0 == 0.0
 
 
+def check_rest(clearance_mm: float, max_tilt_deg: float) -> None:
+    """Reject a clearance or a tilt limit no coil can rest at."""
+    if not (math.isfinite(clearance_mm) and clearance_mm >= 0.0):
+        raise ValueError(f"clearance_mm must be non-negative and finite, got {clearance_mm!r}.")
+    if not (math.isfinite(max_tilt_deg) and 0.0 <= max_tilt_deg < 90.0):
+        raise ValueError(f"max_tilt_deg must lie in [0, 90), got {max_tilt_deg!r}.")
+
+
 @dataclass(frozen=True, init=False, eq=False)
 class Placement:
     """A coil held over a scalp site and pressed onto the head, as a clinician places it.
@@ -187,12 +195,7 @@ class Placement:
             raise ValueError(f"handle_deg must be finite, got {handle_deg!r}.")
         if isinstance(site, str) and is_midline_label(site) and not on_midline_axis(handle_deg):
             raise ValueError(midline_message(site, handle_deg))
-        if not (math.isfinite(clearance_mm) and clearance_mm >= 0.0):
-            raise ValueError(
-                f"clearance_mm must be non-negative and finite, got {clearance_mm!r}."
-            )
-        if not (math.isfinite(max_tilt_deg) and 0.0 <= max_tilt_deg < 90.0):
-            raise ValueError(f"max_tilt_deg must lie in [0, 90), got {max_tilt_deg!r}.")
+        check_rest(clearance_mm, max_tilt_deg)
         object.__setattr__(self, "center", site)
         object.__setattr__(self, "handle_deg", float(handle_deg))
         object.__setattr__(self, "clearance_mm", float(clearance_mm))

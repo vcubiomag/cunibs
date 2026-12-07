@@ -296,6 +296,52 @@ def test_reference_head_places_at_its_cap(reference_mesh_path):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"radius_mm": 0.0}, "radius_mm"),
+        ({"radius_mm": -5.0}, "radius_mm"),
+        ({"radius_mm": float("nan")}, "radius_mm"),
+        ({"max_radius_mm": 0.0}, "radius_mm"),
+        ({"max_tilt_deg": -5.0}, "max_tilt_deg"),
+        ({"max_tilt_deg": 120.0}, "max_tilt_deg"),
+        ({"clearance_mm": -1.0}, "clearance_mm"),
+        ({"didt": float("nan")}, "didt"),
+    ],
+)
+def test_target_rejects_options_no_search_can_use(cube_subject, synthetic_coil, options, match):
+    """A window of no width would otherwise grow by half of nothing until memory ran out."""
+    with pytest.raises(ValueError, match=match):
+        cube_subject.target(synthetic_coil, [50.0, 50.0, 80.0], **options)
+
+
+@pytest.mark.gpu
+def test_placement_methods_name_the_type_they_take(cube_subject, synthetic_coil):
+    from cunibs import Target
+
+    site = Placement([50.0, 50.0, 100.0], 0.0)
+    pose = cube_subject.place(synthetic_coil, site)
+    with pytest.raises(TypeError, match=r"place\(\) takes a Placement"):
+        cube_subject.place(synthetic_coil, pose)
+    with pytest.raises(TypeError, match=r"seat\(\) takes a CoilPose"):
+        cube_subject.seat(synthetic_coil, site)
+    with pytest.raises(TypeError, match=r"clearance\(\) takes a CoilPose"):
+        cube_subject.clearance(synthetic_coil, pose.matrix)
+    with pytest.raises(TypeError, match=r"Subject\.roi"):
+        cube_subject.simulate(
+            synthetic_coil, pose, record_rois={"t": Target([50.0, 50.0, 80.0])}
+        )
+
+
+@pytest.mark.gpu
+def test_target_rejects_a_coil_whose_dipoles_lie_on_its_axis(cube_subject):
+    from cunibs import Coil
+
+    with pytest.raises(ValueError, match="on its axis"):
+        cube_subject.target(Coil(np.zeros((1, 3)), [[0.0, 0.0, 1.0]]), [50.0, 50.0, 80.0])
+
+
+@pytest.mark.gpu
 @pytest.mark.reference
 @pytest.mark.slow
 def test_target_returns_the_search_pose(reference_mesh_path):
