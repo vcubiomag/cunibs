@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache
@@ -109,34 +108,23 @@ def _environment() -> dict[str, str]:
     stamping HDF5 output. ``machine`` carries the GPU and its compute capability because that is
     what a result depends on: the same inputs reproduce bitwise on the same hardware and software,
     and may differ across GPU architectures or CUDA versions.
-
-    Provenance must never be the reason a save fails, so anything that cannot be probed is left
-    out rather than fabricated.
     """
-    info: dict[str, str] = {"software": "cuNIBS"}
-    with suppress(Exception):
-        info["softwareVersion"] = version("cunibs")
-
-    deps: list[str] = []
-    for module in ("numpy", "h5py"):
-        with suppress(Exception):
-            deps.append(f"{module}-{version(module)}")
-    with suppress(Exception):
-        deps.append(f"cupy-{cp.__version__}")
-    with suppress(Exception):
-        runtime = cp.cuda.runtime
-        deps.append(f"cuda-runtime-{runtime.runtimeGetVersion()}")
-        deps.append(f"cuda-driver-{runtime.driverGetVersion()}")
-    with suppress(Exception):
-        props = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())
-        name = props["name"]
-        info["machine"] = (
-            f"{name.decode() if isinstance(name, bytes) else name}; "
-            f"sm_{props['major']}{props['minor']}"
-        )
-    if deps:
-        info["softwareDependencies"] = "; ".join(deps)
-    return info
+    runtime = cp.cuda.runtime
+    props = runtime.getDeviceProperties(runtime.getDevice())
+    return {
+        "software": "cuNIBS",
+        "softwareVersion": version("cunibs"),
+        "softwareDependencies": "; ".join(
+            [
+                f"numpy-{version('numpy')}",
+                f"h5py-{version('h5py')}",
+                f"cupy-{cp.__version__}",
+                f"cuda-runtime-{runtime.runtimeGetVersion()}",
+                f"cuda-driver-{runtime.driverGetVersion()}",
+            ]
+        ),
+        "machine": f"{props['name'].decode()}; sm_{props['major']}{props['minor']}",
+    }
 
 
 def _roi_means(
