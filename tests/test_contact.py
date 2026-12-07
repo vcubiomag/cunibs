@@ -12,6 +12,8 @@ import pytest
 
 R_MM = 90.0
 CLEARANCE_MM = 4.0
+# The flag contact_pose reports for a pose with no scalp under its origin.
+OFF_SCALP = 8
 
 
 def _point_tri_dist(p: np.ndarray, tri: np.ndarray, reach: float = 10.0) -> np.ndarray:
@@ -144,7 +146,6 @@ def test_a_pose_rests_only_where_scalp_lies_under_its_origin(cp, sphere):
     normals' lattice spans, is flagged and not seated. Over a narrower hole it rests on the rim."""
     from cunibs import Coil
     from cunibs.placement.contact import (
-        OFF_SCALP,
         PressFrame,
         build_contact_map,
         contact_clusters,

@@ -59,10 +59,6 @@ MAP_STEP_MM = 0.5
 # Local normal lattice spacing; the normal is a 20 mm average, so it varies slowly.
 NORMAL_STEP_MM = 2.0
 
-# The flag contact_pose reports for a pose with no scalp under its origin, which has no local
-# normal and cannot rest. Its other flags are faults: a lookup past the map or the normals.
-OFF_SCALP = 8
-
 
 @dataclass(frozen=True, eq=False)
 class ContactClusters:
@@ -467,7 +463,7 @@ def _local_normals_lattice(
     shape and the unnormalised normals. Each node's own scalp point is the node at its map height
     less the clearance, close enough for a 20 mm average. A node with no scalp under it, past the
     head's outline or over a hole in the scalp surface such as an ear canal, has none and holds
-    zero: a pose centred in a cell of four such nodes cannot rest (OFF_SCALP)."""
+    zero: a pose centred in a cell of four such nodes cannot rest."""
     x0, _, step = geom
     nstep = NORMAL_STEP_MM
     nn = math.ceil(2.0 * window_mm / nstep) + 1
