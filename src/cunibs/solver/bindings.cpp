@@ -60,6 +60,8 @@ using TetGradd = Dev<double, -1, 4, 3>;
 using TetGradf = Dev<float, -1, 4, 3>;
 using TriVerts = Dev<double, -1, 3, 3>;
 using Frames = Dev<double, -1, 4, 4>;
+// Graded field levels, each a FieldLevel packed as int64 words.
+using FieldLevels = Dev<int64_t, -1, kFieldLevelWords>;
 // An interleaved (n_nodes, k, 3) nodal block.
 using Interleaved = Dev<float, -1, -1, 3>;
 // Per-set source weights (n_sets, n_src, 3).
@@ -272,8 +274,12 @@ SeatArgs seat_args(const In<f32_1d>& height, const std::array<float, 3>& geom,
     return a;
 }
 
+const FieldLevel* field_levels(const In<FieldLevels>& levels) {
+    return reinterpret_cast<const FieldLevel*>(levels.data());
+}
+
 PoseArgs pose_args(const SeatArgs& seat, const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom,
-                   const In<Dev<int64_t, -1, 6>>& levels, float r0, const In<f32_1d>& fine,
+                   const In<FieldLevels>& levels, float r0, const In<f32_1d>& fine,
                    const u8_1d& need, int n_dir, double didt) {
     require(dip_mom.shape(0) == dip_pos.shape(0), "pose_args: dipole mismatch");
     require(fine.shape(0) % static_cast<std::size_t>(field_node_floats(n_dir)) == 0,
@@ -283,7 +289,7 @@ PoseArgs pose_args(const SeatArgs& seat, const In<Rows3f>& dip_pos, const In<Row
     a.dip_pos = dip_pos.data();
     a.dip_mom = dip_mom.data();
     a.n_dip = extent(dip_pos);
-    a.levels = reinterpret_cast<const FieldLevel*>(levels.data());
+    a.levels = field_levels(levels);
     a.n_levels = extent(levels);
     a.r0 = r0;
     a.fine = fine.data();
@@ -1356,35 +1362,31 @@ NB_MODULE(_solver_ext, m) {
 
     m.def(
         "lattice_sample",
-        [](const u8_1d& need, const u8_1d& sampled, const In<Dev<int64_t, -1, 4>>& lv,
-           const In<Dev<double, -1, 4>>& lf, const In<Dev<int64_t, -1, 4>>& blk,
+        [](const u8_1d& need, const u8_1d& sampled, const In<FieldLevels>& levels,
            std::int64_t n_blocks, int group_nodes, int dilate, const In<f64_1d>& origin,
            const In<f64_1d>& basis, const In<f64_1d>& center, const In<Rows4f>& box,
            const In<i32_1d>& pt_lo, const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo,
            const In<i32_1d>& child_hi, const In<i32_1d>& slot, float theta, int n_src, int order,
            const In<f32_1d>& rec, int n_dir, double scale, const f32_1d& q, int nf,
-           const In<i64_1d>& fine_off, const f32_1d& fine, Stream stream) {
+           const f32_1d& fine, Stream stream) {
             const std::size_t n_all = need.shape(0);
             require(sampled.shape(0) == n_all &&
                         q.shape(0) == n_all * static_cast<std::size_t>(nf) &&
-                        lf.shape(0) == lv.shape(0) && blk.shape(0) == lv.shape(0) &&
                         origin.shape(0) == 3 && basis.shape(0) == 9 && nf >= 3 * n_dir &&
-                        nf <= 12 && nf % 4 == 0 && fine_off.shape(0) == lv.shape(0),
+                        nf <= 12 && nf % 4 == 0,
                     "lattice_sample: shape mismatch");
             return launch_lattice_sample(
-                need.data(), sampled.data(), static_cast<std::int64_t>(n_all), lv.data(), lf.data(),
-                blk.data(), narrow(lv.shape(0)), n_blocks, group_nodes, dilate, origin.data(),
-                basis.data(),
+                need.data(), sampled.data(), static_cast<std::int64_t>(n_all),
+                field_levels(levels), extent(levels), n_blocks, group_nodes, dilate,
+                origin.data(), basis.data(),
                 tree_field(center, box, pt_lo, pt_hi, child_lo, child_hi, slot, theta, n_src,
                            order, rec, n_dir, scale),
-                q.data(), nf, fine_off.data(), fine.data(), stream);
+                q.data(), nf, fine.data(), stream);
         },
-        native_call, dev("need"), dev("sampled"), dev("lv"), dev("lf"), dev("blk"),
-        nb::arg("n_blocks"), nb::arg("group_nodes"), nb::arg("dilate"), dev("origin"), dev("basis"),
+        native_call, dev("need"), dev("sampled"), dev("levels"), nb::arg("n_blocks"), nb::arg("group_nodes"), nb::arg("dilate"), dev("origin"), dev("basis"),
         dev("center"), dev("box"), dev("pt_lo"), dev("pt_hi"), dev("child_lo"), dev("child_hi"),
         dev("slot"), nb::arg("theta"), nb::arg("n_src"), nb::arg("order"), dev("rec"),
-        nb::arg("n_dir"), nb::arg("scale"), dev("q"), nb::arg("nf"), dev("fine_off"), dev("fine"),
-        nb::arg("stream"),
+        nb::arg("n_dir"), nb::arg("scale"), dev("q"), nb::arg("nf"), dev("fine"), nb::arg("stream"),
         "Sample the tree field at the wanted nodes of graded lattices into q, in the lattices' "
         "frame; returns how many.");
 
@@ -1425,7 +1427,7 @@ NB_MODULE(_solver_ext, m) {
            const In<Dev<float, -1, 12>>& clusters, const In<i32_1d>& cl_ptr,
            const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
            const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep, const In<Rows3f>& dip_pos,
-           const In<Rows3f>& dip_mom, const In<Dev<int64_t, -1, 6>>& levels, float r0,
+           const In<Rows3f>& dip_mom, const In<FieldLevels>& levels, float r0,
            const In<f32_1d>& fine, const u8_1d& need, int n_dir, double didt, bool magnitude,
            double lever, double cap, const std::array<double, 3>& window, double sigma_stop,
            int max_gen, unsigned seed, unsigned search, int n_gen, bool mark, Stream stream) {

@@ -52,6 +52,27 @@ _DILATE = 2
 UNSAMPLED = 4
 
 
+# One level as the native code reads it (FieldLevel): node (i, j, k) sits at
+# (x0, y0, z0) + step (i, j, k), and its nodes, its refinement's and its blocks of GROUP_NODES a
+# side are numbered from the three offsets. The origin is stored in fp32 so that the sampler and the
+# poses place a node at the same point.
+LEVEL = np.dtype(
+    [
+        ("x0", np.float32),
+        ("y0", np.float32),
+        ("z0", np.float32),
+        ("inv", np.float32),
+        ("nx", np.int32),
+        ("ny", np.int32),
+        ("nz", np.int32),
+        ("step", np.float32),
+        ("node_off", np.int64),
+        ("fine_off", np.int64),
+        ("block_off", np.int64),
+    ]
+)
+
+
 @dataclass(eq=False)
 class GradedField:
     """One target's field over one search's lattices."""
@@ -59,41 +80,21 @@ class GradedField:
     tree: TreeField
     cmap: ContactMap
     r0_mm: float
-    levels: cp.ndarray  # (L, 6) int64, packed FieldLevel records
-    geometry: list[tuple[float, float, float, float, int, int, int, int]]
+    levels: cp.ndarray  # (L, 7) int64, packed LEVEL records
+    n_blocks: int
     q: cp.ndarray  # (n_nodes * nf,) float32, nf = D * 3 padded to whole float4s
     sampled: cp.ndarray  # (n_nodes,) uint8
     need: cp.ndarray  # (n_nodes,) uint8
-    # The lattices' refinements, half their spacing, from fine_off[l]: what a pose reads.
+    # The levels' refinements, half their spacing: what a pose reads.
     fine: cp.ndarray  # (n_fine * nf,) float32
-    fine_off: cp.ndarray  # (L,) int64
     n_sampled: int = 0
     _basis: cp.ndarray = field(init=False)
     _origin: cp.ndarray = field(init=False)
-    _ints: cp.ndarray = field(init=False)
-    _floats: cp.ndarray = field(init=False)
-    _blocks: cp.ndarray = field(init=False)
-    _n_blocks: int = field(init=False)
 
     def __post_init__(self) -> None:
         f = self.cmap.frame
         self._basis = cp.asarray(np.ascontiguousarray(np.stack([f.t1, f.t2, f.n0], axis=1)))
         self._origin = cp.asarray(np.asarray(f.origin, dtype=np.float64))
-        self._ints = cp.asarray(
-            np.array(
-                [[nx, ny, nz, off] for *_, nx, ny, nz, off in self.geometry], dtype=np.int64
-            )
-        )
-        self._floats = cp.asarray(
-            np.array([[x0, y0, z0, s] for x0, y0, z0, s, *_ in self.geometry], dtype=np.float64)
-        )
-        blocks, off = [], 0
-        for *_, nx, ny, nz, _ in self.geometry:
-            nb = [-(-n // GROUP_NODES) for n in (nx, ny, nz)]
-            blocks.append([*nb, off])
-            off += nb[0] * nb[1] * nb[2]
-        self._blocks = cp.asarray(np.array(blocks, dtype=np.int64))
-        self._n_blocks = off
 
     @property
     def n_directions(self) -> int:
@@ -109,10 +110,8 @@ class GradedField:
         n = lattice_sample(
             self.need,
             self.sampled,
-            self._ints,
-            self._floats,
-            self._blocks,
-            self._n_blocks,
+            self.levels,
+            self.n_blocks,
             GROUP_NODES,
             _DILATE,
             self._origin,
@@ -120,7 +119,6 @@ class GradedField:
             *self.tree.native(THETA),
             self.q,
             field_node_floats(self.n_directions),
-            self.fine_off,
             self.fine,
             cp.cuda.get_current_stream().ptr,
         )
@@ -196,42 +194,36 @@ def graded_field(
     k = cp.asnumpy(keys).astype(np.int32)
     bounds = np.where(k < 0, k ^ 0x7FFFFFFF, k).astype(np.int32).view(np.float32)
     bounds = bounds.astype(np.float64).reshape(-1, 2)
-    packed, geometry, fine_off = [], [], []
-    off = fine = 0
-    for level in range(n_levels):
+    levels = np.zeros(n_levels, dtype=LEVEL)
+    nodes = fine = blocks = 0
+    for level, rec in enumerate(levels):
         s = steps[level]
-        half = halves[level]
         # A wing past the head's silhouette can hang below its lowest scalp, by up to the reach.
         z_lo = float(bounds[level, 0]) - cmap.clearance_mm - reach_mm - 3.0 * s
         # A seated origin can sit up to the reach above the scalp, when its contact is a wing at
         # the far end of the coil, and its dipoles up to the reach above that.
         z_hi = float(bounds[level, 1]) + 2.0 * reach_mm + 3.0 * s
-        n_lat = math.ceil(2.0 * half / s) + 1
+        n_lat = math.ceil(2.0 * halves[level] / s) + 1
         n_z = math.ceil((z_hi - z_lo) / s) + 1
-        lx0 = -0.5 * (n_lat - 1) * s
-        geometry.append((lx0, lx0, z_lo, s, n_lat, n_lat, n_z, off))
-        rec = np.zeros(6, dtype=np.int64)
-        rec.view(np.float32)[:4] = [lx0, lx0, z_lo, 1.0 / s]
-        rec.view(np.int32)[4:8] = [n_lat, n_lat, n_z, 0]
-        rec[4], rec[5] = off, fine
-        packed.append(rec)
-        fine_off.append(fine)
-        off += n_lat * n_lat * n_z
+        rec["x0"] = rec["y0"] = -0.5 * (n_lat - 1) * s
+        rec["z0"], rec["step"], rec["inv"] = z_lo, s, 1.0 / s
+        rec["nx"], rec["ny"], rec["nz"] = n_lat, n_lat, n_z
+        rec["node_off"], rec["fine_off"], rec["block_off"] = nodes, fine, blocks
+        nodes += n_lat * n_lat * n_z
         fine += (2 * n_lat - 1) ** 2 * (2 * n_z - 1)
+        blocks += math.ceil(n_lat / GROUP_NODES) ** 2 * math.ceil(n_z / GROUP_NODES)
     nf = field_node_floats(tree.n_directions)
-    q = cp.empty(off * nf, dtype=cp.float32)
     return GradedField(
         tree=tree,
         cmap=cmap,
         r0_mm=float(r0_mm),
-        levels=cp.asarray(np.stack(packed)),
-        geometry=geometry,
-        q=q,
-        sampled=cp.zeros(off, dtype=cp.uint8),
-        need=cp.zeros(off, dtype=cp.uint8),
+        levels=cp.asarray(np.frombuffer(levels, dtype=np.int64).reshape(n_levels, -1)),
+        n_blocks=blocks,
+        q=cp.empty(nodes * nf, dtype=cp.float32),
+        sampled=cp.zeros(nodes, dtype=cp.uint8),
+        need=cp.zeros(nodes, dtype=cp.uint8),
         # Unsampled nodes read as NaN, so a read of one cannot pass for a value.
         fine=cp.full(fine * nf, cp.nan, dtype=cp.float32),
-        fine_off=cp.asarray(np.array(fine_off, dtype=np.int64)),
     )
 
 

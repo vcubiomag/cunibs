@@ -1,3 +1,4 @@
+#include "coil/coil.hpp"
 #include "core/device_math.cuh"
 #include "core/launch.cuh"
 #include "fem/fem.hpp"
@@ -28,8 +29,6 @@
 // with it nor on the device.
 
 namespace {
-
-constexpr int kStack = 128;
 
 // A source record: position, then D weight vectors, padded to whole float4s.
 template <int D>
@@ -717,22 +716,24 @@ __global__ void __launch_bounds__(kRecordWarps * kWarp)
     }
 }
 
-// Graded lattices: level l has nx x ny x nz nodes from node offset off (lv, int64 (L, 4)) at
-// origin (x0, y0, z0) and spacing s in a map frame (lf, fp64 (L, 4)), and is cut into blocks of
-// up to G nodes a side from block offset boff (blk, int64 (L, 4): nbx, nby, nbz, boff). A block's
-// nodes are one group, so a node's group, and with it its value, depends on its block
-// alone, and no sort is needed to find it.
-__device__ __forceinline__ int lattice_level(std::int64_t i, const std::int64_t* t, int n_levels) {
+// Graded lattices (see FieldLevel), each level cut into blocks of up to G nodes a side. A block's
+// nodes are one group, so a node's group, and with it its value, depends on its block alone, and
+// no sort is needed to find it.
+
+// The level holding entry i of the numbering whose per-level start is the member `off`.
+__device__ __forceinline__ const FieldLevel& lattice_level(std::int64_t i, const FieldLevel* lv,
+                                                           int n_levels,
+                                                           long long FieldLevel::* off) {
     int l = 0;
-    while (l + 1 < n_levels && i >= t[4 * (l + 1) + 3]) ++l;
-    return l;
+    while (l + 1 < n_levels && i >= lv[l + 1].*off) ++l;
+    return lv[l];
 }
 
 // want[i] for an unsampled node a corner of a marked cell (need marks a cell by its lowest
 // corner), or within r nodes of one.
 __global__ void lattice_want_kernel(const unsigned char* __restrict__ need,
                                     const unsigned char* __restrict__ sampled,
-                                    const std::int64_t* __restrict__ lv, int n_levels,
+                                    const FieldLevel* __restrict__ lv, int n_levels,
                                     std::int64_t n, int r, unsigned char* __restrict__ want) {
     const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -740,8 +741,8 @@ __global__ void lattice_want_kernel(const unsigned char* __restrict__ need,
         want[i] = 0;
         return;
     }
-    const int l = lattice_level(i, lv, n_levels);
-    const std::int64_t nx = lv[4 * l], ny = lv[4 * l + 1], nz = lv[4 * l + 2], off = lv[4 * l + 3];
+    const FieldLevel& L = lattice_level(i, lv, n_levels, &FieldLevel::node_off);
+    const std::int64_t nx = L.nx, ny = L.ny, nz = L.nz, off = L.node_off;
     const std::int64_t k = i - off, ix = k / (ny * nz), iy = (k / nz) % ny, iz = k % nz;
     unsigned char v = 0;
     for (std::int64_t x = max(ix - 1 - r, std::int64_t{0}); x <= min(ix + r, nx - 1); ++x)
@@ -751,33 +752,32 @@ __global__ void lattice_want_kernel(const unsigned char* __restrict__ need,
     want[i] = v;
 }
 
+// Block b's level and its node range on each axis.
 struct LatticeBlock {
-    int l;
+    const FieldLevel& level;
     std::int64_t x0, y0, z0, x1, y1, z1;
 };
 
-__device__ __forceinline__ LatticeBlock lattice_block(std::int64_t b, const std::int64_t* lv,
-                                                     const std::int64_t* blk, int n_levels,
-                                                     int G) {
-    const int l = lattice_level(b, blk, n_levels);
-    const std::int64_t nby = blk[4 * l + 1], nbz = blk[4 * l + 2], k = b - blk[4 * l + 3];
-    LatticeBlock o;
-    o.l = l;
-    o.x0 = k / (nby * nbz) * G;
-    o.y0 = (k / nbz) % nby * G;
-    o.z0 = k % nbz * G;
-    o.x1 = min(o.x0 + G, lv[4 * l]);
-    o.y1 = min(o.y0 + G, lv[4 * l + 1]);
-    o.z1 = min(o.z0 + G, lv[4 * l + 2]);
-    return o;
+__device__ __forceinline__ LatticeBlock lattice_block(std::int64_t b, const FieldLevel* lv,
+                                                     int n_levels, int G) {
+    const FieldLevel& L = lattice_level(b, lv, n_levels, &FieldLevel::block_off);
+    const std::int64_t nby = cuda::ceil_div(L.ny, G), nbz = cuda::ceil_div(L.nz, G);
+    const std::int64_t k = b - L.block_off;
+    const std::int64_t x0 = k / (nby * nbz) * G, y0 = (k / nbz) % nby * G, z0 = k % nbz * G;
+    return {L,
+            x0,
+            y0,
+            z0,
+            min(x0 + G, std::int64_t{L.nx}),
+            min(y0 + G, std::int64_t{L.ny}),
+            min(z0 + G, std::int64_t{L.nz})};
 }
 
 // packed[b] = (1 << 32 | nodes) for a block with a wanted node, else 0; packed[n_blocks] = 0, so
 // that its exclusive sum ends in the totals of groups and nodes. A block is sampled whole: its
 // warp sums every source for all of them at once, and a search soon reads the rest.
 __global__ void lattice_count_kernel(const unsigned char* __restrict__ want,
-                                     const std::int64_t* __restrict__ lv,
-                                     const std::int64_t* __restrict__ blk, int n_levels,
+                                     const FieldLevel* __restrict__ lv, int n_levels,
                                      std::int64_t n_blocks, int G,
                                      std::int64_t* __restrict__ packed) {
     const std::int64_t b = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -786,8 +786,8 @@ __global__ void lattice_count_kernel(const unsigned char* __restrict__ want,
         packed[b] = 0;
         return;
     }
-    const LatticeBlock o = lattice_block(b, lv, blk, n_levels, G);
-    const std::int64_t ny = lv[4 * o.l + 1], nz = lv[4 * o.l + 2], off = lv[4 * o.l + 3];
+    const LatticeBlock o = lattice_block(b, lv, n_levels, G);
+    const std::int64_t ny = o.level.ny, nz = o.level.nz, off = o.level.node_off;
     bool any = false;
     for (std::int64_t x = o.x0; x < o.x1; ++x)
         for (std::int64_t y = o.y0; y < o.y1; ++y)
@@ -800,9 +800,7 @@ __global__ void lattice_count_kernel(const unsigned char* __restrict__ want,
 // Each block to sample becomes group packed_sum[b] >> 32: its bounding sphere about the
 // tree centre, and its nodes from packed_sum[b] & 0xffffffff, in block order, as lattice indices
 // and positions about the tree centre (fp32). Thread n_blocks writes the totals.
-__global__ void lattice_group_kernel(const std::int64_t* __restrict__ lv,
-                                     const double* __restrict__ lf,
-                                     const std::int64_t* __restrict__ blk, int n_levels,
+__global__ void lattice_group_kernel(const FieldLevel* __restrict__ lv, int n_levels,
                                      std::int64_t n_blocks, int G,
                                      const std::int64_t* __restrict__ packed_sum,
                                      const double* __restrict__ origin,
@@ -822,9 +820,10 @@ __global__ void lattice_group_kernel(const std::int64_t* __restrict__ lv,
     if (packed_sum[b + 1] == here) return;
     const int g = static_cast<int>(here >> 32);
     const int lo = static_cast<int>(here & 0xffffffff);
-    const LatticeBlock o = lattice_block(b, lv, blk, n_levels, G);
-    const std::int64_t ny = lv[4 * o.l + 1], nz = lv[4 * o.l + 2], off = lv[4 * o.l + 3];
-    const double s = lf[4 * o.l + 3];
+    const LatticeBlock o = lattice_block(b, lv, n_levels, G);
+    const std::int64_t ny = o.level.ny, nz = o.level.nz, off = o.level.node_off;
+    const double s = o.level.step;
+    const double first[3] = {o.level.x0, o.level.y0, o.level.z0};
     auto world = [&](double px, double py, double pz, int c) {
         return __fma_rn(basis[3 * c + 2], pz,
                         __fma_rn(basis[3 * c + 1], py, __fma_rn(basis[3 * c], px, origin[c]))) -
@@ -832,9 +831,9 @@ __global__ void lattice_group_kernel(const std::int64_t* __restrict__ lv,
     };
     // The block's centre, and the radius of a full block's nodes, G - 1 spacings a side.
     const double half = 0.5 * (G - 1);
-    const double cx = __fma_rn(s, static_cast<double>(o.x0) + half, lf[4 * o.l]);
-    const double cy = __fma_rn(s, static_cast<double>(o.y0) + half, lf[4 * o.l + 1]);
-    const double cz = __fma_rn(s, static_cast<double>(o.z0) + half, lf[4 * o.l + 2]);
+    const double cx = __fma_rn(s, static_cast<double>(o.x0) + half, first[0]);
+    const double cy = __fma_rn(s, static_cast<double>(o.y0) + half, first[1]);
+    const double cz = __fma_rn(s, static_cast<double>(o.z0) + half, first[2]);
     groups[g] = make_float4(static_cast<float>(world(cx, cy, cz, 0)),
                             static_cast<float>(world(cx, cy, cz, 1)),
                             static_cast<float>(world(cx, cy, cz, 2)),
@@ -844,9 +843,9 @@ __global__ void lattice_group_kernel(const std::int64_t* __restrict__ lv,
         for (std::int64_t y = o.y0; y < o.y1; ++y)
             for (std::int64_t z = o.z0; z < o.z1; ++z) {
                 const std::int64_t i = off + (x * ny + y) * nz + z;
-                const double px = __fma_rn(s, static_cast<double>(x), lf[4 * o.l]);
-                const double py = __fma_rn(s, static_cast<double>(y), lf[4 * o.l + 1]);
-                const double pz = __fma_rn(s, static_cast<double>(z), lf[4 * o.l + 2]);
+                const double px = __fma_rn(s, static_cast<double>(x), first[0]);
+                const double py = __fma_rn(s, static_cast<double>(y), first[1]);
+                const double pz = __fma_rn(s, static_cast<double>(z), first[2]);
                 idx[j] = static_cast<int>(i);
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
@@ -930,15 +929,14 @@ __device__ __forceinline__ float midpoint_weight(int odd, int k) {
 // whose stencils a marked cell's dilation takes in. Blocks are sampled whole, so the stencil's
 // corners stand for it.
 __global__ void lattice_refine_kernel(const unsigned char* __restrict__ sampled,
-                                      const std::int64_t* __restrict__ lv,
-                                      const std::int64_t* __restrict__ fine_off, int n_levels,
+                                      const FieldLevel* __restrict__ lv, int n_levels,
                                       std::int64_t n, int nf, const float* __restrict__ q,
                                       float* __restrict__ fine) {
     const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t i = t / 8;
     if (i >= n) return;
-    const int l = lattice_level(i, lv, n_levels);
-    const std::int64_t nx = lv[4 * l], ny = lv[4 * l + 1], nz = lv[4 * l + 2], off = lv[4 * l + 3];
+    const FieldLevel& L = lattice_level(i, lv, n_levels, &FieldLevel::node_off);
+    const std::int64_t nx = L.nx, ny = L.ny, nz = L.nz, off = L.node_off;
     const std::int64_t k = i - off, cx = k / (ny * nz), cy = (k / nz) % ny, cz = k % nz;
     if (cx < 1 || cy < 1 || cz < 1 || cx > nx - 3 || cy > ny - 3 || cz > nz - 3) return;
     auto node = [&](std::int64_t x, std::int64_t y, std::int64_t z) {
@@ -953,7 +951,7 @@ __global__ void lattice_refine_kernel(const unsigned char* __restrict__ sampled,
     const int ox = static_cast<int>(t & 1), oy = static_cast<int>((t >> 1) & 1),
               oz = static_cast<int>((t >> 2) & 1);
     float4* o = reinterpret_cast<float4*>(
-        fine + (fine_off[l] + ((2 * cx + ox) * (2 * ny - 1) + 2 * cy + oy) * (2 * nz - 1) + 2 * cz +
+        fine + (L.fine_off + ((2 * cx + ox) * (2 * ny - 1) + 2 * cy + oy) * (2 * nz - 1) + 2 * cz +
                 oz) * nf);
     if (!isnan(o[0].x)) return;
     const int R = nf / 4;
@@ -1135,20 +1133,18 @@ GroupedField grouped_field(const float4* groups, const int* group_lo, const int*
 }  // namespace
 
 std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, std::int64_t n_all,
-                                   const std::int64_t* lv, const double* lf,
-                                   const std::int64_t* blk, int n_levels, std::int64_t n_blocks,
+                                   const FieldLevel* levels, int n_levels, std::int64_t n_blocks,
                                    int group_nodes, int dilate, const double* origin,
                                    const double* basis, const TreeField& tree, float* q, int nf,
-                                   const std::int64_t* fine_off, float* fine,
-                                   cudaStream_t stream) {
+                                   float* fine, cudaStream_t stream) {
     constexpr const char* kOrigin = "lattice_sample";
     const int n_dir = tree.n_dir;
     if (n_all <= 0 || n_blocks <= 0) return 0;
     const int n_bound = static_cast<int>(n_blocks);
     const ScratchBuffer<unsigned char> want =
         scratch_alloc<unsigned char>(n_all, stream, kOrigin, "want");
-    lattice_want_kernel<<<grid_for(n_all), kBlock, 0, stream>>>(need, sampled, lv, n_levels, n_all,
-                                                                dilate, want.get());
+    lattice_want_kernel<<<grid_for(n_all), kBlock, 0, stream>>>(need, sampled, levels, n_levels,
+                                                                n_all, dilate, want.get());
     zero_async(need, static_cast<std::size_t>(n_all), stream, kOrigin, "need");
 
     const ScratchBuffer<std::int64_t> packed =
@@ -1163,7 +1159,7 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
         scratch_alloc<std::byte>(temp_bytes, stream, kOrigin, "temp");
 
     lattice_count_kernel<<<grid_for(n_blocks + 1), kBlock, 0, stream>>>(
-        want.get(), lv, blk, n_levels, n_blocks, group_nodes, packed.get());
+        want.get(), levels, n_levels, n_blocks, group_nodes, packed.get());
     check_cuda(cub::DeviceScan::ExclusiveSum(temp.get(), temp_bytes, packed.get(), packed_sum.get(),
                                              n_blocks + 1, stream),
                kOrigin, "block scan");
@@ -1178,7 +1174,7 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
         scratch_alloc<int>(n_bound + 1, stream, kOrigin, "group_hi");
     const ScratchBuffer<int> totals = scratch_alloc<int>(2, stream, kOrigin, "totals");
     lattice_group_kernel<<<grid_for(n_blocks + 1), kBlock, 0, stream>>>(
-        lv, lf, blk, n_levels, n_blocks, group_nodes, packed_sum.get(), origin, basis,
+        levels, n_levels, n_blocks, group_nodes, packed_sum.get(), origin, basis,
         tree.center, idx.get(), pts.get(), groups.get(), group_lo.get(), group_hi.get(),
         totals.get());
 
@@ -1188,8 +1184,8 @@ std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, 
     if (nn == 0) return 0;
     lattice_store_kernel<<<grid_for(static_cast<std::int64_t>(nn) * n_dir), kBlock, 0, stream>>>(
         f.res.get(), idx.get(), nn, n_dir, nf, basis, q, sampled);
-    launch_threads(n_all * 8, lattice_refine_kernel, stream, sampled, lv, fine_off, n_levels,
-                   n_all, nf, q, fine);
+    launch_threads(n_all * 8, lattice_refine_kernel, stream, sampled, levels, n_levels, n_all, nf,
+                   q, fine);
     return nn;
 }
 

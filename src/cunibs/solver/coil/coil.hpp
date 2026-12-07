@@ -104,7 +104,8 @@ void launch_contact_pose(const double* params, int n_poses, const ContactFrame& 
 
 // One level of a graded field lattice in the map frame: node (i, j, k) at
 // (x0, y0, z0) + step (i, j, k), inv = 1 / step, nodes numbered from node_off in C order. Its
-// refinement has half the step and (2 nx - 1, 2 ny - 1, 2 nz - 1) nodes from fine_off.
+// refinement has half the step and (2 nx - 1, 2 ny - 1, 2 nz - 1) nodes from fine_off. The
+// sampler cuts a level into blocks of its group size a side, numbered from block_off.
 struct FieldLevel {
     float x0;
     float y0;
@@ -113,10 +114,14 @@ struct FieldLevel {
     int nx;
     int ny;
     int nz;
-    int pad;
+    float step;
     long long node_off;
     long long fine_off;
+    long long block_off;
 };
+// The Python side packs a level as this many int64 words.
+inline constexpr int kFieldLevelWords = 7;
+static_assert(sizeof(FieldLevel) == kFieldLevelWords * sizeof(long long));
 
 // What a pose's functional reads beside its seat's arrays: the coil's dipoles (coil frame, mm and
 // A m^2) and the graded field lattices. fine holds n_dir * 3 map-frame components per node of the

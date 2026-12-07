@@ -1,6 +1,8 @@
 #pragma once
 #include "core/common.hpp"
 
+struct FieldLevel;
+
 // Launchers for the mesh-side stages: the P1 operator, the assembled system, and the
 // post-processing that turns a solved potential back into a field.
 
@@ -307,19 +309,16 @@ void launch_qtree_equiv(const int* cells, int n_cells, const float* box, const i
 // Samples the tree field at the wanted nodes of graded lattices and stores it, rotated into the
 // lattices' frame, in q (nf floats a node, whole float4s), marking them sampled; clears need;
 // returns how many. A node is wanted when unsampled and a corner of a cell need marks by its lowest
-// corner, or within dilate nodes of one, and a block with a wanted node is sampled whole. Level l:
-// lv[l] = (nx, ny, nz, node offset) (int64), lf[l] = (x0, y0, z0, spacing) in the frame (origin,
-// basis: world = origin + basis p), cut into blocks of group_nodes a side, blk[l] = (nbx, nby, nbz,
-// block offset). A block's nodes are one group of the traversal, so a node's value depends on its
-// block alone. Then every cell whose 64 surrounding nodes are sampled fills its own eight nodes of
-// fine, the lattices of half the spacing, (2 nx - 1, 2 ny - 1, 2 nz - 1) nodes from fine_off[l],
-// which hold NaN until then.
+// corner, or within dilate nodes of one, and a block with a wanted node is sampled whole. The
+// levels lie in the frame (origin, basis: world = origin + basis p) and are cut into n_blocks
+// blocks of group_nodes a side. A block's nodes are one group of the traversal, so a node's value
+// depends on its block alone. Then every cell whose 64 surrounding nodes are sampled fills its own
+// eight nodes of fine, the levels' refinements, which hold NaN until then.
 std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, std::int64_t n_all,
-                                   const std::int64_t* lv, const double* lf,
-                                   const std::int64_t* blk, int n_levels, std::int64_t n_blocks,
+                                   const FieldLevel* levels, int n_levels, std::int64_t n_blocks,
                                    int group_nodes, int dilate, const double* origin,
                                    const double* basis, const TreeField& tree, float* q, int nf,
-                                   const std::int64_t* fine_off, float* fine, cudaStream_t stream);
+                                   float* fine, cudaStream_t stream);
 
 // The tree field at points (n, 3) (world mm), out (n, 3 n_dir) = scale * Q: each point grouped
 // with those in its cube of side group_mm about the tree's centre, so that its value depends on
