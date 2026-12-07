@@ -30,7 +30,6 @@ from cunibs.solver import (
     BLOCK_SIZES,
     NativeVCycle,
     PcgAmgSolver,
-    dadt_node_to_element,
     l1_dinv,
     reconstruct_e_nodal_block,
     rhs_operator_apply,
@@ -560,18 +559,6 @@ def _pad_block(B: cp.ndarray, k: int) -> cp.ndarray:
     padded[:, :k] = B
     padded[:, k:] = B[:, k - 1 : k]
     return padded
-
-
-def _dadt_node_to_elm(dadt_nodes: cp.ndarray, tet_nodes: cp.ndarray) -> cp.ndarray:
-    """Average nodal dA/dt over each tetrahedron."""
-    dadt_elm = cp.empty((int(tet_nodes.shape[0]), 3), dtype=cp.float32)
-    dadt_node_to_element(
-        cp.ascontiguousarray(dadt_nodes),
-        tet_nodes,
-        dadt_elm,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return dadt_elm
 
 
 def _assemble_rhs(ctx: SolverContext, dadt_block: cp.ndarray) -> cp.ndarray:

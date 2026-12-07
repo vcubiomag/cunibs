@@ -21,7 +21,7 @@ import numpy as np
 from cunibs._memory import build_arena
 from cunibs.adm.grid import Grid, SweptCoverage, build_grid
 from cunibs.adm.target import ResolvedTarget, Target, resolve_target
-from cunibs.fem.assembly import csr_offsets
+from cunibs.fem.assembly import build_node2corner, csr_offsets
 from cunibs.fem.placement import compute_coil_transforms
 from cunibs.fem.solve import (
     DEFAULT_TOLERANCE,
@@ -137,34 +137,20 @@ def _adjoint_rhs(
 ) -> cp.ndarray:
     """Assemble the nodal adjoint RHS ``c``, ``(n_nodes, D)``, one column per direction ``ê``.
 
-    Each node sums its corners' contributions ``α_e (ê·∇λ_i)`` over the node2corner CSR in its
-    fixed order, as every other assembly does; a scatter from the ROI would need atomics and would
-    sum a node's corners in whatever order the blocks retired. Only the nodes the ROI touches can
-    be non-zero, so only their segments are gathered, each corner outside the ROI adding a zero
-    just as it would in a sum over the whole mesh.
+    Each node sums its corners' contributions ``α_e (ê·∇λ_i)`` over a node2corner CSR of the ROI's
+    own tetrahedra in its fixed order, as every other assembly does; a scatter from the ROI would
+    need atomics and would sum a node's corners in whatever order the blocks retired.
     """
-    elem_idx = target.elem_idx
-    nodes = cp.unique(ctx.tet_nodes[elem_idx].ravel())
-    lo = ctx.node2corner_ptr[nodes]
-    ptr = cp.zeros(int(nodes.size) + 1, dtype=cp.int32)
-    cp.cumsum(ctx.node2corner_ptr[nodes + 1] - lo, out=ptr[1:])
-    entry = cp.arange(int(ptr[-1]), dtype=cp.int32)
-    owner = cp.searchsorted(ptr[1:], entry, side="right")
-    corner = ctx.node2corner_idx[lo[owner] + (entry - ptr[owner])]
-    elem = corner >> 2
-    at = cp.minimum(cp.searchsorted(roi, elem), roi.size - 1)
-    in_roi = roi[at] == elem
-    row = roi_order[at]
-    local = corner & 3
-
-    g_roi = ctx.g[elem_idx].astype(cp.float64)
-    c = cp.zeros((ctx.n_nodes, int(target.directions.shape[0])), dtype=cp.float64)
-    gathered = cp.empty(int(nodes.size), dtype=cp.float64)
+    ptr, idx = build_node2corner(ctx.tet_nodes[roi], ctx.n_nodes)
+    g_roi = ctx.g[roi].astype(cp.float64)
+    alpha = target.weights[roi_order]
+    c = cp.empty((ctx.n_nodes, int(target.directions.shape[0])), dtype=cp.float64)
+    column = cp.empty(ctx.n_nodes, dtype=cp.float64)
     stream = cp.cuda.get_current_stream().ptr
     for d in range(c.shape[1]):
-        values = target.weights[:, None] * (g_roi @ target.directions[d])
-        node_gather(cp.where(in_roi, values[row, local], 0.0), ptr, entry, gathered, stream)
-        c[nodes, d] = gathered
+        values = alpha[:, None] * (g_roi @ target.directions[d])
+        node_gather(cp.ascontiguousarray(values).ravel(), ptr, idx, column, stream)
+        c[:, d] = column
     return c
 
 

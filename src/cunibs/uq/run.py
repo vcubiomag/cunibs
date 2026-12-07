@@ -16,11 +16,11 @@ from cunibs.fem.solve import (
     MAX_BLOCK,
     SolverConvergenceError,
     _check_operator,
-    _dadt_node_to_elm,
     _pad_block,
 )
 from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
+    dadt_node_to_element,
     draw_stats,
     draw_stats_work_size,
     gram,
@@ -222,6 +222,18 @@ _second_order_rhs = cp.ElementwiseKernel(
     """,
     "cunibs_uq_second_order_rhs",
 )
+
+
+def _dadt_node_to_elm(dadt_nodes: cp.ndarray, tet_nodes: cp.ndarray) -> cp.ndarray:
+    """Average nodal dA/dt over each tetrahedron."""
+    dadt_elm = cp.empty((int(tet_nodes.shape[0]), 3), dtype=cp.float32)
+    dadt_node_to_element(
+        cp.ascontiguousarray(dadt_nodes),
+        tet_nodes,
+        dadt_elm,
+        cp.cuda.get_current_stream().ptr,
+    )
+    return dadt_elm
 
 
 def _placement_rhs(
