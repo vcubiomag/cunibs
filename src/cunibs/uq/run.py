@@ -10,7 +10,7 @@ import numpy as np
 
 from cunibs import metrics
 from cunibs._common import NO_ROIS
-from cunibs.adm.target import check_elements
+from cunibs.adm.target import check_target
 from cunibs.fem.placement import coil_dadt_at_nodes
 from cunibs.fem.recovery import RecoveredField, RecoveryOperator, apply_recovery_into
 from cunibs.fem.solve import (
@@ -549,7 +549,7 @@ def run_conductivity_uq(
     percentiles = check_percentiles(percentiles)
     check_output_names(record_rois)
     for roi in record_rois.values():
-        check_elements(roi, int(ctx.tet_tags.shape[0]))
+        check_target(roi, int(ctx.tet_tags.shape[0]))
     sigmas_host = draws.sigma
     expansion = None
     if sobol_maps:

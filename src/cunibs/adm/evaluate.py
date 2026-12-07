@@ -25,7 +25,7 @@ def _pose_frames(poses: Sequence[CoilPose]) -> cp.ndarray:
     for pose in poses:
         if not isinstance(pose, CoilPose):
             raise TypeError(f"expected CoilPose items, got {type(pose).__name__}.")
-    return cp.asarray(np.stack([p.matrix for p in poses]))
+    return cp.asarray(np.array([p.matrix for p in poses], dtype=np.float64).reshape(-1, 4, 4))
 
 
 # Slack on the grid bounds, in cells. At a 3 mm spacing this is 3 nm (noise). The kernel's is
@@ -79,6 +79,8 @@ def _evaluate_native(
     n_dir = recip.n_directions
     n_frames = int(frames.shape[0])
     out = cp.empty((n_frames, n_dir), dtype=cp.float64)
+    if n_frames == 0:
+        return out
     fault = cp.empty(2, dtype=cp.int32)
     q = recip.q.reshape(-1)
     for attempt in range(2):

@@ -26,7 +26,7 @@ from cunibs._memory import (
     scratch_pool,
     unpooled,
 )
-from cunibs.adm.target import check_elements
+from cunibs.adm.target import check_target
 from cunibs.fem import (
     MAX_BLOCK,
     PlacementResult,
@@ -635,7 +635,7 @@ class Subject:
         """
         tet_tags = self.context.tet_tags
         for target in record_rois.values():
-            check_elements(target, int(tet_tags.shape[0]))
+            check_target(target, int(tet_tags.shape[0]))
         if full_volume:
             return None
         tags = set()

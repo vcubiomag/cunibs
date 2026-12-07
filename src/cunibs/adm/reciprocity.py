@@ -552,6 +552,8 @@ def build_reciprocity(
         raise ValueError(f"margin_mm must be non-negative and finite, got {margin_mm!r}.")
     ctx = context_of(subject)
     centers = np.ascontiguousarray(cp.asnumpy(centers_mm), dtype=np.float64).reshape(-1, 3)
+    if centers.shape[0] == 0 or not np.isfinite(centers).all():
+        raise ValueError("centers_mm must hold at least one finite scalp position.")
     # The field and what it holds come from the caller's allocator; the adjoint solve, the binning
     # and the reach raster are the build's own temporaries.
     with build_arena() as arena:

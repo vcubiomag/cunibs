@@ -113,15 +113,25 @@ class ResolvedTarget:
     offset_mm: float = 0.0
 
 
-def check_elements(target: ResolvedTarget, n_elements: int) -> None:
-    """Reject elements past the mesh, which a target resolved on another subject can name."""
+def check_target(target: ResolvedTarget, n_elements: int) -> None:
+    """Reject a target the kernels cannot read: one resolved on another subject can name elements
+    past the mesh, and one built by hand can hold no elements or a block of directions no solve
+    takes."""
     if not isinstance(target, ResolvedTarget):
         raise TypeError(
             f"Expected a region resolved on the subject, got {type(target).__name__}; resolve "
             "it with Subject.roi or cunibs.adm.resolve_target."
         )
     idx = target.elem_idx
-    if idx.size and not (int(idx.min()) >= 0 and int(idx.max()) < n_elements):
+    if idx.size == 0 or target.weights.shape != idx.shape:
+        raise ValueError(
+            f"A target needs at least one element and a weight for each, got {idx.size} "
+            f"elements and {target.weights.size} weights."
+        )
+    shape = target.directions.shape
+    if len(shape) != 2 or shape[1] != 3 or not 1 <= shape[0] <= 3:
+        raise ValueError(f"A target's directions must be (1, 3) to (3, 3), got {shape}.")
+    if not (int(idx.min()) >= 0 and int(idx.max()) < n_elements):
         raise ValueError(
             f"The target names elements outside this mesh's {n_elements}; "
             "was it resolved on another subject?"
@@ -142,7 +152,7 @@ def resolve_target(
 
     ctx = context_of(subject)
     if isinstance(target, ResolvedTarget):
-        check_elements(target, int(ctx.tet_nodes.shape[0]))
+        check_target(target, int(ctx.tet_nodes.shape[0]))
         return target
     barys = ctx.tet_barycenters_mm
     region_ids = cp.flatnonzero(region_mask(ctx.tet_tags, target.region)).astype(cp.int32)

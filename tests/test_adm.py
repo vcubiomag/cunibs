@@ -414,6 +414,46 @@ def cube_reciprocity(cube_subject, coil):
     )
 
 
+def test_evaluate_of_no_poses_is_no_rows(cube_reciprocity, coil):
+    from cunibs.adm import evaluate
+
+    assert evaluate(cube_reciprocity, coil, [], DIDT).shape == (0, 3)
+
+
+def test_build_reciprocity_needs_a_scalp_position(cube_subject, coil):
+    from cunibs.adm import build_reciprocity
+    from cunibs.adm.target import Target
+
+    for centers in (np.zeros((0, 3)), [[50.0, np.nan, 100.0]]):
+        with pytest.raises(ValueError, match="at least one finite scalp position"):
+            build_reciprocity(cube_subject, coil, Target([50, 50, 60]), centers)
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"directions": (0, 3)}, r"directions must be \(1, 3\) to \(3, 3\), got \(0, 3\)"),
+        ({"directions": (9, 3)}, r"directions must be \(1, 3\) to \(3, 3\), got \(9, 3\)"),
+        ({"elem_idx": 0}, "at least one element"),
+    ],
+    ids=["no-directions", "nine-directions", "no-elements"],
+)
+def test_a_hand_built_target_no_solve_can_take_is_refused(
+    cp, cube_subject, coil, change, problem
+):
+    import dataclasses
+
+    from cunibs.adm import build_reciprocity
+
+    roi = cube_subject.roi([50, 50, 60])
+    if "directions" in change:
+        broken = dataclasses.replace(roi, directions=cp.ones(change["directions"]))
+    else:
+        broken = dataclasses.replace(roi, elem_idx=roi.elem_idx[:0], weights=roi.weights[:0])
+    with pytest.raises(ValueError, match=problem):
+        build_reciprocity(cube_subject, coil, broken, np.array([[50.0, 50.0, 100.0]]))
+
+
 def test_evaluate_batched_matches_single(cp, cube_reciprocity, coil):
     from cunibs.adm import evaluate
 
