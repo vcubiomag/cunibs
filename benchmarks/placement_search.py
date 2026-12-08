@@ -2,7 +2,7 @@
 
 Backs the targeted-search results of the cuNIBS paper. On 8 subjects at four targets and three
 coils (a flat figure-8, the bent benchmark coil and a double cone), ``Subject.target`` searches
-the resting poses within its window for the largest ROI objective. Each search is checked five
+the resting poses within its window for the largest ROI objective. Each search is checked six
 ways, every objective but the repeats' by a forward solve to ``REFERENCE_TOLERANCE``:
 
 - the exact functional at the returned pose, and the lattice surrogate that steered the search;
@@ -11,6 +11,8 @@ ways, every objective but the repeats' by a forward solve to ``REFERENCE_TOLERAN
   known: it shares neither the default search's budget nor its coil approximation;
 - the default search repeated from other random seeds, scored by the exact functional, for how
   far any one search falls short of the best pose any of them found;
+- the resting pose over the target electrode with the handle 45 degrees from posterior, the
+  placement a study would use without a search, scored by a forward solve;
 - a grid of resting poses with the coil aligned to the scalp normal, 49 hotspot positions on a
   5 mm raster in a 20 mm disc times 12 handle angles, scored by the exact functional;
 - the same objective maximised over fixed-offset poses (``adm.optimize_placement``, frames 4 mm
@@ -133,12 +135,13 @@ def _case(subject, path, coil, full, label) -> dict:
     rigid_pose, rigid_claimed = _rigid_best(subject, coil, roi, target)
     rigid_clear = float(pose_clearances(subject.context, coil, rigid_pose)[0])
 
-    poses = np.stack([found.pose.matrix, oracle.pose.matrix])
+    (standard,) = _data.placements(subject, path, labels=(label,), coil=coil)
+    poses = np.stack([found.pose.matrix, oracle.pose.matrix, standard.matrix])
     forward = _objective.forward_objective(
         subject, coil, np.concatenate([poses, cp.asnumpy(grid)]), roi
     )
-    at_found, at_oracle = forward[:2]
-    grid_forward = forward[2:]
+    at_found, at_oracle, at_standard = forward[:3]
+    grid_forward = forward[3:]
     s = found.search
     arrays = {"exact": grid_exact, "forward": grid_forward, "found": float(at_found)}
     return arrays, {
@@ -160,6 +163,7 @@ def _case(subject, path, coil, full, label) -> dict:
         ],
         "grid": _objective.score(grid_exact, grid_forward),
         "gain_over_grid": float((at_found - grid_forward.max()) / grid_forward.max()),
+        "gain_over_standard": float((at_found - at_standard) / at_standard),
         "rigid_clearance_mm": rigid_clear,
         "rigid_claimed_over_found": float(rigid_claimed / at_found),
     }
@@ -217,6 +221,7 @@ def _summary(cases: list[dict]) -> dict:
         "grid_median_error": float(np.median([c["grid"]["median_error"] for c in cases])),
         "grid_max_error": float(np.max([c["grid"]["max_error"] for c in cases])),
         "grid_same_pick": sum(c["grid"]["same_pick"] for c in cases),
+        "gain_over_standard": q("gain_over_standard"),
         "gain_over_grid": q("gain_over_grid"),
         "n_rigid_inside": int((rigid < 0.0).sum()),
         "rigid_claimed_over_found": q("rigid_claimed_over_found"),
@@ -266,7 +271,7 @@ def run(ctx: _run.Context) -> dict:
         },
         "oracle": dict(ORACLE) | {"coil": "own dipoles"},
         "n_repeats": N_REPEATS,
-        "n_solves": sum(c["grid"]["n_candidates"] + 2 for c in cases),
+        "n_solves": sum(c["grid"]["n_candidates"] + 3 for c in cases),
         "all": _summary(cases),
         "by_coil": {name: _summary([c for c in cases if c["coil"] == name]) for name in coils},
         "cases": cases,
