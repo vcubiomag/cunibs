@@ -1429,13 +1429,13 @@ __global__ void __launch_bounds__(kBlock)
         c0[r] = max(static_cast<int>(floorf((lo[r] - reach) / bins.size)), 0);
         c1[r] = min(static_cast<int>(floorf((hi[r] + reach) / bins.size)), bins.n[r] - 1);
     }
-    bool near = false;
+    bool any_near = false;
     const bool inside = c0[0] <= c1[0] && c0[1] <= c1[1] && c0[2] <= c1[2];
-    for (int x = c0[0]; inside && !near && x <= c1[0]; ++x) {
-        for (int y = c0[1]; !near && y <= c1[1]; ++y) {
+    for (int x = c0[0]; inside && !any_near && x <= c1[0]; ++x) {
+        for (int y = c0[1]; !any_near && y <= c1[1]; ++y) {
             const int cell = (x * bins.n[1] + y) * bins.n[2];
             const int k_hi = __ldg(cell_ptr + cell + c1[2] + 1);
-            for (int base = __ldg(cell_ptr + cell + c0[2]); !near && base < k_hi;
+            for (int base = __ldg(cell_ptr + cell + c0[2]); !any_near && base < k_hi;
                  base += kWarp) {
                 bool hit = false;
                 if (base + lane < k_hi) {
@@ -1443,14 +1443,15 @@ __global__ void __launch_bounds__(kBlock)
                     const float dx = sp.x - gc.x, dy = sp.y - gc.y, dz = sp.z - gc.z;
                     hit = sqrtf(fmaf(dx, dx, fmaf(dy, dy, dz * dz))) - gr - sp.w <= reach + 1e-4f;
                 }
-                near = __any_sync(kFullWarp, hit);
+                any_near = __any_sync(kFullWarp, hit);
             }
         }
     }
     if (lane == 0) {
-        near_run[static_cast<std::int64_t>(blockIdx.y) * gridDim.x * (kBlock / kWarp) + run] = near;
+        near_run[static_cast<std::int64_t>(blockIdx.y) * gridDim.x * (kBlock / kWarp) + run] =
+            any_near;
     }
-    if ((!near || !on) && lane < count)
+    if ((!any_near || !on) && lane < count)
         out[first + lane] = make_float4(CUDART_INF_F, 0.0f, 0.0f, 0.0f);
 }
 

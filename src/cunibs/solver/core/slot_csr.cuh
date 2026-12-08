@@ -48,11 +48,12 @@ __device__ __forceinline__ void slot_columns(const std::int16_t* __restrict__ co
     for (int u = 0; u < U; ++u) c[u] = (j + u * stride < end) ? cols[j + u * stride - off] : 0;
 #pragma unroll
     for (int u = 0; u < U; ++u) {
-        const bool far = c[u] < kSlotNearMin;
-        const int lo = far ? cols[j + u * stride + 1 - off] : 0;
+        const bool far_pair = c[u] < kSlotNearMin;
+        const int lo = far_pair ? cols[j + u * stride + 1 - off] : 0;
         col[u] = c[u] > kSlotNearMax
                      ? row
-                     : (far ? (((c[u] & kSlotHalfMask) << kSlotHalfBits) | (lo & kSlotHalfMask))
+                     : (far_pair
+                            ? (((c[u] & kSlotHalfMask) << kSlotHalfBits) | (lo & kSlotHalfMask))
                             : row + c[u]);
     }
 }
