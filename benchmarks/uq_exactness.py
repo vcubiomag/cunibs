@@ -9,8 +9,6 @@ peak, and how far the centre of gravity moved.
 
 from __future__ import annotations
 
-import dataclasses
-
 import numpy as np
 
 from benchmarks import _data, _objective, _run
@@ -52,15 +50,17 @@ def run(ctx: _run.Context) -> dict:
         peak = r.percentile_samples["p99.9"]
         return peak, r.roi_samples["roi"], r.center_of_gravity_samples, r.mean_magnE
 
+    production = pre.solver.tolerance
     peak, roi_mean, cog, mean = ensemble(pre)
-    tight = dataclasses.replace(pre, tolerance=REFERENCE_TOLERANCE)
-    peak_t, roi_mean_t, cog_t, mean_t = ensemble(tight)
+    # Draws stop by the rule of the solver they run on, so the reference is set there.
+    pre.solver.tolerance = REFERENCE_TOLERANCE
+    peak_t, roi_mean_t, cog_t, mean_t = ensemble(pre)
 
     return {
         "subject": sid,
         "target": "C3",
         "n_draws": n,
-        "tolerance": {"production": pre.solver.tolerance, "reference": REFERENCE_TOLERANCE},
+        "tolerance": {"production": production, "reference": REFERENCE_TOLERANCE},
         "peak": _paired(peak, peak_t),
         "roi_mean": _paired(roi_mean, roi_mean_t),
         "mean_field_max": float(cp.abs(mean - mean_t).max() / cp.abs(mean_t).max()),
