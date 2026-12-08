@@ -12,8 +12,8 @@ fixed-offset objective is divided by the resting one. A dipole that sits on a me
 source singular there, so each site records how close the coil's nearest dipole comes to a node.
 The summary counts the sites with a dipole within ``NODE_GUARD_MM`` of a node and is repeated over
 the other, guarded sites, with the deepest casing among them, over the near-node sites that are no
-deeper than those, over bins of casing depth, and over the sites whose casing is more than
-``DEEP_MM`` inside.
+deeper than those, over bins of casing depth with and without the sites that have a dipole within
+``NODE_TIGHT_MM`` of a node, and over the sites whose casing is more than ``DEEP_MM`` inside.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ from benchmarks.placement_rest import _rigid
 
 COILS = (_data.COIL, "MagStim_D70")
 NODE_GUARD_MM = 1.0
+# A dipole this close to a node is where the unresolved source shows in the objective.
+NODE_TIGHT_MM = 0.25
 DEEP_MM = 10.0
 
 
@@ -92,13 +94,17 @@ def _summary(rows: list[dict]) -> dict:
     )
     by_depth = []
     for lo, hi in itertools.pairwise(edges):
-        ratios = [r["objective_ratio"] for r in rows if lo < r["depth_mm"] <= hi]
+        inside = [r for r in rows if lo < r["depth_mm"] <= hi]
+        ratios = [r["objective_ratio"] for r in inside]
+        apart = [r["objective_ratio"] for r in inside if r["nearest_node_mm"] >= NODE_TIGHT_MM]
         by_depth.append(
             {
                 "above_mm": lo,
                 "up_to_mm": None if hi == float("inf") else hi,
                 "n": len(ratios),
                 "objective_ratio_median": float(np.median(ratios)) if ratios else None,
+                "n_apart": len(apart),
+                "objective_ratio_median_apart": float(np.median(apart)) if apart else None,
             }
         )
     return {
@@ -139,6 +145,7 @@ def run(ctx: _run.Context) -> dict:
         "targets": list(labels),
         "rigid_distance_mm": _data.DISTANCE_MM,
         "node_guard_mm": NODE_GUARD_MM,
+        "node_tight_mm": NODE_TIGHT_MM,
         "deep_mm": DEEP_MM,
         "reference_tolerance": _objective.REFERENCE_TOLERANCE,
         "by_coil": {name: _summary([r for r in rows if r["coil"] == name]) for name in COILS},
