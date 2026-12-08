@@ -11,11 +11,14 @@ At every subject and target, each coil is placed at rest and at the fixed offset
 fixed-offset objective is divided by the resting one. A dipole that sits on a mesh node makes the
 source singular there, so each site records how close the coil's nearest dipole comes to a node.
 The summary counts the sites with a dipole within ``NODE_GUARD_MM`` of a node and is repeated over
-the other, guarded sites, with the deepest casing among them, and over the sites whose casing is
-more than ``DEEP_MM`` inside.
+the other, guarded sites, with the deepest casing among them, over the near-node sites that are no
+deeper than those, over bins of casing depth, and over the sites whose casing is more than
+``DEEP_MM`` inside.
 """
 
 from __future__ import annotations
+
+import itertools
 
 import numpy as np
 
@@ -74,6 +77,30 @@ def _summary(rows: list[dict]) -> dict:
         return {"n_inside": 0}
     guarded = [r for r in rows if r["nearest_node_mm"] >= NODE_GUARD_MM]
     deep = [r["objective_ratio"] for r in rows if r["depth_mm"] > DEEP_MM]
+    # The guarded sites are all shallow, so the near-node sites they are set against are the ones
+    # no deeper than the deepest of them.
+    shallow = max((r["depth_mm"] for r in guarded), default=0.0)
+    matched = [
+        r["objective_ratio"]
+        for r in rows
+        if r["nearest_node_mm"] < NODE_GUARD_MM and r["depth_mm"] <= shallow
+    ]
+    edges = (
+        (0.0, shallow, 3.0, DEEP_MM, float("inf"))
+        if 0.0 < shallow < 3.0
+        else (0.0, 3.0, DEEP_MM, float("inf"))
+    )
+    by_depth = []
+    for lo, hi in itertools.pairwise(edges):
+        ratios = [r["objective_ratio"] for r in rows if lo < r["depth_mm"] <= hi]
+        by_depth.append(
+            {
+                "above_mm": lo,
+                "up_to_mm": None if hi == float("inf") else hi,
+                "n": len(ratios),
+                "objective_ratio_median": float(np.median(ratios)) if ratios else None,
+            }
+        )
     return {
         "n_inside": len(rows),
         "objective_ratio": _fields.quantiles([r["objective_ratio"] for r in rows]),
@@ -83,6 +110,9 @@ def _summary(rows: list[dict]) -> dict:
         if guarded
         else None,
         "max_depth_guarded_mm": max((r["depth_mm"] for r in guarded), default=None),
+        "n_near_node_as_shallow": len(matched),
+        "objective_ratio_near_node_as_shallow": float(np.median(matched)) if matched else None,
+        "by_depth": by_depth,
         "n_deep": len(deep),
         "objective_ratio_deep": _fields.quantiles(deep) if deep else None,
     }
