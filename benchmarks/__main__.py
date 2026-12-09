@@ -59,6 +59,7 @@ BENCHMARKS = (
     "jump_residual",
     "interface_case",
     "surface_case",
+    "middle_surface",
     "study_overview",
     "error_in_context",
 )

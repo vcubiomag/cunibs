@@ -14,6 +14,11 @@ that threshold. The ROI is a 10 mm ball centred 20 mm inward from the scalp poin
 the target electrode. Intervals resample subjects, not pairs, because a subject's four targets
 share a mesh.
 
+``near_ties`` asks whether a peak that moved more than ``FAR_MM`` jumped between two nearly equal
+maxima. Over those pairs it gives how far ``harmonic``'s field at the rule's peak falls below
+``harmonic``'s own peak, and how far the rule's field at ``harmonic``'s peak falls below the rule's
+own peak, in percent.
+
 ``roi_by_mode`` is the relative change of each rule's median ROI mean from ``harmonic``'s, which
 the error-in-context table places beside the cross-code, mesh and conductivity terms.
 
@@ -68,12 +73,22 @@ def _subject(sid, path, coils):
     rois = dict(zip(_data.TARGETS, _data.rois(subject, path), strict=True))
     primary = coils[_data.COIL]
     cases = [{"subject": sid, "target": t, "modes": {}} for t in _data.TARGETS]
+    magn = [{} for _ in cases]
     for mode in MODES:
         results = subject.iter_simulate(
             primary, placements, _data.DIDT, magnitude=True, recovery=mode, record_rois=rois
         )
-        for case, r in zip(cases, results, strict=True):
+        for case, m, r in zip(cases, magn, results, strict=True):
             case["modes"][mode] = _metrics(r, case["target"])
+            m[mode] = r.magnE
+    for case, m in zip(cases, magn, strict=True):
+        h = case["modes"]["harmonic"]["peak_element"]
+        for mode in MODES[:3]:
+            own = case["modes"][mode]["peak_element"]
+            case["modes"][mode]["harmonic_at_peak"] = float(
+                m["harmonic"][own] / m["harmonic"][h]
+            )
+            case["modes"][mode]["at_harmonic_peak"] = float(m[mode][h] / m[mode][own])
 
     sweep = {_data.COIL: [{m: c["modes"][m]["peak_mm"] for m in MODES} for c in cases]}
     for name, coil in coils.items():
@@ -115,6 +130,25 @@ def _displacements(cases, groups) -> dict:
             "n_peak_far": int(np.sum(peak > FAR_MM)),
             "cog_shift_mm": _fields.quantiles(cog) | median_ci(cog, groups),
         }
+    return out
+
+
+def _near_ties(cases) -> dict:
+    out = {}
+    for mode in MODES[:3]:
+        far = [
+            c["modes"][mode]
+            for c in cases
+            if _dist(c["modes"][mode]["peak_mm"], c["modes"]["harmonic"]["peak_mm"]) > FAR_MM
+        ]
+        out[mode] = {"n": len(far)}
+        if far:
+            out[mode]["harmonic_below_own_peak_pct"] = _fields.quantiles(
+                [100 * (1 - f["harmonic_at_peak"]) for f in far]
+            )
+            out[mode]["rule_below_own_peak_pct"] = _fields.quantiles(
+                [100 * (1 - f["at_harmonic_peak"]) for f in far]
+            )
     return out
 
 
@@ -189,6 +223,7 @@ def run(ctx: _run.Context) -> dict:
             for mode in MODES[:3]
         },
         "displacement": displacement,
+        "near_ties": _near_ties(cases),
         "headline": {
             "peak_shift_median_mm_recovered": span(
                 lambda d: d["peak_shift_mm"]["median"], recovered

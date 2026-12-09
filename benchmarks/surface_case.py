@@ -3,8 +3,9 @@
 Backs fig_surface of the recovery paper and the numbers quoted with it: the median and 5th to 95th
 percentile of nodal SPR's normal field over harmonic recovery's near the peak, tissue SPR's
 median, and harmonic recovery's largest normal field near the peak. The pair is interface_case's,
-so the paper's interface examples stay on one subject. The head models carry no middle gray-matter
-surface, so the surface is the gray matter's outer boundary (see ``_surfaces.pial``). At each of
+so the paper's interface examples stay on one subject. The surface is the gray matter's outer
+boundary, where the jump lies (see ``_surfaces.pial``); ``middle_surface`` covers the middle
+gray-matter surface. At each of
 its nodes the normal is the area-weighted mean of the incident faces' normals, out of the gray
 matter, and each rule's recovered field is read on the gray-matter side of the node: tissue SPR
 and harmonic recovery have a separate gray-matter value there, nodal SPR has one value per node.

@@ -1,6 +1,8 @@
 """The dataset, and the coil placements every benchmark derives from it.
 
-A dataset directory holds ``subjects/<id>.h5`` (a head mesh with its EEG caps) and
+A dataset directory holds ``subjects/<id>.h5`` (a head mesh with its EEG caps),
+``surfaces/<id>.central.npz`` (CHARM's middle gray-matter surfaces of the same subject, not in the
+public release and available on request) and
 ``ladder/<id>_s<NNN>.h5`` (one subject remeshed with every element length scaled by NNN/100).
 
 A target is a 10-10 electrode off the midline, the coil resting on the scalp over it at a 4 mm
@@ -65,6 +67,13 @@ class Dataset:
 
     def mesh(self, subject: str) -> Path:
         return self.root / "subjects" / f"{subject}.h5"
+
+    def middle_surface(self, subject: str) -> tuple[np.ndarray, np.ndarray]:
+        """Both hemispheres' middle gray-matter surfaces as one ``(vertices_mm, faces)``."""
+        with np.load(self.root / "surfaces" / f"{subject}.central.npz") as f:
+            lh, rh = f["lh_vertices"], f["rh_vertices"]
+            faces = np.concatenate([f["lh_faces"], f["rh_faces"] + len(lh)])
+        return np.concatenate([lh, rh]).astype(np.float64), faces.astype(np.int64)
 
     @cached_property
     def ladder(self) -> list[Rung]:
