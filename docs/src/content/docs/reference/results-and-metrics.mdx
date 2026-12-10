@@ -20,7 +20,7 @@ The high-level forward methods return CPU NumPy arrays. Full-volume attributes a
 | `pose` | `CoilPose` | The coil pose solved. Carries `clearance_mm` and `tilt_deg` when the coil was placed at a site. |
 | `transform` | `(4, 4)` | The pose's matrix, with translation in millimetres. |
 | `placement`, `coil_name`, `didt`, `recovery` | Run settings | Requested `Placement` or `CoilPose`, model name, current slope in A/s, and field recovery. |
-| `iterations`, `relative_residual`, `provenance` | Run metadata | Linear solver diagnostics and information about the inputs and run environment. Older files can omit these. |
+| `iterations`, `relative_residual`, `provenance` | Run metadata | Linear solver diagnostics and information about the inputs and run environment. |
 
 Use `nodal_field(region="gray_matter")` with a result saved using `nodal=True`. It returns an `(N, 3)` array with `NaN` outside the named region. Global recovery also accepts `"all"`.
 
