@@ -89,9 +89,17 @@ you know SimNIBS.
 
 ## Citation
 
-See [Citation](https://vcubiomag.github.io/cunibs/project/citation/). Until an
-archival citation is available, cite the software name, author, version, and Git
-commit.
+If you use cuNIBS in published work, cite the cuNIBS paper. If you report fields
+from harmonic recovery, or compare recovery modes, cite the recovery paper too.
+BibTeX entries are on the
+[Citation](https://vcubiomag.github.io/cunibs/project/citation/) page.
+
+- Achanta S, Makaroff SN, Hadimani RL. [cuNIBS: fast, feasible and reproducible
+  TMS electric-field modeling for personalized coil
+  placement](https://arxiv.org/abs/2612.14994). arXiv:2612.14994, 2026.
+- Achanta S, Makaroff SN, Hadimani RL. [Gradient recovery at tissue interfaces: a
+  source of variation in transcranial magnetic stimulation electric-field
+  modeling](https://arxiv.org/abs/2612.15009). arXiv:2612.15009, 2026.
 
 ## License
 
