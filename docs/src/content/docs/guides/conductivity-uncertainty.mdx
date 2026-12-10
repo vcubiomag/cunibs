@@ -63,7 +63,7 @@ cortex over 500 draws: mean 1.244 V/m (s.e. 0.0014), SD 0.03056 V/m (s.e. 0.001)
   Spread of the ROI mean over 500 conductivity draws for Ernie at C3, with the median and the central 95% of draws marked.
 </StudyFigure>
 
-`describe` reports the mean, standard deviation, coefficient of variation, median and central 95% of the draws. The standard errors (`s.e.`) are the Monte Carlo errors of the mean and standard deviation: how much they would move with another `seed`. If they are larger than you would report, increase `n_samples`. The interval describes the spread under the chosen conductivity model, so report the model with it. `print(result.config)` gives the distributions, sample count and seed.
+`describe` reports the mean, standard deviation, coefficient of variation, median and central 95% of the draws. The standard errors (`s.e.`) are the Monte Carlo errors of the mean and standard deviation: how much they would move with another `seed`. A larger `n_samples` makes them smaller. The interval describes the spread under the chosen conductivity model. `print(result.config)` gives the distributions, sample count and seed.
 
 ## Change the distributions
 

@@ -1,6 +1,6 @@
 ---
 title: Reporting and reproducibility
-description: What to record and report for a cuNIBS study, a methods paragraph to adapt, and how placement sweeps affect reproducibility.
+description: What to record and report for a cuNIBS study, and how placement sweeps affect reproducibility.
 ---
 
 ## What to record
@@ -15,14 +15,6 @@ description: What to record and report for a cuNIBS study, a methods paragraph t
 | Environment | cuNIBS version, dependency versions, CUDA driver and runtime, and GPU model. |
 
 Saved results store many of these in `result.provenance` and their other metadata. Record analysis-specific choices separately, particularly how you generated regions, candidate sets, and study inputs. Keep the original mesh and coil files with the study data.
-
-## Methods paragraph
-
-Adapt this paragraph to your study, replace the bracketed parts, and cite both cuNIBS papers.
-
-> Electric fields were computed with cuNIBS [version] on an NVIDIA [GPU model]. Head models were built from [T1-weighted and T2-weighted] MRI with SimNIBS CHARM [version], and each tissue was assigned an isotropic conductivity: 0.126 (white matter), 0.275 (gray matter), 1.654 (CSF), 0.008 (compact bone), 0.025 (spongy bone), 0.465 (scalp), 0.500 (eyes), 0.600 (blood) and 0.160 S/m (muscle). The coil was the [coil] dipole model of Drakaki et al. (2022), placed [4] mm above the scalp with a current slope of [N] A/µs. The finite-element system was solved to a relative residual of 10⁻⁵, and the field was recovered with harmonic-constrained patch recovery. Peak, focality and ROI measures were computed in gray matter with element volumes as weights.
-
-Name the recovery mode whenever you report a peak, a peak location, focality, or a surface map. See [Field recovery](../../concepts/field-recovery/#reporting).
 
 ## Placement sweeps
 

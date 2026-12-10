@@ -17,7 +17,7 @@ import StudyFigure from '../../../components/StudyFigure.astro';
 | `summary["distribution"]` | Volume-weighted mean, standard deviation, and percentiles 50, 95, 99, and 99.9, in V/m. |
 | `focality(0.5)` | Tissue volume with a field magnitude at or above half the volume-weighted 99.9th percentile, in m³. Multiply by one million for cm³. |
 
-Every value in the summary depends on the [recovery mode](../../concepts/field-recovery/). The peak and its location depend on it most, and the distribution and centre of gravity least. Report the mode with the values.
+Every value in the summary depends on the [recovery mode](../../concepts/field-recovery/). The peak and its location depend on it most, and the distribution and centre of gravity least.
 
 The default summary includes focality at 50% and 75%. Focality is a volume defined by a relative field threshold. To compare volumes above a fixed level in V/m, use `metrics.stimulated_volume` with the retained field, volumes, and a region mask.
 
