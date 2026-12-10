@@ -25,11 +25,3 @@ Reuse one `Subject` for a sweep. The solver context and recovery operators are b
 ## Reproducibility across machines
 
 The same calculation on the same GPU model and software gives bitwise identical results. Results can differ across GPU models, CUDA versions, and cuNIBS versions. Record the environment with each result.
-
-## Validation
-
-The repository contains benchmarks for analytic models, tissue interfaces, accuracy and timing comparisons with SimNIBS, repeated solves, and placement-search comparisons against forward solves. The overview figure summarizes selected runs. When reporting performance, include the hardware, mesh, requested outputs, and whether solver setup is included. [Benchmark source](https://github.com/vcubiomag/cunibs/tree/main/benchmarks)
-
-- For coil models and their validation, see the [Drakaki et al. coil database paper](https://doi.org/10.1016/j.brs.2022.04.017).
-- For the reciprocity approach to placement search, see the [Gomez et al. paper](https://doi.org/10.1016/j.neuroimage.2020.117696).
-- For subject-specific head modeling, see the [SimNIBS CHARM documentation](https://simnibs.github.io/simnibs/build/html/documentation/command_line/charm.html).
