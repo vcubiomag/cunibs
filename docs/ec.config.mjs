@@ -1,8 +1,10 @@
 // @ts-check
-import { defineEcConfig, definePlugin } from '@astrojs/starlight/expressive-code';
+import { defineEcConfig, definePlugin, setInlineStyle } from '@astrojs/starlight/expressive-code';
 
 const languageLabels = {
 	bash: 'Bash',
+	bib: 'BibTeX',
+	bibtex: 'BibTeX',
 	c: 'C',
 	cpp: 'C++',
 	css: 'CSS',
@@ -51,10 +53,25 @@ const languageTitle = definePlugin({
 	},
 });
 
+const bibtexLanguages = new Set(['bib', 'bibtex']);
+const bibtexFieldOpening = /^\s*[\w-]+\s*=\s*[{"]/;
+
+/** Wraps long BibTeX field values under the value's first character instead of the field name. */
+const bibtexHangingIndent = definePlugin({
+	name: 'bibtex-hanging-indent',
+	hooks: {
+		postprocessRenderedLine: ({ codeBlock, line, renderData }) => {
+			if (!codeBlock.props.wrap || !bibtexLanguages.has(codeBlock.language)) return;
+			const opening = line.text.match(bibtexFieldOpening);
+			if (opening) setInlineStyle(renderData.lineAst, '--ecIndent', `${opening[0].length}ch`);
+		},
+	},
+});
+
 export default defineEcConfig({
 	themes: ['github-dark-default', 'github-light-default'],
 	defaultProps: { frame: 'code' },
-	plugins: [languageTitle],
+	plugins: [languageTitle, bibtexHangingIndent],
 	styleOverrides: {
 		borderRadius: '0.75rem',
 		borderColor: 'var(--sl-color-hairline-light)',
