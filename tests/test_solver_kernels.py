@@ -851,9 +851,9 @@ def test_exported_block_widths_are_the_ones_the_solver_accepts(cp, cube_subject)
 def _fan_mesh(n_fan, *, extra_tets=0):
     """A centre node joined to a ring of ``n_fan`` triangles, so its valence is ``n_fan``.
 
-    This is how an analytic sphere is built, since ``benchmarks/_exact.ball_mesh`` fills the core
-    with exactly this fan, which is why the shape has to work rather than merely not crash. The
-    centre's segment is four candidates per incident tetrahedron.
+    An analytic sphere mesh fills its core with exactly this fan, which is why the shape has to
+    work rather than merely not crash. The centre's segment is four candidates per incident
+    tetrahedron.
 
     ``extra_tets`` appends disjoint unit tetrahedra whose nodes have ordinary valence, so one mesh
     carries segments from both width classes.
