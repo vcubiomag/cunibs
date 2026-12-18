@@ -31,7 +31,7 @@ uv sync --extra cu13-local
 uv run pytest
 ```
 
-The build targets the GPUs in the machine. To target other GPUs, set `CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=..."`.
+The build targets the GPUs in the machine. To target other GPUs, set `CUDAARCHS` (for example `CUDAARCHS="80-real;90-real"`) or pass `CMAKE_ARGS="-DCMAKE_CUDA_ARCHITECTURES=..."`, which takes precedence.
 
 The documentation lives in `docs/`. To preview and build the site, use Node.js 22.23.4 or later and pnpm.
 

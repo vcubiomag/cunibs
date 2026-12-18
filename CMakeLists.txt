@@ -4,13 +4,13 @@ project(${SKBUILD_PROJECT_NAME} LANGUAGES CXX)
 
 find_package(Python 3.12 COMPONENTS Interpreter Development.Module REQUIRED)
 
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+# CMake reads CUDAARCHS only inside enable_language, so the default has to step aside for it here.
+# An empty CUDAARCHS counts as unset, as CMake itself treats it.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
   set(CMAKE_CUDA_ARCHITECTURES native)
 endif()
-
-message(STATUS "cunibs: CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
-
 enable_language(CUDA)
+message(STATUS "cunibs: CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 
 find_package(CUDAToolkit 12.9 REQUIRED)
 
