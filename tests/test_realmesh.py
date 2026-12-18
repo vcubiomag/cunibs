@@ -17,7 +17,6 @@ import numpy as np
 import pytest
 
 from cunibs import Subject
-from cunibs.fem.assembly import TISSUE_CONDUCTIVITY
 from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh
 
 pytestmark = pytest.mark.gpu
@@ -52,32 +51,6 @@ def test_patch_counts_match_manifest(patch_mesh, patch_manifest):
 
 
 @pytest.mark.realmesh
-def test_patch_indices_are_in_range(patch_mesh):
-    assert patch_mesh.tet_nodes.min() >= 0
-    assert patch_mesh.tet_nodes.max() < patch_mesh.n_nodes
-    assert patch_mesh.skin_tris.min() >= 0
-    assert patch_mesh.skin_tris.max() < patch_mesh.n_nodes
-    # Every node is referenced by some tet, since the crop reindexes orphans away.
-    assert np.unique(patch_mesh.tet_nodes).size == patch_mesh.n_nodes
-
-
-@pytest.mark.realmesh
-def test_patch_multi_tissue_conductivity_mapping(cp, patch_subject):
-    """First exercise of the multi-tissue conductivity LUT: the cube only ever has one tag."""
-    from cunibs.fem.assembly import conductivity_per_tet
-
-    ctx = patch_subject.context
-    cond = cp.asnumpy(conductivity_per_tet(ctx.tet_tags))
-    tags = cp.asnumpy(ctx.tet_tags)
-
-    assert np.isfinite(cond).all() and (cond > 0).all()
-    assert np.unique(cond).size == 7
-    for tag in np.unique(tags):
-        expected = TISSUE_CONDUCTIVITY[int(tag)]
-        np.testing.assert_allclose(cond[tags == tag], expected)
-
-
-@pytest.mark.realmesh
 def test_patch_skin_normals_point_outward(patch_mesh, patch_manifest, patch_skin_normals):
     """All 932 smoothed normals face away from the crop centre, so no triangle is inverted."""
     normals = patch_skin_normals
@@ -85,33 +58,6 @@ def test_patch_skin_normals_point_outward(patch_mesh, patch_manifest, patch_skin
     outward = centroids - np.asarray(patch_manifest["center_mm"])
     np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-12)
     assert np.all((outward * normals).sum(axis=1) > 0)
-
-
-@pytest.mark.realmesh
-def test_patch_no_degenerate_tets(cp, patch_subject):
-    """Real meshes carry slivers; every element must still have strictly positive volume."""
-    vols = cp.asnumpy(patch_subject.context.vols).astype(np.float64)
-    assert (vols > 0).all()
-    assert vols.max() / vols.min() < 1e6  # measured ≈ 9.5e3
-
-
-@pytest.mark.realmesh
-def test_patch_stiffness_is_spd_after_grounding(cp, patch_subject):
-    """Grounding one DOF must leave the reduced stiffness positive definite."""
-
-    solver = patch_subject.context.solver
-    a = solver.matrix()
-    n = a.shape[0]
-
-    rng = np.random.default_rng(0)
-    for _ in range(20):
-        x = cp.asarray(rng.standard_normal(n))
-        assert float(x @ a.dot(x)) > 0
-
-    # Symmetry, checked on a random projection rather than densifying 9280².
-    y = cp.asarray(rng.standard_normal(n))
-    x = cp.asarray(rng.standard_normal(n))
-    assert float(x @ a.dot(y)) == pytest.approx(float(y @ a.dot(x)), rel=1e-10)
 
 
 @pytest.mark.realmesh

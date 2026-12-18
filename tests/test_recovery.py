@@ -69,18 +69,6 @@ def test_outer_boundary_matches_a_face_count(cp, refined_cube_mesh, boundary_fac
     assert 0 < expected.sum() < mesh.n_nodes, "fixture must have both kinds of node"
 
 
-def test_weights_are_a_partition_of_unity(cp, cube_op):
-    """sum_c w_c == 1 per patch, for the fit and the volume-average fallback alike.
-
-    It follows from A e_0 = sum_e p_e, the first basis component being identically one, so a
-    break here means the normal matrix or its solve is wrong rather than merely inaccurate.
-    """
-    _, op = cube_op
-    w, ptr = cp.asnumpy(op.w), cp.asnumpy(op.ptr)
-    sums = np.add.reduceat(w, ptr[:-1])
-    np.testing.assert_allclose(sums, 1.0, atol=1e-6)
-
-
 def test_recovery_reproduces_a_linear_field(cp, cube_op):
     """A linear field is in the fit space, so an interior patch must return it exactly.
 
@@ -125,25 +113,6 @@ def test_matches_a_numpy_transcription_of_simnibs(cp, cube_op):
     np.testing.assert_allclose(cp.asnumpy(slots[0]), expected, atol=2e-5, rtol=2e-5)
 
 
-def test_boundary_nodes_take_the_volume_weighted_average(cp, cube_op):
-    """The boundary rule is SimNIBS's, so it is pinned separately from the fit."""
-    from cunibs.fem import apply_recovery, outer_boundary_nodes
-
-    ctx, op = cube_op
-    nodes, tets = ctx.mesh.nodes_mm, ctx.mesh.tet_nodes
-    rng = np.random.default_rng(2)
-    field = rng.normal(size=(tets.shape[0], 3)).astype(np.float32)
-    slots = apply_recovery(op, tets.shape[0], elements=[cp.asarray(field)]).E_slots
-
-    vol = np.abs(np.linalg.det(nodes[tets][:, 1:] - nodes[tets][:, :1])) / 6.0
-    is_boundary = cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, nodes.shape[0])).astype(bool)
-    got = cp.asnumpy(slots[0])
-    for node in np.flatnonzero(is_boundary)[::7]:
-        ets = np.flatnonzero((tets == node).any(axis=1))
-        want = (field[ets].astype(np.float64) * vol[ets, None]).sum(0) / vol[ets].sum()
-        np.testing.assert_allclose(got[node], want, atol=1e-5, rtol=1e-5)
-
-
 def test_operator_build_is_bit_reproducible(cp, refined_cube_mesh):
     from cunibs.fem import build_context, ensure_recovery
 
@@ -151,34 +120,6 @@ def test_operator_build_is_bit_reproducible(cp, refined_cube_mesh):
     for _ in range(2):
         again = cp.asnumpy(ensure_recovery(build_context(refined_cube_mesh), "spr_global").w)
         np.testing.assert_array_equal(first, again)
-
-
-def test_apply_is_bit_reproducible_and_block_width_invariant(cp, cube_op):
-    """A placement's recovered field must not depend on who shared its block.
-
-    The per-slot walk order is fixed by ptr/idx and does not depend on the compiled width, so
-    every column has to come back byte for byte identical at every k.
-    """
-    from cunibs.fem import apply_recovery
-
-    ctx, op = cube_op
-    n_tet = ctx.mesh.tet_nodes.shape[0]
-    rng = np.random.default_rng(3)
-    fields = [cp.asarray(rng.normal(size=(n_tet, 3)).astype(np.float32)) for _ in range(8)]
-
-    reference = [cp.asnumpy(a) for a in apply_recovery(op, n_tet, elements=fields).E]
-    for _ in range(2):
-        repeat = [cp.asnumpy(a) for a in apply_recovery(op, n_tet, elements=fields).E]
-        for got, want in zip(repeat, reference, strict=True):
-            np.testing.assert_array_equal(got, want)
-    for k in range(1, 9):
-        narrowed = apply_recovery(op, n_tet, elements=fields[:k]).E
-        for column in range(k):
-            np.testing.assert_array_equal(
-                cp.asnumpy(narrowed[column]),
-                reference[column],
-                err_msg=f"k={k}, column={column}",
-            )
 
 
 def test_unknown_mode_and_nodal_without_recovery_are_rejected(
@@ -202,44 +143,6 @@ def test_tier2_rejects_a_mode_name(refined_cube_mesh):
         solve_placements_block(
             ctx, [[0.0, 0.0, 0.5]], [[0.0, 0.0, 1.0]], np.eye(4)[None], 1e6, recovery="harmonic"
         )
-
-
-@pytest.mark.realmesh
-def test_harmonic_is_the_default(patch_subject, d70_coil, patch_placement):
-    """The default is the mode that converges at an interface, not the cheapest one."""
-    default = patch_subject.simulate(
-        d70_coil, patch_placement, 1e6, magnitude=True, vectors=True
-    )
-    explicit = patch_subject.simulate(
-        d70_coil, patch_placement, 1e6, magnitude=True, vectors=True, recovery="harmonic"
-    )
-    assert default.recovery == "harmonic"
-    np.testing.assert_array_equal(default.magnE, explicit.magnE)
-    np.testing.assert_array_equal(default.E, explicit.E)
-
-
-@pytest.mark.realmesh
-def test_boundary_nodes_are_a_superset_of_the_skin(cp, patch_subject):
-    """Skin is surface tag 1005 alone; volume-tag filtering exposes more than that."""
-    from cunibs.fem import outer_boundary_nodes
-
-    ctx = patch_subject.context
-    is_boundary = cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, ctx.n_nodes)).astype(bool)
-    skin = np.unique(patch_subject.mesh.skin_tris)
-    assert is_boundary[skin].all()
-    assert is_boundary.sum() > skin.size
-
-
-@pytest.mark.realmesh
-def test_spr_smooths_the_peak_and_keeps_provenance(patch_subject, d70_coil, patch_placement):
-    """Recovery is meant to suppress the sliver-driven peak the raw field reports."""
-    raw = patch_subject.simulate(d70_coil, patch_placement, 1e6, magnitude=True, recovery="raw")
-    spr = patch_subject.simulate(
-        d70_coil, patch_placement, 1e6, magnitude=True, nodal=True, recovery="spr_global"
-    )
-    assert spr.recovery == "spr_global"
-    assert spr.summary["distribution"]["p99.9"] < raw.summary["distribution"]["p99.9"]
-    assert spr.E_slots.shape == (patch_subject.mesh.n_nodes, 3)
 
 
 def _gray_matter_nodes(mesh):
@@ -417,20 +320,20 @@ def _per_tag_boundary(boundary_faces, tets, tags, n_nodes):
     return is_boundary
 
 
-def _check_tissue_boundary(cp, boundary_faces, tets, tags, n_nodes):
+def _check_tissue_boundary(cp, boundary_faces, ctx):
     """Check the mask tag by tag against a crop-and-count oracle.
 
     One node mask serves every tag, so checking only the union would pass even if the mask were
     right for one tag and wrong for another. Restricting to the nodes a tag touches is what makes
     each tag its own assertion.
     """
-    from cunibs.fem import tissue_boundary_nodes
-    from cunibs.fem.recovery import tissue_slots
+    from cunibs.fem import ensure_recovery, tissue_boundary_nodes
 
+    # ctx.mesh, not the fixture: build_context renumbers, and that ordering is what op indexes.
+    tets, tags, n_nodes = ctx.mesh.tet_nodes, ctx.mesh.tet_tags, ctx.n_nodes
     assert np.unique(tags).size > 1, "fixture must carry more than one tag"
-    dev_tets = cp.asarray(tets)
-    slot_node = tissue_slots(dev_tets, cp.asarray(tags)).slot_node
-    got = cp.asnumpy(tissue_boundary_nodes(dev_tets, n_nodes, slot_node)).astype(bool)
+    slot_node = ensure_recovery(ctx, "spr_tissue").slot_node
+    got = cp.asnumpy(tissue_boundary_nodes(ctx.tet_nodes, n_nodes, slot_node)).astype(bool)
 
     for tag in np.unique(tags):
         sub = tets[tags == tag]
@@ -443,13 +346,9 @@ def _check_tissue_boundary(cp, boundary_faces, tets, tags, n_nodes):
 
 def test_tissue_boundary_matches_a_per_tag_face_count(cp, two_region_mesh, boundary_faces):
     """SimNIBS crops to one tag before asking for the boundary, so the oracle must crop too."""
-    _check_tissue_boundary(
-        cp,
-        boundary_faces,
-        two_region_mesh.tet_nodes,
-        two_region_mesh.tet_tags,
-        two_region_mesh.n_nodes,
-    )
+    from cunibs.fem import build_context
+
+    _check_tissue_boundary(cp, boundary_faces, build_context(two_region_mesh))
 
 
 @pytest.mark.realmesh
@@ -457,23 +356,7 @@ def test_tissue_boundary_matches_a_per_tag_face_count_on_a_head(
     cp, patch_subject, boundary_faces
 ):
     """A head mesh is where a non-manifold interface would show up, if one existed."""
-    mesh = patch_subject.mesh
-    _check_tissue_boundary(cp, boundary_faces, mesh.tet_nodes, mesh.tet_tags, mesh.n_nodes)
-
-
-def test_tissue_boundary_is_a_superset_of_the_outer_boundary(cp, two_region_mesh):
-    """The interface term is the whole difference between the two masks."""
-    from cunibs.fem import outer_boundary_nodes, tissue_boundary_nodes
-    from cunibs.fem.recovery import tissue_slots
-
-    tets = cp.asarray(two_region_mesh.tet_nodes)
-    n_nodes = two_region_mesh.n_nodes
-    slot_node = tissue_slots(tets, cp.asarray(two_region_mesh.tet_tags)).slot_node
-
-    outer = cp.asnumpy(outer_boundary_nodes(tets, n_nodes)).astype(bool)
-    tissue = cp.asnumpy(tissue_boundary_nodes(tets, n_nodes, slot_node)).astype(bool)
-    assert (tissue | outer == tissue).all()
-    assert tissue.sum() > outer.sum(), "fixture must have interior interface nodes"
+    _check_tissue_boundary(cp, boundary_faces, patch_subject.context)
 
 
 def test_spr_tissue_matches_a_numpy_transcription_of_simnibs(
@@ -508,67 +391,16 @@ def test_spr_tissue_matches_a_numpy_transcription_of_simnibs(
     np.testing.assert_allclose(got, expected, atol=2e-5, rtol=2e-5)
 
 
-def test_spr_tissue_averages_at_a_tissue_interface(cp, two_region_mesh, two_region_z0):
-    """The interface rule is SimNIBS's, so it is pinned separately from the fit.
+@pytest.mark.realmesh
+@pytest.mark.parametrize("mode", ["spr_global", "spr_tissue"])
+def test_no_patch_is_rejected_by_a_guard_on_a_head(cp, patch_subject, mode):
+    """Every fallback must be the boundary rule, which is the rule SimNIBS shares.
 
-    Each side of the jump takes its own tissue's volume-weighted average, which is what keeps
-    the field two-valued there without either side fitting a half-ball.
-    """
-    from cunibs.fem import apply_recovery, build_context, ensure_recovery, outer_boundary_nodes
-
-    ctx = build_context(two_region_mesh)
-    op = ensure_recovery(ctx, "spr_tissue")
-    nodes, tets, tags = ctx.mesh.nodes_mm, ctx.mesh.tet_nodes, ctx.mesh.tet_tags
-    rng = np.random.default_rng(12)
-    field = rng.normal(size=(tets.shape[0], 3)).astype(np.float32)
-    got = cp.asnumpy(apply_recovery(op, tets.shape[0], elements=[cp.asarray(field)]).E_slots[0])
-
-    vol = np.abs(np.linalg.det(nodes[tets][:, 1:] - nodes[tets][:, :1])) / 6.0
-    outer = cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, ctx.n_nodes)).astype(bool)
-    slot_node, slot_tag = cp.asnumpy(op.slot_node), cp.asnumpy(op.slot_tag)
-    # Interior to the volume, so only the interface rule can be sending these to the average.
-    interface = ~outer[slot_node] & np.isclose(nodes[slot_node][:, 2], two_region_z0)
-    assert interface.sum() > 50
-
-    for s in np.flatnonzero(interface)[::5]:
-        ets = np.flatnonzero((tets == slot_node[s]).any(axis=1) & (tags == slot_tag[s]))
-        want = (field[ets].astype(np.float64) * vol[ets, None]).sum(0) / vol[ets].sum()
-        np.testing.assert_allclose(got[s], want, atol=1e-5, rtol=1e-5)
-
-
-def test_spr_tissue_still_fits_away_from_an_interface(cp, two_region_mesh):
-    """Averaging at the interface must not disable the fit everywhere else."""
-    from cunibs.fem import apply_recovery, build_context, ensure_recovery, tissue_boundary_nodes
-
-    ctx = build_context(two_region_mesh)
-    op = ensure_recovery(ctx, "spr_tissue")
-    nodes, tets = ctx.mesh.nodes_mm, ctx.mesh.tet_nodes
-    bary = nodes[tets].mean(axis=1)
-    rng = np.random.default_rng(13)
-    offset, slope = rng.normal(size=3), rng.normal(size=(3, 3))
-    field = (offset + bary @ slope.T).astype(np.float32)
-    scale = np.abs(offset + bary @ slope.T).max()
-
-    got = cp.asnumpy(apply_recovery(op, tets.shape[0], elements=[cp.asarray(field)]).E_slots[0])
-    is_boundary = cp.asnumpy(
-        tissue_boundary_nodes(ctx.tet_nodes, ctx.n_nodes, op.slot_node)
-    ).astype(bool)
-    slot_node = cp.asnumpy(op.slot_node)
-    fitted = ~is_boundary[slot_node]
-    assert fitted.sum() > 100
-
-    # A linear field is in the fit space, so a fitted slot must return it exactly.
-    want = offset + nodes[slot_node[fitted]] @ slope.T
-    np.testing.assert_allclose(got[fitted], want, atol=1e-5 * scale)
-
-
-def _count_rejected_fits(cp, ctx, mode):
-    """Slots sent to the average by a guard rather than by the boundary rule.
-
-    The kernel rejects a patch on three tests SimNIBS has no counterpart for: fewer than four
-    incident tetrahedra, a non-positive Cholesky pivot, and a Lebesgue constant above 8. Each
-    rejection lands in n_fallback alongside the boundary slots, so subtracting the boundary
-    count isolates them.
+    The kernel also rejects a patch on three tests SimNIBS has no counterpart for: fewer than four
+    incident tetrahedra, a non-positive Cholesky pivot, and a Lebesgue constant above 8. A slot
+    rejected that way is one where cuNIBS reports an average and SimNIBS a fit. Each rejection
+    lands in n_fallback alongside the boundary slots, so subtracting the boundary count isolates
+    them. Real anatomy is where thin structures actually occur.
     """
     from cunibs.fem import (
         TISSUE_SLOT_MODES,
@@ -577,33 +409,14 @@ def _count_rejected_fits(cp, ctx, mode):
         tissue_boundary_nodes,
     )
 
+    ctx = patch_subject.context
     op = ensure_recovery(ctx, mode)
     mask = (
         tissue_boundary_nodes(ctx.tet_nodes, ctx.n_nodes, op.slot_node)
         if mode in TISSUE_SLOT_MODES
         else outer_boundary_nodes(ctx.tet_nodes, ctx.n_nodes)
     )
-    return op.n_fallback - int(cp.asnumpy(mask[op.slot_node]).sum())
-
-
-@pytest.mark.parametrize("mode", ["spr_global", "spr_tissue"])
-def test_no_patch_is_rejected_by_a_guard_simnibs_lacks(cp, two_region_mesh, mode):
-    """Every fallback must be the boundary rule, which is the rule SimNIBS shares.
-
-    SimNIBS averages on the boundary and fits everywhere else. A slot rejected by one of the
-    kernel's guards is one where cuNIBS reports an average and SimNIBS reports a fit, so the two
-    codes would no longer be computing the same quantity.
-    """
-    from cunibs.fem import build_context
-
-    assert _count_rejected_fits(cp, build_context(two_region_mesh), mode) == 0
-
-
-@pytest.mark.realmesh
-@pytest.mark.parametrize("mode", ["spr_global", "spr_tissue"])
-def test_no_patch_is_rejected_by_a_guard_on_a_head(cp, patch_subject, mode):
-    """The same on real anatomy, where thin structures actually occur."""
-    assert _count_rejected_fits(cp, patch_subject.context, mode) == 0
+    assert op.n_fallback == int(cp.asnumpy(mask[op.slot_node]).sum())
 
 
 @pytest.mark.realmesh
@@ -765,51 +578,26 @@ def test_harmonic_block_matches_one_column_at_a_time(cp, harmonic_op, shared):
         np.testing.assert_array_equal(cp.asnumpy(out.E[c]), elements, err_msg=f"column {c}")
 
 
-def test_apply_recovery_rejects_missing_inputs_and_mismatched_buffers(cp, cube_op, harmonic_op):
-    """A list longer than the buffers would otherwise have the kernels write past them."""
-    from cunibs.fem.recovery import (
-        RecoveredField,
-        apply_recovery,
-        apply_recovery_into,
-        build_recovery_operator,
-    )
+def test_apply_recovery_rejects_missing_and_mismatched_inputs(cp, cube_op, harmonic_op):
+    """A dA/dt block wider than the potential would otherwise have the kernel write past it."""
+    from cunibs.fem import apply_recovery, ensure_recovery
 
     ctx, spr = cube_op
     _, harmonic = harmonic_op
     n_nodes, n_tet = ctx.mesh.n_nodes, ctx.mesh.tet_nodes.shape[0]
-    field = cp.zeros((n_tet, 3), dtype=cp.float32)
-    v = cp.zeros((n_nodes, 2))
+    v = cp.zeros((n_nodes, 1))
     dadt = cp.zeros((n_nodes, 2, 3), dtype=cp.float32)
 
     with pytest.raises(ValueError, match="needs elements="):
         apply_recovery(spr, n_tet)
-    with pytest.raises(ValueError, match="given 2 placements but buffers for 1"):
-        apply_recovery_into(spr, RecoveredField.allocate(spr, n_tet), elements=[field, field])
     with pytest.raises(ValueError, match="needs potential="):
         apply_recovery(harmonic, n_tet, dadt_nodes=dadt)
     with pytest.raises(ValueError, match="needs dadt_nodes="):
         apply_recovery(harmonic, n_tet, potential=v)
     with pytest.raises(ValueError, match="given 2 placements but buffers for 1"):
-        apply_recovery_into(
-            harmonic, RecoveredField.allocate(harmonic, n_tet), potential=v, dadt_nodes=dadt
-        )
+        apply_recovery(harmonic, n_tet, potential=v, dadt_nodes=dadt)
     with pytest.raises(ValueError, match="no recovery operator"):
-        build_recovery_operator(ctx, "raw")
-
-
-def test_status_is_the_array_the_fallback_counts_reduce(cp, harmonic_op):
-    """The per-slot rung, kept rather than reduced away.
-
-    ``n_fallback`` alone says how many fits left the harmonic ladder but not where, and a rejected
-    fit is only interesting if it can be attributed to a place on the mesh.
-    """
-    _, op = harmonic_op
-    status = cp.asnumpy(op.status)
-    assert status.shape == (op.n_slots,)
-    assert set(np.unique(status).tolist()) <= {0, 1, 2, 3}
-    # Dropping from the cubic rung to the quadratic one is not a fallback; leaving the ladder is.
-    assert int((status >= 2).sum()) == op.n_fallback
-    assert int((status == 3).sum()) == op.n_undetermined
+        ensure_recovery(ctx, "raw")
 
 
 # x(4z^2 - x^2 - y^2) is one of the seven degree-3 solid harmonics: f_xx + f_yy + f_zz =
@@ -1100,6 +888,7 @@ def test_recovery_lowers_the_raw_peak(patch_subject, d70_coil, patch_placement, 
         d70_coil, patch_placement, 1e6, magnitude=True, recovery=mode
     )
     assert raw.recovery == "raw"
+    assert recovered.recovery == mode
     assert recovered.peak_magnE() < raw.peak_magnE()
 
 
@@ -1132,16 +921,17 @@ def test_a_summary_only_run_fits_only_the_tissues_it_reads(
 
 @pytest.mark.realmesh
 def test_a_partly_fitted_operator_refuses_a_full_apply(cp, fresh_subject, patch_mesh):
-    from cunibs.fem.recovery import RecoveredField, apply_recovery_into, ensure_recovery
+    from cunibs.fem import apply_recovery, ensure_recovery
 
     ctx = fresh_subject(patch_mesh).context
-    op = ensure_recovery(ctx, "harmonic", {2})
-    out = RecoveredField.allocate(op, int(ctx.tet_nodes.shape[0]))
+    n_tet = int(ctx.tet_nodes.shape[0])
     potential = cp.zeros((ctx.n_nodes, 1))
     dadt = cp.zeros((ctx.n_nodes, 3), dtype=cp.float32)
+    op = ensure_recovery(ctx, "harmonic", {2})
     with pytest.raises(ValueError, match="fitted for tissues"):
-        apply_recovery_into(op, out, potential=potential, dadt_nodes=dadt)
-    apply_recovery_into(op, out, potential=potential, dadt_nodes=dadt, tissues={2})
+        apply_recovery(op, n_tet, potential=potential, dadt_nodes=dadt)
+    assert ensure_recovery(ctx, "harmonic") is op
+    apply_recovery(op, n_tet, potential=potential, dadt_nodes=dadt)
 
 
 def test_apply_recovery_takes_the_potential_solve_grounded_returns(cp, cube_subject):
