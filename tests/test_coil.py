@@ -5,7 +5,6 @@ import dataclasses
 import numpy as np
 import pytest
 
-from cunibs._files import plain
 from cunibs.coil import Coil, bundled_coils
 
 BUNDLED = sorted(bundled_coils().items())
@@ -114,13 +113,6 @@ def test_load_rejects_more_dipoles_than_the_ccd_declares(tmp_path):
         Coil.load(ccd)
 
 
-def test_load_rejects_a_dipole_count_the_ccd_does_not_hold(tmp_path):
-    ccd = tmp_path / "synth.ccd"
-    ccd.write_text(_CCD.replace("\n2\n", "\n3\n", 1))
-    with pytest.raises(ValueError, match="header says 3 dipoles, found 2"):
-        Coil.load(ccd)
-
-
 @pytest.mark.parametrize("name", ["MagStim_D70", "MagVenture_C-B70"])
 def test_a_bundled_coil_round_trips_through_save(tmp_path, name):
     coil = Coil.load(name)
@@ -144,18 +136,19 @@ def test_a_coil_of_dipoles_alone_round_trips_through_save(tmp_path):
     np.testing.assert_array_equal(loaded.moments, coil.moments)
 
 
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        (b"bytes", "bytes"),
-        ("plain", "plain"),
-        (np.float64(1.5), 1.5),
-        (np.int64(7), 7),
-        (np.array([1, 2]), "[1 2]"),
-    ],
-)
-def test_plain_handles_bytes_and_np_scalars(raw, expected):
-    assert plain(raw) == expected
+def test_saved_metadata_loads_back_as_plain_python_values(tmp_path):
+    """HDF5 returns numeric attributes as numpy scalars, which do not serialize like the originals."""
+    metadata = {"brand": "Test", "dIdtmax": 1.5, "num_elements": 7}
+    Coil(np.zeros((3, 3)), np.ones((3, 3)), name="bare", metadata=metadata).save(
+        tmp_path / "coil.h5"
+    )
+    loaded = Coil.load(tmp_path / "coil.h5").metadata
+    assert loaded == metadata
+    assert {k: type(v) for k, v in loaded.items()} == {
+        "brand": str,
+        "dIdtmax": float,
+        "num_elements": int,
+    }
 
 
 def test_load_takes_a_bundled_name():

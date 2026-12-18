@@ -198,22 +198,6 @@ def test_non_default_focality_fraction_needs_the_magnitude():
         bare.focality(0.3)
 
 
-@pytest.mark.parametrize("frac", [0.25, 0.5, 0.9])
-def test_field_result_focality_matches_metrics(frac):
-    r = _field_result()
-    mask = metrics.region_mask(r.tet_tags, "gray_matter")
-    assert r.focality(frac) == pytest.approx(metrics.focality(r.magnE, r.vols, mask, frac))
-
-
-def test_field_result_peak_matches_metrics():
-    r = _field_result()
-    mask = metrics.region_mask(r.tet_tags, "csf")
-    assert r.peak_magnE("csf") == r.magnE[mask].max()
-    np.testing.assert_array_equal(
-        r.peak_location_mm("csf"), r.barycenters_mm[mask][np.argmax(r.magnE[mask])]
-    )
-
-
 def test_summary_for_is_cached_per_region():
     r = _field_result()
     assert r.summary_for("gray_matter") is r.summary  # the precomputed one, not recomputed

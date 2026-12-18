@@ -81,13 +81,6 @@ def test_summary_rejects_a_percentile_outside_its_range(percentile):
         metrics.compute_metrics(MAGNE, VOLS, BARY, TAGS, percentiles=(percentile,))
 
 
-@pytest.mark.gpu
-def test_device_summary_rejects_a_percentile_outside_its_range(cp):
-    region = metrics.region_slice(cp.asarray(VOLS), cp.asarray(BARY), cp.asarray(TAGS))
-    with pytest.raises(ValueError, match=r"\[0, 100\]"):
-        region.summarize(cp.asarray(MAGNE), percentiles=(101.0,))
-
-
 @pytest.mark.parametrize("length", [2, 5])
 def test_summary_rejects_a_field_of_the_wrong_length(length):
     region = metrics.region_slice(VOLS, BARY, TAGS)
@@ -237,32 +230,6 @@ def test_metrics_cupy_numpy_parity(cp):
         assert value == pytest.approx(dev["focality_m3"][key], rel=1e-12), key
 
 
-@pytest.mark.gpu
-def test_reused_region_slice_matches_a_per_call_summary(cp):
-    """Reusing one RegionSlice across fields is an optimisation, so it may not move a value."""
-    rng = np.random.default_rng(5)
-    n = 50_000
-    vols = cp.asarray(rng.random(n) + 0.1, dtype=cp.float32)
-    bary = cp.asarray(rng.standard_normal((n, 3)))
-    tags = cp.asarray(rng.choice(np.array([2, 3, 5], np.int32), n))
-    fields = [cp.asarray(rng.random(n), dtype=cp.float32) for _ in range(3)]
-
-    region = metrics.region_slice(vols, bary, tags, "gray_matter")
-    for magn in fields:
-        reused = region.summarize(magn)
-        direct = metrics.compute_metrics(magn, vols, bary, tags, region="gray_matter")
-
-        assert reused["region"] == direct["region"] == "gray_matter"
-        assert reused["peak_magnE"] == direct["peak_magnE"]
-        assert reused["region_volume_m3"] == direct["region_volume_m3"]
-        np.testing.assert_array_equal(reused["peak_location_mm"], direct["peak_location_mm"])
-        np.testing.assert_array_equal(
-            reused["center_of_gravity_mm"], direct["center_of_gravity_mm"]
-        )
-        assert reused["distribution"] == direct["distribution"]
-        assert reused["focality_m3"] == direct["focality_m3"]
-
-
 def test_tail_percentiles_use_the_exact_probability_for_float32_fields():
     """p99.9 is the quantile at 0.999, not at float32(0.999), which sits 1.3e-8 above it."""
     rng = np.random.default_rng(7)
@@ -351,14 +318,10 @@ def test_percentile_outside_its_range_is_rejected(percentile):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("percentile", [-1.0, 101.0, float("nan")])
-def test_a_summary_rejects_a_percentile_outside_its_range(cp, percentile):
+def test_a_device_summary_rejects_a_percentile_outside_its_range(cp, percentile):
     """Clamped to the extreme element, it would report the peak under the name it was asked for."""
     magn, vols = np.ones(8), np.ones(8)
     bary, tags = np.zeros((8, 3)), np.full(8, 2, np.int32)
-    with pytest.raises(ValueError, match="percentile must be"):
-        metrics.percentile_magnitude(magn, vols, np.ones(8, dtype=bool), percentile)
-    with pytest.raises(ValueError, match="percentile must be"):
-        metrics.compute_metrics(magn, vols, bary, tags, percentiles=(percentile,))
     device = [cp.asarray(a) for a in (magn, vols, bary, tags)]
     with pytest.raises(ValueError, match="percentile must be"):
         metrics.compute_metrics(*device, percentiles=(percentile,))

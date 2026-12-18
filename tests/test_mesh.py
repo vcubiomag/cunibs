@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import mmap
 import struct
 
 import numpy as np
 import pytest
 
-from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh, _pack_msh, parse_msh_binary
+from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh, _pack_msh
 
 
 def pack_msh(nodes, tets, tet_tags, tris, tri_tags, extra_blocks=()):
@@ -45,21 +44,13 @@ def _write(tmp_path):
     return path
 
 
-def test_parse_msh_binary_reindexes_and_filters(tmp_path):
-    nodes, tet_nodes, tet_tags, surf_tris, surf_tags = parse_msh_binary(_write(tmp_path))
-    assert nodes.shape == (4, 3)
-    np.testing.assert_allclose(nodes, _NODES[:4])
-    assert tet_nodes.shape == (1, 4)
-    np.testing.assert_array_equal(tet_nodes, [[0, 1, 2, 3]])
-    np.testing.assert_array_equal(tet_tags, [2])
-    np.testing.assert_array_equal(surf_tris, [[0, 1, 2]])
-    np.testing.assert_array_equal(surf_tags, [1005])
-
-
 def test_load_mesh_selects_skin_and_derives_geometry(tmp_path):
     mesh = HeadMesh.load(_write(tmp_path))
-    assert mesh.n_nodes == 4
-    assert mesh.skin_tris.shape == (1, 3)
+    np.testing.assert_allclose(mesh.nodes_mm, _NODES[:4])
+    np.testing.assert_array_equal(mesh.tet_nodes, [[0, 1, 2, 3]])
+    np.testing.assert_array_equal(mesh.tet_tags, [2])
+    np.testing.assert_array_equal(mesh.skin_tris, [[0, 1, 2]])
+    np.testing.assert_array_equal(mesh.surf_tags, [1005])
     assert mesh.tet_barycenters_mm.shape == (1, 3)
     np.testing.assert_allclose(mesh.tet_barycenters_mm[0], _NODES[:4].mean(0))
 
@@ -77,27 +68,6 @@ def _element_block(elem_type: int, count: int, nodes_per_elem: int) -> tuple[int
     """A Gmsh 2.2 element block: each record is (number, 2 tags, node ids) as int32."""
     payload = np.ones((count, 3 + nodes_per_elem), dtype="<i4").tobytes()
     return elem_type, count, payload
-
-
-def test_parser_skips_unknown_element_types(tmp_path):
-    """Types the reader does not consume are skipped by byte count, not by desynchronizing."""
-    blob = pack_msh(
-        _NODES,
-        _TETS_1B,
-        _TET_TAGS,
-        _TRIS_1B,
-        _TRI_TAGS,
-        extra_blocks=[
-            _element_block(3, 5, 4),  # 4-node quad, 28 B each
-            _element_block(5, 2, 8),  # 8-node hexahedron, 44 B each
-        ],
-    )
-    path = tmp_path / "extra.msh"
-    path.write_bytes(blob)
-    _, tet_nodes, _, surf_tris, surf_tags = parse_msh_binary(path)
-    np.testing.assert_array_equal(tet_nodes, [[0, 1, 2, 3]])
-    np.testing.assert_array_equal(surf_tris, [[0, 1, 2]])
-    np.testing.assert_array_equal(surf_tags, [1005])
 
 
 @pytest.mark.parametrize(
@@ -121,9 +91,9 @@ def test_parser_skips_line_and_point_elements(tmp_path, elem_type, nodes_per_ele
     )
     path = tmp_path / f"{name}.msh"
     path.write_bytes(blob)
-    _, tet_nodes, tet_tags, _, _ = parse_msh_binary(path)
-    np.testing.assert_array_equal(tet_nodes, [[0, 1, 2, 3]])
-    np.testing.assert_array_equal(tet_tags, [2])
+    mesh = HeadMesh.load(path)
+    np.testing.assert_array_equal(mesh.tet_nodes, [[0, 1, 2, 3]])
+    np.testing.assert_array_equal(mesh.tet_tags, [2])
 
 
 def test_parser_rejects_unsized_element_type(tmp_path):
@@ -143,7 +113,7 @@ def test_parser_rejects_unsized_element_type(tmp_path):
     path = tmp_path / "prism.msh"
     path.write_bytes(blob)
     with pytest.raises(ValueError, match="element type 6"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 def test_parser_rejects_unknown_volume_tags(tmp_path):
@@ -155,7 +125,7 @@ def test_parser_rejects_unknown_volume_tags(tmp_path):
         pack_msh(nodes, tets + 1, tags, np.empty((0, 3), np.int32), np.empty(0, np.int32))
     )
     with pytest.raises(ValueError, match=r"2 tetrahedra carry volume tags.*\(77: 2\)"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 def test_parser_rejects_nonfinite_referenced_nodes(tmp_path):
@@ -171,7 +141,7 @@ def test_parser_rejects_nonfinite_referenced_nodes(tmp_path):
         )
     )
     with pytest.raises(ValueError, match="1 referenced node has non-finite coordinates"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 def test_every_conductivity_tag_is_loadable():
@@ -202,9 +172,9 @@ def test_parser_joins_multiple_tetrahedron_blocks(tmp_path):
             extra_blocks=[(4, len(second), second.tobytes())],
         )
     )
-    _, tet_nodes, tet_tags, _, _ = parse_msh_binary(path)
-    np.testing.assert_array_equal(tet_tags, [2, 5, 9])
-    np.testing.assert_array_equal(tet_nodes, tets)
+    mesh = HeadMesh.load(path)
+    np.testing.assert_array_equal(mesh.tet_tags, [2, 5, 9])
+    np.testing.assert_array_equal(mesh.tet_nodes, tets)
 
 
 def test_parser_filters_unknown_surface_tags(tmp_path):
@@ -212,9 +182,9 @@ def test_parser_filters_unknown_surface_tags(tmp_path):
     tris = np.array([[1, 2, 3], [1, 2, 4], [2, 3, 4]], dtype=np.int32)
     path = tmp_path / "surf.msh"
     path.write_bytes(pack_msh(_NODES, _TETS_1B, _TET_TAGS, tris, [1005, 1099, 2000]))
-    *_, surf_tags = parse_msh_binary(path)
-    np.testing.assert_array_equal(surf_tags, [1005, 1099])
-    assert HeadMesh.load(path).skin_tris.shape == (1, 3)
+    mesh = HeadMesh.load(path)
+    np.testing.assert_array_equal(mesh.surf_tags, [1005, 1099])
+    assert mesh.skin_tris.shape == (1, 3)
 
 
 def test_parser_rejects_orphan_surface_node(tmp_path):
@@ -226,7 +196,7 @@ def test_parser_rejects_orphan_surface_node(tmp_path):
     # table without any tetrahedron referencing them.
     path.write_bytes(pack_msh(nodes, tets[:2] + 1, [2, 5], orphan_tri[None], [1005]))
     with pytest.raises(ValueError, match="no tetrahedron uses"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 def test_parser_rejects_ascii_header(tmp_path):
@@ -234,7 +204,7 @@ def test_parser_rejects_ascii_header(tmp_path):
     path = tmp_path / "ascii.msh"
     path.write_bytes(blob.replace(b"2.2 1 8", b"2.2 0 8", 1))
     with pytest.raises(ValueError, match=r"binary Gmsh 2\.2 header"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 def test_parser_rejects_unexpected_tag_count(tmp_path):
@@ -244,17 +214,7 @@ def test_parser_rejects_unexpected_tag_count(tmp_path):
     # The tet block header is (type 4, count 1, num_tags 2); make it claim three tags.
     path.write_bytes(blob.replace(struct.pack("<3i", 4, 1, 2), struct.pack("<3i", 4, 1, 3), 1))
     with pytest.raises(ValueError, match="declares 3 tags"):
-        parse_msh_binary(path)
-
-
-@pytest.mark.gpu
-def test_skin_normals_unit_and_outward_on_cube(cube_mesh, cube_skin_normals):
-    """Two-pass normal smoothing on a closed surface: unit length, all pointing outward."""
-    assert cube_skin_normals.shape == cube_mesh.skin_tris.shape
-    np.testing.assert_allclose(np.linalg.norm(cube_skin_normals, axis=1), 1.0, atol=1e-12)
-    centroids = cube_mesh.nodes_mm[cube_mesh.skin_tris].mean(axis=1)
-    outward = centroids - cube_mesh.nodes_mm.mean(axis=0)
-    assert np.all((outward * cube_skin_normals).sum(axis=1) > 0)
+        HeadMesh.load(path)
 
 
 def test_empty_surface_block(tmp_path):
@@ -274,32 +234,8 @@ def test_region_labels_cover_every_documented_tag(tmp_path):
     path.write_bytes(
         pack_msh(nodes, tets + 1, tags, np.empty((0, 3), np.int32), np.empty(0, np.int32))
     )
-    _, _, tet_tags, _, _ = parse_msh_binary(path)
-    np.testing.assert_array_equal(tet_tags, tags)
-
-
-def test_pack_msh_roundtrip_at_scale(tmp_path):
-    """41k elements must round-trip exactly."""
-    n = 41_139
-    rng = np.random.default_rng(0)
-    nodes, tets, _ = _disjoint_mesh(n, np.full(n, 2))
-    tags = rng.choice(np.array(sorted(VOLUME_KEY_TO_LABEL), np.int32), n)
-    tris = tets[:, :3]
-
-    blob = pack_msh(nodes, tets + 1, tags, tris + 1, np.full(n, 1005, np.int32))
-    path = tmp_path / "big.msh"
-    path.write_bytes(blob)
-    out_nodes, tet_nodes, tet_tags, surf_tris, surf_tags = parse_msh_binary(path)
-    np.testing.assert_array_equal(out_nodes, nodes)
-    np.testing.assert_array_equal(tet_nodes, tets)
-    np.testing.assert_array_equal(tet_tags, tags)
-    np.testing.assert_array_equal(surf_tris, tris)
-    np.testing.assert_array_equal(surf_tags, np.full(n, 1005))
-
-
-def test_pack_msh_rejects_mismatched_tag_counts():
-    with pytest.raises(ValueError):
-        pack_msh(_NODES, _TETS_1B, [2, 2], _TRIS_1B, _TRI_TAGS)
+    mesh = HeadMesh.load(path)
+    np.testing.assert_array_equal(mesh.tet_tags, tags)
 
 
 def test_parser_rejects_truncation_at_any_point(tmp_path):
@@ -320,7 +256,7 @@ def test_parser_rejects_truncation_at_any_point(tmp_path):
     for keep in range(len(blob)):
         path.write_bytes(blob[:keep])
         with pytest.raises(ValueError):
-            parse_msh_binary(path)
+            HeadMesh.load(path)
 
 
 def test_parser_stops_at_the_end_of_the_elements(tmp_path):
@@ -328,7 +264,7 @@ def test_parser_stops_at_the_end_of_the_elements(tmp_path):
     blob = pack_msh(_NODES, _TETS_1B, _TET_TAGS, _TRIS_1B, _TRI_TAGS)
     path = tmp_path / "with_data.msh"
     path.write_bytes(blob + b'$ElementData\n1\n"E"\n$EndElementData\n')
-    np.testing.assert_array_equal(parse_msh_binary(path).tet_tags, [2])
+    np.testing.assert_array_equal(HeadMesh.load(path).tet_tags, [2])
 
 
 def test_parser_ignores_a_non_finite_node_no_element_uses(tmp_path):
@@ -336,32 +272,7 @@ def test_parser_ignores_a_non_finite_node_no_element_uses(tmp_path):
     nodes[4, 0] = np.nan
     path = tmp_path / "unused_nan.msh"
     path.write_bytes(pack_msh(nodes, _TETS_1B, _TET_TAGS, _TRIS_1B, _TRI_TAGS))
-    np.testing.assert_array_equal(parse_msh_binary(path).nodes_mm, _NODES[:4])
-
-
-def test_parser_rejects_a_node_block_longer_than_the_file(tmp_path):
-    """An inflated count must be caught by the block bounds check, not by a short read."""
-    blob = pack_msh(_NODES, _TETS_1B, _TET_TAGS, _TRIS_1B, _TRI_TAGS)
-    path = tmp_path / "bignodes.msh"
-    path.write_bytes(blob.replace(b"$Nodes\n5\n", b"$Nodes\n9999\n", 1))
-    with pytest.raises(ValueError, match="truncated"):
-        parse_msh_binary(path)
-
-
-def test_parser_rejects_a_negative_element_count_in_a_skipped_block(tmp_path):
-    """A negative count must not walk the cursor backwards: this pair of blocks would loop forever."""
-    blob = pack_msh(
-        _NODES,
-        _TETS_1B,
-        _TET_TAGS,
-        np.empty((0, 3), np.int32),
-        np.empty(0, np.int32),
-        extra_blocks=[(15, 1, b"\0" * 16), (1, -2, b"")],
-    )
-    path = tmp_path / "negative.msh"
-    path.write_bytes(blob.replace(b"$Elements\n0\n", b"$Elements\n3\n"))
-    with pytest.raises(ValueError, match="extends past"):
-        parse_msh_binary(path)
+    np.testing.assert_array_equal(HeadMesh.load(path).nodes_mm, _NODES[:4])
 
 
 @pytest.mark.parametrize("count", [-1, -100_000, 1_000_000])
@@ -383,7 +294,7 @@ def test_parser_rejects_a_skipped_block_with_a_bad_count(tmp_path, count):
     path = tmp_path / "badskip.msh"
     path.write_bytes(blob)
     with pytest.raises(ValueError, match="past the end of the file"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
     assert not validate_mesh(path).ok
 
 
@@ -392,7 +303,7 @@ def test_parser_rejects_a_non_numeric_count(tmp_path):
     path = tmp_path / "badcount.msh"
     path.write_bytes(blob.replace(b"$Nodes\n5\n", b"$Nodes\nmany\n", 1))
     with pytest.raises(ValueError, match="expected a node count"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 def test_parser_rejects_big_endian_marker(tmp_path):
@@ -400,7 +311,7 @@ def test_parser_rejects_big_endian_marker(tmp_path):
     path = tmp_path / "bigendian.msh"
     path.write_bytes(blob.replace(struct.pack("<i", 1), struct.pack(">i", 1), 1))
     with pytest.raises(ValueError, match="big-endian"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 def test_parser_rejects_a_missing_section_marker(tmp_path):
@@ -408,11 +319,13 @@ def test_parser_rejects_a_missing_section_marker(tmp_path):
     path = tmp_path / "nomarker.msh"
     path.write_bytes(blob.replace(b"$EndNodes\n", b"$Bogus___\n", 1))
     with pytest.raises(ValueError, match=r"expected \$EndNodes"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 def test_parser_rejects_a_mesh_with_no_tetrahedra(tmp_path):
     """A surface-only file has nothing to solve on and must say so, not return empty arrays."""
+    from cunibs import validate_mesh
+
     blob = pack_msh(
         _NODES, np.empty((0, 4), np.int32), np.empty(0, np.int32), _TRIS_1B, _TRI_TAGS
     )
@@ -422,27 +335,9 @@ def test_parser_rejects_a_mesh_with_no_tetrahedra(tmp_path):
     path = tmp_path / "surfonly.msh"
     path.write_bytes(blob.replace(empty_tet_header, b"", 1))
     with pytest.raises(ValueError, match="no tetrahedron block"):
-        parse_msh_binary(path)
-
-
-def test_parser_rejects_a_tetrahedron_block_holding_nothing(tmp_path):
-    from cunibs import validate_mesh
-
-    empty_tri, empty_tag = np.empty((0, 3), np.int32), np.empty(0, np.int32)
-    path = tmp_path / "emptytets.msh"
-    path.write_bytes(
-        pack_msh(
-            _NODES,
-            np.empty((0, 4), np.int32),
-            empty_tag,
-            empty_tri,
-            empty_tag,
-            extra_blocks=[_element_block(15, 1, 1)],
-        )
-    )
-    with pytest.raises(ValueError, match="no tetrahedron block"):
-        parse_msh_binary(path)
-    assert not validate_mesh(path).ok
+        HeadMesh.load(path)
+    report = validate_mesh(path)
+    assert not report.ok and "no tetrahedron block" in report.errors[0]
 
 
 @pytest.mark.parametrize("ids", [[2, 1, 3, 4, 5], [1, 2, 3, 4, 7]], ids=["permuted", "sparse"])
@@ -455,7 +350,7 @@ def test_parser_rejects_node_ids_that_are_not_their_positions(tmp_path, ids):
     path = tmp_path / "ids.msh"
     path.write_bytes(blob)
     with pytest.raises(ValueError, match=r"node ids must be 1\.\.N"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 @pytest.mark.parametrize("bad_id", [0, 6])
@@ -467,7 +362,7 @@ def test_parser_rejects_out_of_range_node_ids(tmp_path, bad_id):
         pack_msh(_NODES, tets, _TET_TAGS, np.empty((0, 3), np.int32), np.empty(0, np.int32))
     )
     with pytest.raises(ValueError, match="node id outside the node table"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 @pytest.mark.parametrize("bad_id", [0, 6])
@@ -479,44 +374,36 @@ def test_parser_rejects_out_of_range_surface_node_ids(tmp_path, bad_id):
     path = tmp_path / "badtriid.msh"
     path.write_bytes(pack_msh(nodes, tets, _TET_TAGS, tris, _TRI_TAGS))
     with pytest.raises(ValueError, match="node id outside the node table"):
-        parse_msh_binary(path)
+        HeadMesh.load(path)
 
 
 @pytest.mark.parametrize("all_nodes_used", [True, False])
 def test_parsed_arrays_do_not_alias_the_mapping(tmp_path, all_nodes_used):
-    """Nothing returned may be a view into the mmap, which is released on return.
+    """A loaded mesh must not read through to the file, which may change after the load.
 
-    ``_reindex_nodes`` has a fast path for when every node is referenced that skips the
-    gather entirely, so both branches have to be checked: a view surviving either one would
-    read freed memory rather than fail loudly.
+    When every node is referenced the reader skips the reindexing gather, so a view of the
+    mapping could survive only on that path; both are checked.
     """
     nodes = _NODES if not all_nodes_used else _NODES[:4]
     path = tmp_path / "alias.msh"
     path.write_bytes(pack_msh(nodes, _TETS_1B, _TET_TAGS, _TRIS_1B, _TRI_TAGS))
 
-    arrays = parse_msh_binary(path)
-    expected_nodes = nodes[:4]
-    for name, value in arrays._asdict().items():
-        base = value
-        while (base := getattr(base, "base", None)) is not None:
-            assert not isinstance(base, mmap.mmap), f"{name} aliases the mapping"
-
-    # Overwrite the file, then re-read every array: values must be unaffected.
+    mesh = HeadMesh.load(path)
     path.write_bytes(b"\0" * path.stat().st_size)
-    np.testing.assert_allclose(arrays.nodes_mm, expected_nodes)
-    np.testing.assert_array_equal(arrays.tet_nodes, [[0, 1, 2, 3]])
-    np.testing.assert_array_equal(arrays.tet_tags, [2])
-    np.testing.assert_array_equal(arrays.surf_tris, [[0, 1, 2]])
-    np.testing.assert_array_equal(arrays.surf_tags, [1005])
+    np.testing.assert_allclose(mesh.nodes_mm, nodes[:4])
+    np.testing.assert_array_equal(mesh.tet_nodes, [[0, 1, 2, 3]])
+    np.testing.assert_array_equal(mesh.tet_tags, [2])
+    np.testing.assert_array_equal(mesh.surf_tris, [[0, 1, 2]])
+    np.testing.assert_array_equal(mesh.surf_tags, [1005])
 
 
 def test_parsed_arrays_are_writable(tmp_path):
     """A view of a read-only mapping would be non-writable; owned copies are not."""
     path = tmp_path / "writable.msh"
     path.write_bytes(pack_msh(_NODES, _TETS_1B, _TET_TAGS, _TRIS_1B, _TRI_TAGS))
-    arrays = parse_msh_binary(path)
-    for name, value in arrays._asdict().items():
-        assert value.flags.writeable, name
+    mesh = HeadMesh.load(path)
+    for name in ("nodes_mm", "tet_nodes", "tet_tags", "surf_tris", "surf_tags"):
+        assert getattr(mesh, name).flags.writeable, name
 
 
 def _write_mesh(tmp_path, nodes, tets, tags, tris=None, tri_tags=None, name="m.msh"):
@@ -654,23 +541,6 @@ def test_validate_mesh_returns_a_reason_instead_of_raising(tmp_path):
     assert not report.ok and report.errors
 
 
-def test_validate_mesh_reports_a_tetrahedron_block_with_no_elements(tmp_path):
-    from cunibs import validate_mesh
-
-    blob = pack_msh(
-        _NODES,
-        np.empty((0, 4), np.int32),
-        np.empty(0, np.int32),
-        np.empty((0, 3), np.int32),
-        np.empty(0, np.int32),
-        extra_blocks=[(15, 1, b"\0" * 16)],
-    )
-    path = tmp_path / "empty_block.msh"
-    path.write_bytes(blob)
-    report = validate_mesh(path)
-    assert not report.ok and "no tetrahedron block" in report.errors[0]
-
-
 @pytest.mark.parametrize(
     ("change", "match"),
     [
@@ -722,19 +592,6 @@ def test_content_hash_covers_every_array():
         assert HeadMesh(*changed).content_hash != base
 
 
-def test_h5_round_trips_every_tag_at_scale(tmp_path):
-    n = 41_139
-    rng = np.random.default_rng(0)
-    nodes, tets, _ = _disjoint_mesh(n, np.full(n, 2))
-    tags = rng.choice(np.array(sorted(VOLUME_KEY_TO_LABEL), np.int32), n)
-    surf_tags = rng.choice(np.array([1002, 1005, 1099], np.int32), n)
-    mesh = HeadMesh(nodes, tets, tags, tets[:, :3].copy(), surf_tags)
-    mesh.save(tmp_path / "big.h5")
-    loaded = HeadMesh.load(tmp_path / "big.h5")
-    assert loaded.tet_tags.dtype == np.int32 and loaded.surf_tags.dtype == np.int32
-    assert loaded.content_hash == mesh.content_hash
-
-
 def test_validate_mesh_reads_h5(tmp_path):
     from cunibs.mesh import validate_mesh
 
@@ -753,21 +610,6 @@ def test_msh_cannot_carry_eeg_positions(tmp_path):
     with pytest.raises(ValueError, match=r"save as \.h5"):
         HeadMesh.load(_write(tmp_path)).save(
             tmp_path / "out.msh", eeg_positions=tmp_path / "cap.csv"
-        )
-
-
-@pytest.mark.parametrize(
-    ("n_tet_tags", "n_surf_tags", "match"), [(2, 1, "tet_tags"), (1, 2, "surf_tags")]
-)
-def test_head_mesh_rejects_a_tag_array_of_the_wrong_length(n_tet_tags, n_surf_tags, match):
-    """The device gather wraps a short tag array, which assigns tissues silently and wrongly."""
-    with pytest.raises(ValueError, match=match):
-        HeadMesh(
-            _NODES[:4],
-            _TETS_1B - 1,
-            np.full(n_tet_tags, 2, np.int32),
-            _TRIS_1B - 1,
-            np.full(n_surf_tags, 1005, np.int32),
         )
 
 

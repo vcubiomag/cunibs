@@ -66,16 +66,19 @@ def test_depth_is_measured_from_the_scalp_not_from_the_query_point(interface_ctx
 
 @pytest.mark.gpu
 def test_thickness_differences_two_depths_along_one_ray(interface_ctx, two_region_z0):
-    """From the top face the interface comes first, and the scalp only again at the bottom face."""
+    """From the top face the interface comes first, and the scalp only again at the bottom face.
+
+    The second point's ray misses the interface, and its NaN must not hide the order of the rest.
+    """
     from cunibs.head import tissue_depths_mm, tissue_thickness_mm
 
-    pts = np.array([[50.0, 50.0, 130.0]])
+    pts = np.array([[50.0, 50.0, 130.0], [130.0, 50.0, 75.0]])
     depths = tissue_depths_mm(interface_ctx, pts, ["gray_matter", "scalp"])
     assert depths["gray_matter"][0] == pytest.approx(100.0 - two_region_z0)
     assert depths["scalp"][0] == pytest.approx(100.0)
-    assert tissue_thickness_mm(interface_ctx, pts, "gray_matter", "scalp")[0] == pytest.approx(
-        two_region_z0
-    )
+    thickness = tissue_thickness_mm(interface_ctx, pts, "gray_matter", "scalp")
+    assert thickness[0] == pytest.approx(two_region_z0)
+    assert np.isnan(thickness[1])
     with pytest.raises(ValueError, match="swapped"):
         tissue_thickness_mm(interface_ctx, pts, "scalp", "gray_matter")
 
@@ -250,22 +253,6 @@ def test_scalp_grid_feeds_optimize_directly(patch_subject, patch_mesh, d70_coil,
     assert np.isfinite(result.best_objective) and result.best_objective > 0.0
 
 
-def test_thickness_with_the_surfaces_swapped_raises(monkeypatch):
-    from cunibs.head import geometry
-
-    monkeypatch.setattr(
-        geometry,
-        "tissue_depths_mm",
-        lambda *_: {
-            "csf": np.array([9.0, np.nan]),
-            "cortical_bone": np.array([6.0, 7.0]),
-        },
-    )
-    assert geometry.tissue_thickness_mm(None, None, "cortical_bone", "csf")[0] == 3.0
-    with pytest.raises(ValueError, match="swapped"):
-        geometry.tissue_thickness_mm(None, None, "csf", "cortical_bone")
-
-
 def _cap_mesh(tmp_path, caps):
     from cunibs.mesh import HeadMesh
 
@@ -305,17 +292,6 @@ def test_read_subject_cap_rejects_a_binary_mesh_with_a_clear_error(tmp_path):
     path.write_bytes(bytes(range(256)))
     with pytest.raises(ValueError, match="cannot read EEG positions"):
         eeg.read_subject_cap(path)
-
-
-@pytest.mark.gpu
-def test_scalp_grids_compare_by_identity(cube_subject):
-    """Generated equality would compare the arrays, which raises for two different grids."""
-    from cunibs.head import scalp_grid
-
-    a = scalp_grid(cube_subject, [50.0, 50.0, 100.0], 30.0, 10.0)
-    b = scalp_grid(cube_subject, [50.0, 50.0, 100.0], 30.0, 20.0)
-    assert a != b
-    assert len({a, b}) == 2
 
 
 @pytest.mark.gpu

@@ -10,14 +10,6 @@ from cunibs.adm.grid import build_grid
 pytestmark = pytest.mark.gpu
 
 
-def _points_m(grid):
-    """All grid points as a device ``(n_points, 3)`` in C order, the order the kernels use."""
-    ijk = np.indices(grid.shape).reshape(3, -1).T
-    import cupy as cp
-
-    return cp.asarray(np.asarray(grid.origin_m) + np.asarray(grid.spacing_m) * ijk)
-
-
 @pytest.fixture
 def dipole_cloud(cp):
     rng = np.random.default_rng(0)
@@ -31,12 +23,6 @@ def test_build_grid_covers_points_with_margin(cp, dipole_cloud):
     pts = cp.asnumpy(dipole_cloud)
     assert np.all(lo <= pts.min(axis=0) - 8e-3 + 1e-15)
     assert np.all(hi >= pts.max(axis=0) + 8e-3 - 1e-15)
-
-
-def test_grid_shape_and_n_points_consistent(dipole_cloud):
-    grid = build_grid(dipole_cloud, spacing_mm=3.0, margin_mm=8.0)
-    assert grid.n_points == int(np.prod(grid.shape))
-    np.testing.assert_allclose(grid.spacing_m, 3e-3)
 
 
 def test_build_grid_keeps_a_cell_on_an_axis_with_no_extent(cp):

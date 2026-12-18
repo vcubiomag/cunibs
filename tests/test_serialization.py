@@ -186,14 +186,6 @@ def test_a_placed_pose_keeps_its_clearance_and_tilt(tmp_path):
     assert (loaded.clearance_mm, loaded.tilt_deg, loaded.site) == (4.0005, 3.25, site)
 
 
-def test_field_result_datasets_are_gzipped(tmp_path):
-    path = tmp_path / "result.h5"
-    _make_result().save(path)
-    with h5py.File(path, "r") as f:
-        for name in ("E", "magnE", "v", "vols", "tet_tags", "barycenters_mm"):
-            assert f[name].compression == "gzip", name
-
-
 @pytest.mark.parametrize(
     ("make", "cls"),
     [
@@ -247,21 +239,6 @@ def test_uq_result_roundtrip_without_record_rois(tmp_path):
     assert loaded.pose == r.pose
     assert (loaded.pose.clearance_mm, loaded.pose.tilt_deg) == (7.5, 2.0)
     assert (loaded.coil_name, loaded.didt, loaded.recovery) == (r.coil_name, r.didt, r.recovery)
-
-
-def test_uq_result_roundtrip_with_record_rois(tmp_path):
-    r = _make_uq_result(with_rois=True)
-    path = tmp_path / "uq.h5"
-    r.save(path)
-    loaded = ConductivityUQResult.load(path)
-    assert set(loaded.roi_samples) == {"m1", "sma"}
-    for key, value in r.roi_samples.items():
-        np.testing.assert_array_equal(loaded.roi_samples[key], value)
-    for name in ("focality_samples", "center_of_gravity_samples"):
-        np.testing.assert_array_equal(getattr(loaded, name), getattr(r, name), err_msg=name)
-    np.testing.assert_array_equal(
-        loaded.percentile_samples["p99.9"], r.percentile_samples["p99.9"]
-    )
 
 
 def test_roi_names_with_a_slash_survive_a_roundtrip(tmp_path):

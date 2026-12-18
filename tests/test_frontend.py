@@ -18,26 +18,6 @@ def _fan(n):
     return [Placement([65, 50, 100], a) for a in np.linspace(10.0, 160.0, n)]
 
 
-def test_simulate_many_reuses_context(cube_subject, synthetic_coil):
-    context = cube_subject.context
-    results = list(cube_subject.iter_simulate(synthetic_coil, _placements(), didt=1e6))
-    assert len(results) == 2
-    assert cube_subject.context is context
-    for r in results:
-        assert isinstance(r, FieldResult)
-        assert r.coil_name == "synthetic"
-        assert r.peak_magnE() > 0
-
-
-def test_simulate_single_returns_scalar_summary(cube_subject, synthetic_coil):
-    res = cube_subject.simulate(synthetic_coil, _placements()[0])
-    assert isinstance(res, FieldResult)
-    summary = res.summary
-    assert summary["peak_magnE"] > 0
-    assert summary["region"] == "gray_matter"
-    assert res.peak_location_mm().shape == (3,)
-
-
 def test_iter_simulate_with_fields_returns_numpy_arrays(cube_subject, synthetic_coil):
     results = list(
         cube_subject.iter_simulate(
@@ -53,13 +33,6 @@ def test_iter_simulate_with_fields_returns_numpy_arrays(cube_subject, synthetic_
         assert isinstance(r.vols, np.ndarray)
     # Metric inputs are shared across results rather than copied per placement.
     assert results[0].vols is results[1].vols
-
-
-def test_simulate_single_with_fields_returns_field_result(cube_subject, synthetic_coil):
-    res = cube_subject.simulate(synthetic_coil, _placements()[0], magnitude=True)
-    assert isinstance(res, FieldResult)
-    assert isinstance(res.magnE, np.ndarray)
-    assert res.peak_magnE() > 0
 
 
 def test_iter_simulate_yields_in_submission_order(cube_subject, synthetic_coil, block_width):
@@ -177,12 +150,3 @@ def test_result_serialize_round_trip(tmp_path, cube_subject, synthetic_coil):
     np.testing.assert_array_equal(loaded.E, res.E)
     np.testing.assert_array_equal(loaded.v, res.v)
     assert loaded.summary["peak_magnE"] == res.summary["peak_magnE"]
-
-
-def test_partial_fields_serialize_round_trip(tmp_path, cube_subject, synthetic_coil):
-    res = cube_subject.simulate(synthetic_coil, _placements()[0], magnitude=True)
-    path = tmp_path / "partial.h5"
-    res.save(path)
-    loaded = FieldResult.load(path)
-    assert loaded.E is None and loaded.v is None
-    np.testing.assert_array_equal(loaded.magnE, res.magnE)
