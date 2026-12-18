@@ -370,6 +370,7 @@ def test_a_percentile_of_no_elements_is_rejected():
         metrics.percentile_magnitude(values, vols, np.zeros(4, dtype=bool), 50.0)
 
 
+@pytest.mark.gpu
 def test_device_summary_names_its_probe_limit(cp):
     magn, vols, bary = np.ones(8), np.ones(8), np.zeros((8, 3))
     tags = np.full(8, 2, dtype=np.int32)

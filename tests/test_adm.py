@@ -736,6 +736,7 @@ def test_optimize_matches_brute_force_on_patch(
     assert np.degrees(np.arccos(min(float(handle @ best_handle), 1.0))) <= 1.5
 
 
+@pytest.mark.realmesh
 def test_a_reciprocity_build_reuses_the_forward_hierarchy(
     patch_subject, d70_coil, patch_target, patch_top_mm
 ):

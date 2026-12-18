@@ -315,7 +315,7 @@ def test_uq_mean_field_from_loaded_result(tmp_path):
     _assert_same_metrics(loaded.mean_field, r.mean_field)
 
 
-@pytest.mark.realmesh
+@pytest.mark.gpu
 def test_each_result_of_a_sweep_owns_its_provenance(cube_subject, synthetic_coil, cube_pose):
     """A note added to one result must not appear in the others' files."""
     poses = [cube_pose([50.0, 50.0, 100.0], [50.0, 100.0, 100.0], d) for d in (4.0, 5.0)]
@@ -324,6 +324,8 @@ def test_each_result_of_a_sweep_owns_its_provenance(cube_subject, synthetic_coil
     assert "note" not in b.provenance
 
 
+@pytest.mark.gpu
+@pytest.mark.realmesh
 def test_provenance_ties_a_saved_result_to_its_inputs(
     patch_subject, patch_mesh, d70_coil, patch_placement, tmp_path
 ):
