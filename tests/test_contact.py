@@ -137,23 +137,12 @@ def test_device_push_matches_the_host_solve(cp):
 
 
 @pytest.mark.gpu
-def test_a_flat_coil_on_a_flat_scalp_is_pushed_clear(cp, sphere, monkeypatch):
-    """A flat casing resting on a flat scalp has thousands of triangles at the clearance at once,
-    more than the device's push holds, so the host solves that pose."""
+def test_a_flat_coil_on_a_flat_scalp_is_pushed_clear(cp, cube_subject, monkeypatch):
+    """A flat casing resting on a flat scalp has more triangles at the clearance at once than the
+    device's push holds, so the host solves that pose."""
     from cunibs import Coil
     from cunibs.placement import contact
 
-    lattice = np.arange(-200.0, 200.0, 5.0)
-    x, y = (g.ravel() for g in np.meshgrid(lattice, lattice, indexing="ij"))
-    corner = np.stack([x, y, np.zeros_like(x)], axis=1)
-    dx, dy = np.array([5.0, 0.0, 0.0]), np.array([0.0, 5.0, 0.0])
-    tri = np.concatenate(
-        [
-            np.stack([corner, corner + dx, corner + dx + dy], axis=1),
-            np.stack([corner, corner + dx + dy, corner + dy], axis=1),
-        ]
-    )
-    scalp = type(sphere)(tri, cp)
     casing = contact.casing_triangles(Coil.load("MagStim_D70"))
 
     solved = []
@@ -161,10 +150,13 @@ def test_a_flat_coil_on_a_flat_scalp_is_pushed_clear(cp, sphere, monkeypatch):
     monkeypatch.setattr(
         contact, "_min_push", lambda n, need: solved.append(len(need)) or host_solve(n, need)
     )
-    # The coil's z axis points down at the scalp, its lowest face 10 um short of the clearance.
+    # The coil's z axis points down at the cube's top face, its lowest face 10 um short of the
+    # clearance.
     frame = np.diag([1.0, -1.0, -1.0, 1.0])
-    frame[2, 3] = float(casing[:, :, 2].max()) + CLEARANCE_MM - 0.01
-    out, clear = contact.certify_frames(scalp, casing, CLEARANCE_MM, cp.asarray(frame[None]))
+    frame[:3, 3] = [50.0, 50.0, 100.0 + float(casing[:, :, 2].max()) + CLEARANCE_MM - 0.01]
+    out, clear = contact.certify_frames(
+        cube_subject.context, casing, CLEARANCE_MM, cp.asarray(frame[None])
+    )
 
     assert solved and solved[0] > 512
     assert clear[0] >= CLEARANCE_MM - contact.CERTIFY_TOL_MM

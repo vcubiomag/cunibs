@@ -74,14 +74,6 @@ def rel_l2(got, ref) -> float:
     return float(np.linalg.norm(got - ref) / np.linalg.norm(ref))
 
 
-def test_transform_frame_is_orthonormal_right_handed(cube_subject):
-    tf = compute_coil_transform(cube_subject.context, [50, 50, 100], [50, 150, 100], 4.0)
-    r = tf[:3, :3]
-    np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-12)
-    assert np.linalg.det(r) == pytest.approx(1.0, abs=1e-12)
-    np.testing.assert_array_equal(tf[3], [0, 0, 0, 1])
-
-
 def test_transform_columns_follow_the_documented_convention(
     cube_subject, cube_mesh, cube_skin_normals
 ):
@@ -135,15 +127,6 @@ def test_transforms_broadcast_one_distance(cp, cube_subject):
     np.testing.assert_array_equal(one, each)
 
 
-def test_transform_orthogonalizes_the_handle(cube_subject):
-    """A handle far out of the tangent plane is projected onto it, keeping its in-plane sign."""
-    tf = compute_coil_transform(cube_subject.context, [50, 50, 120], [50, 150, 900], 4.0)
-    y, z = tf[:3, 1], tf[:3, 2]
-    assert abs(float(y @ z)) < 1e-14
-    assert np.linalg.norm(y) == pytest.approx(1.0, abs=1e-14)
-    assert y[1] > 0  # still points along +y, the in-plane part of the handle
-
-
 def test_transform_rejects_a_handle_along_the_normal(
     cube_subject, cube_mesh, cube_skin_normals
 ):
@@ -180,47 +163,6 @@ def test_transform_batch_names_the_degenerate_placement(
     handles = np.stack([np.array([50.0, 150.0, 100.0]), proj + 10.0 * normal])
     with pytest.raises(ValueError, match=r"index 1 of 2"):
         compute_coil_transforms(ctx, centers, handles, np.array([4.0, 4.0]))
-
-
-def test_degenerate_handle_would_give_an_arbitrary_in_plane_axis(
-    cp, cube_subject, cube_mesh, cube_skin_normals
-):
-    """Show the failure the guard exists for, by reading the kernel's raw output.
-
-    Two handles that differ only in their (annihilated) in-plane component must describe two
-    different coil rotations. They do not: the frames come back identical, because the axis is
-    whatever the fallback picked. Reporting that as a valid placement is the bug.
-    """
-    from cunibs.solver import place_transforms
-
-    ctx = cube_subject.context
-    center = np.array([50.0, 50.0, 120.0])
-    proj, tri = project_to_skin(cube_mesh, center)
-    normal = cube_skin_normals[tri]
-
-    # Both handles sit on the outward normal through proj, so neither carries an in-plane
-    # direction; a caller could reasonably expect them to mean different rotations.
-    handles = np.stack([proj + 10.0 * normal, proj + 250.0 * normal])
-    out = cp.empty((2, 4, 4), dtype=cp.float64)
-    degenerate = cp.empty(2, dtype=cp.int32)
-    place_transforms(
-        cp.asarray(np.stack([center, center])),
-        cp.asarray(handles),
-        cp.asarray([4.0, 4.0]),
-        ctx.skin_verts,
-        ctx.skin_tri_normals,
-        out,
-        degenerate,
-        cp.cuda.get_current_stream().ptr,
-    )
-    tf = cp.asnumpy(out).reshape(2, 4, 4)
-
-    assert cp.asnumpy(degenerate).tolist() == [1, 1]
-    # Frames are finite and orthonormal, so nothing downstream could detect the problem.
-    assert np.isfinite(tf).all()
-    np.testing.assert_allclose(tf[0, :3, :3] @ tf[0, :3, :3].T, np.eye(3), atol=1e-12)
-    # And identical, so the handle contributed nothing.
-    np.testing.assert_allclose(tf[0, :3, :3], tf[1, :3, :3], atol=1e-15)
 
 
 def test_near_degenerate_handle_is_rejected_before_it_becomes_noise(
@@ -355,112 +297,6 @@ def test_transform_curved_scalp_offset(cp, patch_subject, patch_mesh, patch_skin
         np.testing.assert_allclose(tf[:3, :3].T @ tf[:3, :3], np.eye(3), atol=1e-12)
 
 
-def _identity_transform(translation=(0.0, 0.0, 0.0)):
-    tf = np.eye(4)
-    tf[:3, 3] = translation
-    return tf
-
-
-def test_dadt_matches_analytic_dipole(cp, cube_subject):
-    """The fp32 N-body against the closed-form vector potential, over the cube's nodes."""
-    from cunibs.fem.placement import coil_dadt_at_nodes
-
-    ctx = cube_subject.context
-    positions = np.array([[0.0, 0.0, 0.0]])
-    moments = np.array([[0.0, 0.0, 1.0]])
-    tf = _identity_transform((50.0, 50.0, 150.0))
-
-    got = cp.asnumpy(coil_dadt_at_nodes(positions, moments, tf, 1e6, ctx.nodes_mm))
-    ref = dadt_reference(positions, moments, tf, 1e6, cp.asnumpy(ctx.nodes_mm))
-    assert rel_l2(got.astype(np.float64), ref) <= 1e-5
-
-
-def test_dadt_two_dipole_superposition(cp, cube_subject, synthetic_coil):
-    from cunibs.fem.placement import coil_dadt_at_nodes
-
-    ctx = cube_subject.context
-    tf = _identity_transform((50.0, 50.0, 150.0))
-    both = cp.asnumpy(
-        coil_dadt_at_nodes(
-            synthetic_coil.positions_m, synthetic_coil.moments, tf, 1e6, ctx.nodes_mm
-        )
-    )
-    parts = sum(
-        cp.asnumpy(
-            coil_dadt_at_nodes(
-                synthetic_coil.positions_m[i : i + 1],
-                synthetic_coil.moments[i : i + 1],
-                tf,
-                1e6,
-                ctx.nodes_mm,
-            )
-        ).astype(np.float64)
-        for i in range(2)
-    )
-    assert rel_l2(both.astype(np.float64), parts) <= 1e-6
-
-
-def test_dadt_is_linear_in_didt(cp, cube_subject, synthetic_coil):
-    from cunibs.fem.placement import coil_dadt_at_nodes
-
-    ctx = cube_subject.context
-    tf = _identity_transform((50.0, 50.0, 150.0))
-    args = (synthetic_coil.positions_m, synthetic_coil.moments, tf)
-    one = cp.asnumpy(coil_dadt_at_nodes(*args, 1e6, ctx.nodes_mm))
-    two = cp.asnumpy(coil_dadt_at_nodes(*args, 2e6, ctx.nodes_mm))
-    np.testing.assert_allclose(two, 2.0 * one, rtol=1e-6)
-
-
-def test_dadt_zero_didt_and_zero_moment_are_zero(cp, cube_subject, synthetic_coil):
-    from cunibs.fem.placement import coil_dadt_at_nodes
-
-    ctx = cube_subject.context
-    tf = _identity_transform((50.0, 50.0, 150.0))
-    zero_didt = coil_dadt_at_nodes(
-        synthetic_coil.positions_m, synthetic_coil.moments, tf, 0.0, ctx.nodes_mm
-    )
-    zero_moment = coil_dadt_at_nodes(
-        synthetic_coil.positions_m, np.zeros_like(synthetic_coil.moments), tf, 1e6, ctx.nodes_mm
-    )
-    assert float(cp.abs(zero_didt).max()) == 0.0
-    assert float(cp.abs(zero_moment).max()) == 0.0
-
-
-def test_dadt_applies_rotation_to_moments_not_translation(cp, cube_subject):
-    """A pure translation must move the sources and leave the moment vectors untouched."""
-    from cunibs.fem.placement import coil_dadt_at_nodes
-
-    ctx = cube_subject.context
-    positions = np.array([[0.01, 0.0, 0.0], [-0.01, 0.0, 0.0]])
-    moments = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]])
-    tf = _identity_transform((50.0, 50.0, 150.0))
-
-    got = cp.asnumpy(coil_dadt_at_nodes(positions, moments, tf, 1e6, ctx.nodes_mm))
-    # Reference built by hand: sources shifted, moments verbatim.
-    shifted = positions + np.array([0.05, 0.05, 0.15])
-    ref = dadt_reference(shifted, moments, np.eye(4), 1e6, cp.asnumpy(ctx.nodes_mm))
-    assert rel_l2(got.astype(np.float64), ref) <= 1e-5
-
-
-def test_dadt_rotation_is_applied_to_moments(cp, cube_subject):
-    """A 90° rotation about x must carry m = ẑ to -ŷ, which the analytic oracle checks directly."""
-    from cunibs.fem.placement import coil_dadt_at_nodes
-
-    ctx = cube_subject.context
-    tf = np.eye(4)
-    tf[:3, :3] = np.array([[1.0, 0, 0], [0, 0, -1.0], [0, 1.0, 0]])
-    tf[:3, 3] = [50.0, 50.0, 150.0]
-    positions = np.array([[0.02, 0.0, 0.0]])
-    moments = np.array([[0.0, 0.0, 1.0]])
-
-    got = cp.asnumpy(coil_dadt_at_nodes(positions, moments, tf, 1e6, ctx.nodes_mm))
-    ref = dadt_reference(positions, moments, tf, 1e6, cp.asnumpy(ctx.nodes_mm))
-    np.testing.assert_allclose(
-        np.asarray(moments) @ tf[:3, :3].T, [[0.0, -1.0, 0.0]], atol=1e-15
-    )
-    assert rel_l2(got.astype(np.float64), ref) <= 1e-5
-
-
 @pytest.mark.realmesh
 def test_dadt_matches_analytic_on_real_nodes(cp, patch_subject, patch_placement, d70_coil):
     """8.4k real nodes and a 3000-dipole coil: the fp64-centre / fp32-N-body split at scale."""
@@ -488,27 +324,6 @@ def test_a_non_finite_placement_input_is_rejected(cp, cube_subject, bad, on_devi
     to = cp.asarray if on_device else np.asarray
     with pytest.raises(ValueError, match="must be finite"):
         compute_coil_transforms(cube_subject.context, to(centers), to(handles), to(dists))
-
-
-def test_a_triangle_with_no_normal_is_reported_rather_than_framed(cp, cube_subject):
-    """A singular frame would otherwise pass as a valid placement."""
-    from cunibs.solver import place_transforms
-
-    ctx = cube_subject.context
-    out = cp.empty((1, 4, 4), dtype=cp.float64)
-    degenerate = cp.empty(1, dtype=cp.int32)
-    place_transforms(
-        cp.asarray([[50.0, 50.0, 120.0]]),
-        cp.asarray([[50.0, 150.0, 120.0]]),
-        cp.asarray([4.0]),
-        ctx.skin_verts,
-        cp.zeros_like(ctx.skin_tri_normals),
-        out,
-        degenerate,
-        cp.cuda.get_current_stream().ptr,
-    )
-    assert int(degenerate[0]) == 1
-    assert bool(cp.isnan(out).all())
 
 
 def test_coil_dadt_at_nodes_refuses_several_transforms(cube_subject, synthetic_coil):

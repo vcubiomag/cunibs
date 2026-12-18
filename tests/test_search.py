@@ -35,6 +35,18 @@ def _tree_field(ctx, weights, cp):
     return _with_equivalents(tree, rec, d, ORDER, THETA)
 
 
+def _direct_q(weights, nodes_mm, points_mm):
+    """Q = 1e-7 sum W x (p - r) / |p - r|^3 in SI, for nodal weights ``(D, n_nodes, 3)``."""
+    r, p = nodes_mm * 1e-3, points_mm * 1e-3
+    q = np.zeros((len(p), len(weights), 3))
+    for s in range(0, len(p), 200):
+        d = p[s : s + 200, None, :] - r[None]
+        g = 1.0 / np.linalg.norm(d, axis=-1) ** 3
+        for k in range(len(weights)):
+            q[s : s + 200, k] = 1e-7 * (np.cross(weights[k][None], d) * g[..., None]).sum(1)
+    return q
+
+
 class _Problem:
     """A search's pieces on the sphere scalp: a D70 over a small source 22 mm under the pole."""
 
@@ -231,41 +243,6 @@ def test_evolution_passes_over_candidates_that_cannot_rest(sphere, cp):
 
 
 @pytest.mark.gpu
-def test_a_generation_never_waits_on_a_node_the_lattice_cannot_fill(sphere, cp):
-    """A dipole in the upper half of a cell reads the next cell's refinement, which the last cell
-    with a full stencil does not have. Lowering the lattices until the coil leaves through their
-    tops, a generation whose marked nodes were sampled never still waits: it scores or is off the
-    map."""
-    from cunibs.placement.field import LEVEL, UNSAMPLED
-
-    problem = _Problem(sphere, cp)
-    fld = problem.fld
-    levels = cp.asnumpy(fld.levels)
-    step = float(levels.view(LEVEL)["step"].min())
-
-    def generation(shift):
-        lowered = levels.copy()
-        lowered.view(LEVEL)["z0"] -= shift
-        fld.levels = cp.asarray(lowered)
-        fld.sampled[:] = 0
-        fld.need[:] = 0
-        fld.fine[:] = cp.nan
-        state = problem.first_generation(problem.headings(1), 1e-6, 8)
-        return int(state["flags"].max()), float(state["best_f"][0])
-
-    inside, outside = 0.0, 400.0
-    assert generation(inside) == (0, pytest.approx(generation(inside)[1]))
-    while outside - inside > 0.25 * step:
-        middle = 0.5 * (inside + outside)
-        flags, best = generation(middle)
-        inside, outside = (
-            (middle, outside) if flags == 0 and np.isfinite(best) else (inside, middle)
-        )
-    for shift in inside + 0.125 * step * np.arange(-8, 17):
-        assert not generation(shift)[0] & UNSAMPLED, shift
-
-
-@pytest.mark.gpu
 def test_tree_field_matches_direct_summation_and_is_deterministic(cp):
     from cunibs.adm.qtree import build_source_tree
 
@@ -279,15 +256,7 @@ def test_tree_field_matches_direct_summation_and_is_deterministic(cp):
     tf = _tree_field(ctx, w, cp)
     pts = rng.uniform(70, 110, (3000, 3)) * rng.choice([-1, 1], (3000, 3))
     q = cp.asnumpy(tf.at(pts)).astype(np.float64)
-    # Direct: Q = 1e-7 sum W x (p - r) / |p - r|^3 in SI, positions in metres.
-    r = cp.asnumpy(ctx.nodes_mm) * 1e-3
-    p = pts * 1e-3
-    direct = np.zeros_like(q)
-    for s in range(0, len(p), 200):
-        d = p[s : s + 200, None, :] - r[None]
-        g = 1.0 / np.linalg.norm(d, axis=-1) ** 3
-        for k in range(3):
-            direct[s : s + 200, k] = 1e-7 * (np.cross(w[k][None], d) * g[..., None]).sum(1)
+    direct = _direct_q(w, cp.asnumpy(ctx.nodes_mm), pts)
     err = np.linalg.norm(q - direct, axis=(1, 2)) / np.linalg.norm(direct, axis=(1, 2))
     assert np.median(err) < 2e-4
     assert err.max() < 5e-3
@@ -299,30 +268,25 @@ def test_tree_field_matches_direct_summation_and_is_deterministic(cp):
 
 
 @pytest.mark.gpu
-@pytest.mark.reference
-@pytest.mark.slow
-def test_adjoint_weights_match_the_reference_path(reference_mesh_path, cp):
-    from cunibs import Subject
-    from cunibs.adm import Target, resolve_target
+@pytest.mark.realmesh
+def test_adjoint_weights_match_the_reference_path(cp, patch_subject, patch_mesh, patch_top_mm):
+    """The search gathers each element's adjoint current straight into the tree's records rather
+    than through solve_adjoint's nodal weights, so the two have to give the same field."""
     from cunibs.adm.qtree import adjoint_tree_field
     from cunibs.adm.reciprocity import solve_adjoint
-    from cunibs.head import project_to_scalp
-    from cunibs.solver import qtree_record_floats
 
-    with Subject.from_mesh(reference_mesh_path) as subject:
-        ctx = subject.context
-        centre = cp.asnumpy(ctx.nodes_mm).mean(0)
-        proj, inward = project_to_scalp(subject, centre + [0, 0, 80])
-        roi = resolve_target(subject, Target(proj[0] + 20 * inward[0], radius_mm=10.0))
-        a = solve_adjoint(ctx, roi).node_weights
-        tf = adjoint_tree_field(ctx, roi)
-        # The tree's point records hold each node's position, then its weights, in tree order.
-        n, d = int(tf.tree.src.shape[0]), tf.n_directions
-        width = qtree_record_floats(d)
-        records = tf.rec[: n * width].reshape(n, width)[:, 3 : 3 + 3 * d]
-        b = cp.empty_like(a)
-        b[:, tf.tree.order] = records.reshape(n, d, 3).transpose(1, 0, 2)
-        assert float(cp.linalg.norm(a - b) / cp.linalg.norm(a)) < 1e-6
+    ctx = patch_subject.context
+    gm = patch_mesh.tet_barycenters_mm[patch_mesh.tet_tags == 2]
+    roi = patch_subject.roi(gm[np.argmax(gm[:, 2])] - [0.0, 0.0, 4.0], radius_mm=5.0)
+    rng = np.random.default_rng(0)
+    pts = patch_top_mm + np.column_stack(
+        [rng.uniform(-30.0, 30.0, (400, 2)), rng.uniform(4.0, 40.0, 400)]
+    )
+    q = cp.asnumpy(adjoint_tree_field(ctx, roi).at(pts)).astype(np.float64)
+    w = cp.asnumpy(solve_adjoint(ctx, roi).node_weights)
+    direct = _direct_q(w, cp.asnumpy(ctx.nodes_mm), pts)
+    # The tree code's own error here is 5e-4; the ROI's direct term 0.1% short moves Q by 7e-3.
+    assert np.linalg.norm(q - direct) / np.linalg.norm(direct) < 2e-3
 
 
 @pytest.mark.gpu

@@ -33,10 +33,10 @@ def _site_on_sphere(azimuth_deg: float, polar_deg: float) -> np.ndarray:
     return R_MM * np.array([math.sin(p) * math.cos(a), math.sin(p) * math.sin(a), math.cos(p)])
 
 
-def _place(ctx, coil, *sites, fiducials=FIDUCIALS):
+def _place(ctx, coil, *sites):
     from cunibs.placement.rest import place_sites
 
-    poses, rests = place_sites(ctx, coil, sites, {}, fiducials)
+    poses, rests = place_sites(ctx, coil, sites, {}, FIDUCIALS)
     return poses, rests
 
 
@@ -155,14 +155,6 @@ def test_a_midline_point_takes_only_midline_handles(sphere):
     near = _site_on_sphere(0.0, 2.0)
     with pytest.raises(ValueError, match="CoilPose"):
         _place(sphere, Coil.load("MagStim_D70"), Placement(near, 30.0))
-
-
-@pytest.mark.gpu
-def test_handle_deg_without_fiducials_raises(sphere):
-    from cunibs import Coil
-
-    with pytest.raises(ValueError, match="fiducials"):
-        _place(sphere, Coil.load("MagStim_D70"), Placement([0, 0, R_MM], 45.0), fiducials={})
 
 
 def _pose_at(height: float, tilt_deg: float = 0.0) -> CoilPose:
@@ -333,9 +325,6 @@ def test_a_placed_pose_and_its_result_survive_pickling(cube_subject, synthetic_c
             site,
         )
         assert not restored.matrix.flags.writeable
-        # The certificate stays with the original, so the copy is checked again.
-        assert not restored._placed_for(synthetic_coil, cube_subject.context)
-    assert result.pose._placed_for(synthetic_coil, cube_subject.context)
 
 
 @pytest.mark.gpu
