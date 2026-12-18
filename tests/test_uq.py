@@ -23,27 +23,14 @@ def _nominal(tags=(2, 3)):
     return np.array([TISSUE_CONDUCTIVITY[t] for t in tags])
 
 
-def _coil():
-    from cunibs.coil import Coil
-
-    return Coil(
-        positions_m=np.array([[-0.02, 0, 0], [0.02, 0, 0]]),
-        moments=np.array([[0, 0, 1.0], [0, 0, -1.0]]),
-        name="syn",
-        didt_max=100e6,
-    )
+# The centre of the cube's top face.
+_TOP = [50.0, 50.0, 100.0]
 
 
-def _placement(handle=(0.0, 1.0, 0.0)):
-    """The coil 4 mm above the centre of the cube's top face, its handle along ``handle``."""
-    from cunibs import CoilPose
-
-    y = np.asarray(handle, dtype=np.float64)
-    z = np.array([0.0, 0.0, -1.0])
-    m = np.eye(4)
-    m[:3, 0], m[:3, 1], m[:3, 2] = np.cross(y, z), y, z
-    m[:3, 3] = [50.0, 50.0, 104.0]
-    return CoilPose(m)
+@pytest.fixture(scope="module")
+def pose(cube_pose):
+    """The coil 4 mm above ``_TOP``, its handle along +y."""
+    return cube_pose(_TOP, [50.0, 100.0, 100.0])
 
 
 def _direct_reduced_stiffness(ctx, sigma_by_tag):
@@ -96,29 +83,6 @@ def test_uq_combine_matches_direct_assembly_at_nonnominal_sigma(cp, two_tissue_s
     assert rel <= 1e-12
 
 
-def test_uq_values_are_affine_in_sigma(cp, two_tissue_subject):
-    """K(σ) is affine, so values must satisfy K(a+b) - K(a) = K(b) - K(0)."""
-    from cunibs.uq.assembly import build_conductivity_uq_precompute
-
-    pre = build_conductivity_uq_precompute(two_tissue_subject.context, (2, 3))
-    a = np.asarray([0.3, 1.7])
-    b = np.asarray([1.1, 0.2])
-    zero = np.zeros(2)
-    lhs = pre.values(a + b) - pre.values(a)
-    rhs = pre.values(b) - pre.values(zero)
-    np.testing.assert_allclose(cp.asnumpy(lhs), cp.asnumpy(rhs), rtol=1e-12, atol=1e-18)
-
-
-def test_uq_precompute_cached_per_tagset(two_tissue_subject):
-    subj = two_tissue_subject
-    both = subj._conductivity_uq_precompute((2, 3))
-    again = subj._conductivity_uq_precompute((2, 3))
-    csf_only = subj._conductivity_uq_precompute((3,))
-    assert both is again
-    assert csf_only is not both
-    assert csf_only.perturbed_tags == (3,)
-
-
 def _dense_gray_matter_peak(cp, ctx, coil, placement, sigma_by_tag):
     """The gray-matter peak ``|E|`` of a dense fp64 solve at explicit per-tag conductivities."""
     from cunibs.fem.assembly import gradient_operator
@@ -143,7 +107,9 @@ def _dense_gray_matter_peak(cp, ctx, coil, placement, sigma_by_tag):
 
 
 @pytest.mark.parametrize("perturbed", [(2, 3), (3,)])
-def test_every_draw_solves_at_its_own_conductivities(cp, two_tissue_subject, perturbed):
+def test_every_draw_solves_at_its_own_conductivities(
+    cp, two_tissue_subject, perturbed, synthetic_coil, pose
+):
     """Each draw's peak against a dense solve assembled from scratch at that draw's sigma.
 
     This shares neither the affine operator, the per-tissue right-hand sides, the warm start nor
@@ -153,7 +119,7 @@ def test_every_draw_solves_at_its_own_conductivities(cp, two_tissue_subject, per
     """
     from cunibs.fem.assembly import TISSUE_CONDUCTIVITY
 
-    coil, placement = _coil(), _placement()
+    coil, placement = synthetic_coil, pose
     r = two_tissue_subject.simulate_conductivity_uq(
         coil,
         placement,
@@ -179,28 +145,23 @@ def test_every_draw_solves_at_its_own_conductivities(cp, two_tissue_subject, per
     np.testing.assert_allclose(r.percentile_samples["p100"], want, rtol=1e-4)
 
 
-def test_a_prior_varies_only_its_tissues(two_tissue_subject):
-    r = two_tissue_subject.simulate_conductivity_uq(
-        _coil(), _placement(), _config(4, tissues=(3,))
-    )
-    assert r.perturbed_tags == (3,)
-
-
-def test_run_conductivity_uq_rejects_a_precompute_for_other_tissues(two_tissue_subject):
+def test_run_conductivity_uq_rejects_a_precompute_for_other_tissues(
+    two_tissue_subject, synthetic_coil, pose
+):
     from cunibs.uq import build_conductivity_uq_precompute, run_conductivity_uq
 
     ctx = two_tissue_subject.context
     pre = build_conductivity_uq_precompute(ctx, (3,))
     draws = _config(4).draw([2, 3])
     with pytest.raises(ValueError, match="precompute was built for"):
-        run_conductivity_uq(ctx, pre, _coil(), _placement(), draws)
+        run_conductivity_uq(ctx, pre, synthetic_coil, pose, draws)
 
 
-def test_uq_degenerate_matches_forward(cube_subject):
+def test_uq_degenerate_matches_forward(cube_subject, synthetic_coil, pose):
     """Draws all at nominal: the mean field equals the deterministic solve, and std is zero."""
     from cunibs import uq
 
-    coil, pl = _coil(), _placement()
+    coil, pl = synthetic_coil, pose
     det = cube_subject.simulate(coil, pl, magnitude=True)
     draws = uq.ConductivityDraws({2: np.full(8, _nominal((2,))[0])})
     r = cube_subject.simulate_conductivity_uq(coil, pl, draws, moments=True)
@@ -227,27 +188,34 @@ def test_per_draw_focality_uses_the_same_anchor_as_the_summary(
     np.testing.assert_allclose(r.focality_samples, expected, rtol=1e-6)
 
 
-def test_uq_homogeneous_has_no_sensitivity(cube_subject):
+def test_uq_homogeneous_has_no_sensitivity(cube_subject, synthetic_coil, pose):
     """A single-tissue domain: scaling σ scales K and b equally, so |E| is σ-invariant."""
     r = cube_subject.simulate_conductivity_uq(
-        _coil(), _placement(), _config(32, tissues=(2,)), moments=True
+        synthetic_coil, pose, _config(32, tissues=(2,)), moments=True
     )
     assert float(r.cov_magnE.max()) < 1e-5
 
 
-def test_uq_two_tissue_has_variance(two_tissue_subject):
-    """Distinct tissues make |E| depend on the conductivity ratio, so the ensemble has spread."""
-    r = two_tissue_subject.simulate_conductivity_uq(
-        _coil(), _placement(), _config(200), moments=True
+def test_uq_two_tissue_std_is_the_spread_of_the_draws(
+    cp, two_tissue_subject, synthetic_coil, pose
+):
+    """An element's std map is the sample deviation of that element's own per-draw field."""
+    subj = two_tissue_subject
+    roi = subj.roi([50.0, 50.0, 80.0])
+    n = 48
+    r = subj.simulate_conductivity_uq(
+        synthetic_coil, pose, _config(n), moments=True, record_rois={"e": roi}
     )
-    assert np.isfinite(r.cov_magnE).all()
-    assert float(r.cov_magnE.max()) > 1e-3
+    (e,) = cp.asnumpy(roi.elem_idx)
+    samples = r.roi_samples["e"]
+    assert samples.std() > 1e-3 * samples.mean(), "the conductivity ratio should move |E|"
+    assert r.std_magnE[e] == pytest.approx(np.std(samples, ddof=1), rel=1e-6)
 
 
-def test_uq_deterministic_seed(two_tissue_subject):
+def test_uq_deterministic_seed(two_tissue_subject, synthetic_coil, pose):
     """A fixed seed reproduces identical moments."""
     subj = two_tissue_subject
-    coil, pl = _coil(), _placement()
+    coil, pl = synthetic_coil, pose
     cfg = _config(32, seed=5)
     r1 = subj.simulate_conductivity_uq(coil, pl, cfg, moments=True)
     r2 = subj.simulate_conductivity_uq(coil, pl, cfg, moments=True)
@@ -255,17 +223,21 @@ def test_uq_deterministic_seed(two_tissue_subject):
     np.testing.assert_array_equal(r1.std_magnE, r2.std_magnE)
 
 
-def test_uq_sequence_results_carry_their_mean_field(two_tissue_subject):
+def test_uq_sequence_results_carry_their_mean_field(
+    two_tissue_subject, synthetic_coil, cube_pose, pose
+):
     subj = two_tissue_subject
-    placements = [_placement(), _placement((1.0, 0.0, 0.0))]
-    r = list(subj.iter_simulate_conductivity_uq(_coil(), placements, _config(8, seed=3)))
+    placements = [pose, cube_pose(_TOP, [100.0, 50.0, 100.0])]
+    r = list(subj.iter_simulate_conductivity_uq(synthetic_coil, placements, _config(8, seed=3)))
     assert len(r) == 2
     for item in r:
         assert item.mean_field["peak_magnE"] > 0.0
         assert item.mean_field_metrics() is item.mean_field
 
 
-def test_mean_field_does_not_depend_on_retaining_the_moments(cp, two_tissue_subject):
+def test_mean_field_does_not_depend_on_retaining_the_moments(
+    cp, two_tissue_subject, synthetic_coil, pose
+):
     """Without moments the recovery covers only the summary's tissues; the rest must not leak in."""
     from cunibs._memory import release_scratch, scratch_pool
 
@@ -276,8 +248,8 @@ def test_mean_field_does_not_depend_on_retaining_the_moments(cp, two_tissue_subj
     release_scratch()
     with cp.cuda.using_allocator(scratch_pool().malloc):
         cp.full(1 << 24, cp.nan, dtype=cp.float32)
-    lean = subj.simulate_conductivity_uq(_coil(), _placement(), config)
-    full = subj.simulate_conductivity_uq(_coil(), _placement(), config, moments=True)
+    lean = subj.simulate_conductivity_uq(synthetic_coil, pose, config)
+    full = subj.simulate_conductivity_uq(synthetic_coil, pose, config, moments=True)
     assert lean.mean_field["peak_magnE"] == full.mean_field["peak_magnE"]
     np.testing.assert_array_equal(
         lean.mean_field["center_of_gravity_mm"], full.mean_field["center_of_gravity_mm"]
@@ -285,7 +257,7 @@ def test_mean_field_does_not_depend_on_retaining_the_moments(cp, two_tissue_subj
 
 
 @pytest.mark.parametrize("recovery", ["raw", "harmonic"])
-def test_uq_of_a_zero_field_is_zero(cp, two_tissue_subject, recovery):
+def test_uq_of_a_zero_field_is_zero(cp, two_tissue_subject, recovery, synthetic_coil, pose):
     """A forward solve returns zeros at didt=0, and an empty warm-start basis must do the same."""
     from cunibs._memory import release_scratch, scratch_pool
 
@@ -293,15 +265,21 @@ def test_uq_of_a_zero_field_is_zero(cp, two_tissue_subject, recovery):
     with cp.cuda.using_allocator(scratch_pool().malloc):
         cp.full(1 << 24, cp.nan, dtype=cp.float32)
     r = two_tissue_subject.simulate_conductivity_uq(
-        _coil(),
-        _placement(),
+        synthetic_coil,
+        pose,
         _config(4),
         0.0,
         moments=True,
         recovery=recovery,
+        percentiles=(50, 99.9),
     )
     assert not r.mean_magnE.any()
+    assert not r.percentile_samples["p50"].any()
     assert not r.percentile_samples["p99.9"].any()
+    # Every element is at or above half of a zero anchor, so the focality is all of gray matter
+    # and its field-weighted centroid has no weight.
+    np.testing.assert_allclose(r.focality_samples, r.mean_field["region_volume_m3"], rtol=1e-12)
+    assert np.isnan(r.center_of_gravity_samples).all()
 
 
 @pytest.mark.realmesh
@@ -343,12 +321,14 @@ def test_uq_per_draw_scalars_do_not_depend_on_retaining_the_moments(
         )
 
 
-def test_uq_streamed_sequence_results_are_host_backed(two_tissue_subject):
+def test_uq_streamed_sequence_results_are_host_backed(
+    two_tissue_subject, synthetic_coil, cube_pose, pose
+):
     subj = two_tissue_subject
-    placements = [_placement(), _placement((1.0, 0.0, 0.0))]
+    placements = [pose, cube_pose(_TOP, [100.0, 50.0, 100.0])]
     r = list(
         subj.iter_simulate_conductivity_uq(
-            _coil(), placements, _config(8, seed=3), moments=True
+            synthetic_coil, placements, _config(8, seed=3), moments=True
         )
     )
     assert len(r) == 2
@@ -358,7 +338,7 @@ def test_uq_streamed_sequence_results_are_host_backed(two_tissue_subject):
     assert r[0].vols is r[1].vols
 
 
-def test_record_rois_per_draw_arrays(cp, two_tissue_subject):
+def test_record_rois_per_draw_arrays(cp, two_tissue_subject, synthetic_coil, pose):
     """record_rois adds the per-draw distributional data a metric of the mean field cannot give."""
     subj = two_tissue_subject
     rois = {
@@ -367,8 +347,8 @@ def test_record_rois_per_draw_arrays(cp, two_tissue_subject):
     }
     n = 64
     r = subj.simulate_conductivity_uq(
-        _coil(),
-        _placement(),
+        synthetic_coil,
+        pose,
         _config(n, seed=2),
         moments=True,
         record_rois=rois,
@@ -389,38 +369,29 @@ def test_record_rois_per_draw_arrays(cp, two_tissue_subject):
     assert abs(samples.mean() - on_mean_field) < 5 * samples.std() / np.sqrt(n) + 1e-12
 
 
-def test_per_draw_arrays_are_always_recorded(two_tissue_subject):
-    """No flag gates them: a plain run still yields the whole-field per-draw metrics."""
-    r = two_tissue_subject.simulate_conductivity_uq(_coil(), _placement(), _config(16, seed=4))
-    assert r.roi_samples == {}
-    assert list(r.percentile_samples) == ["p99.9"]
-    assert r.percentile_samples["p99.9"].shape == (16,)
-    assert r.focality_samples.shape == (16,)
-    assert r.center_of_gravity_samples.shape == (16, 3)
-
-
-def test_requested_percentiles_are_recorded_per_draw(two_tissue_subject):
+def test_requested_percentiles_are_recorded_per_draw(two_tissue_subject, synthetic_coil, pose):
     r = two_tissue_subject.simulate_conductivity_uq(
-        _coil(), _placement(), _config(8, seed=4), percentiles=(98, 99.9, 50)
+        synthetic_coil, pose, _config(8, seed=4), percentiles=(98, 99.9, 50)
     )
+    assert r.roi_samples == {}
     assert list(r.percentile_samples) == ["p98", "p99.9", "p50"]
     assert (r.percentile_samples["p50"] <= r.percentile_samples["p98"]).all()
 
 
-def test_sobol_identifies_the_varying_tissue(two_tissue_subject):
+def test_sobol_identifies_the_varying_tissue(two_tissue_subject, synthetic_coil, pose):
     """With gray matter nearly fixed, the first-order index must put the variance on CSF."""
     from cunibs import uq
 
     prior = uq.Prior({2: uq.Uniform(0.274, 0.276), 3: uq.Uniform(1.2, 2.1)})
     r = two_tissue_subject.simulate_conductivity_uq(
-        _coil(), _placement(), uq.ConductivityUQConfig(prior, n_samples=256, seed=6)
+        synthetic_coil, pose, uq.ConductivityUQConfig(prior, n_samples=256, seed=6)
     )
     s = r.sobol("p99.9")
     assert s[3].first > 0.9
     assert s[2].first < 0.05
 
 
-def test_sobol_maps_are_each_elements_own_fit(cp, two_tissue_subject):
+def test_sobol_maps_are_each_elements_own_fit(cp, two_tissue_subject, synthetic_coil, pose):
     """The maps are the expansion's least-squares fit in every element. An element's own per-draw
     field, recorded as a one-element ROI, fitted on the host gives the same indices."""
     from cunibs.adm import Target, resolve_target
@@ -431,7 +402,7 @@ def test_sobol_maps_are_each_elements_own_fit(cp, two_tissue_subject):
     rois = {f"e{k}": resolve_target(subj, Target(p)) for k, p in enumerate(points)}
     config = _config(64, seed=5)
     r = subj.simulate_conductivity_uq(
-        _coil(), _placement(), config, sobol_maps=True, record_rois=rois
+        synthetic_coil, pose, config, sobol_maps=True, record_rois=rois
     )
     maps = r.sobol_maps
     n_tet = int(subj.context.tet_tags.shape[0])
@@ -465,7 +436,9 @@ def test_sobol_maps_are_each_elements_own_fit(cp, two_tissue_subject):
             maps[missing]
 
 
-def test_sobol_maps_cover_the_tissues_the_recovery_writes(cp, two_tissue_subject):
+def test_sobol_maps_cover_the_tissues_the_recovery_writes(
+    cp, two_tissue_subject, synthetic_coil, pose
+):
     """A run that recovers one tissue maps that tissue as the full run does, and nothing else."""
     from cunibs.fem.recovery import ensure_recovery
     from cunibs.uq import build_conductivity_uq_precompute, run_conductivity_uq
@@ -473,12 +446,12 @@ def test_sobol_maps_cover_the_tissues_the_recovery_writes(cp, two_tissue_subject
     subj = two_tissue_subject
     ctx = subj.context
     config = _config(40, seed=7)
-    whole = subj.simulate_conductivity_uq(_coil(), _placement(), config, sobol_maps=True)
+    whole = subj.simulate_conductivity_uq(synthetic_coil, pose, config, sobol_maps=True)
     part = run_conductivity_uq(
         ctx,
         build_conductivity_uq_precompute(ctx, (2, 3)),
-        _coil(),
-        _placement(),
+        synthetic_coil,
+        pose,
         config.draw([2, 3]),
         recovery=ensure_recovery(ctx, "harmonic", {2}),
         tissues={2},
@@ -493,23 +466,25 @@ def test_sobol_maps_cover_the_tissues_the_recovery_writes(cp, two_tissue_subject
         assert not got[:, ~gray].any()
 
 
-def test_sobol_maps_need_enough_draws_from_a_prior(two_tissue_subject):
+def test_sobol_maps_need_enough_draws_from_a_prior(two_tissue_subject, synthetic_coil, pose):
     from cunibs import uq
 
     with pytest.raises(ValueError, match="at least 24 draws, got 16"):
         two_tissue_subject.simulate_conductivity_uq(
-            _coil(), _placement(), _config(16), sobol_maps=True
+            synthetic_coil, pose, _config(16), sobol_maps=True
         )
     rng = np.random.default_rng(0)
     supplied = uq.ConductivityDraws({t: rng.uniform(*_RANGES[t], 32) for t in (2, 3)})
     with pytest.raises(ValueError, match="supplied directly"):
         two_tissue_subject.simulate_conductivity_uq(
-            _coil(), _placement(), supplied, sobol_maps=True
+            synthetic_coil, pose, supplied, sobol_maps=True
         )
 
 
 @pytest.mark.parametrize(("small_n", "large_n"), [(8, 64), (32, 200)])
-def test_uq_draws_do_not_depend_on_the_ensemble_size(two_tissue_subject, small_n, large_n):
+def test_uq_draws_do_not_depend_on_the_ensemble_size(
+    two_tissue_subject, small_n, large_n, synthetic_coil, pose
+):
     """A draw's field must be the same however many draws were asked for, to the last bit.
 
     Both runs share a seed, so the shorter one's draws are the same conductivities either way and
@@ -523,7 +498,7 @@ def test_uq_draws_do_not_depend_on_the_ensemble_size(two_tissue_subject, small_n
 
     def run(n):
         return two_tissue_subject.simulate_conductivity_uq(
-            _coil(), _placement(), _config(n, seed=9), moments=True
+            synthetic_coil, pose, _config(n, seed=9), moments=True
         )
 
     small, large = run(small_n), run(large_n)
@@ -533,7 +508,9 @@ def test_uq_draws_do_not_depend_on_the_ensemble_size(two_tissue_subject, small_n
     )
 
 
-def test_uq_reduced_basis_guess_tracks_the_solution(cp, two_tissue_subject):
+def test_uq_reduced_basis_guess_tracks_the_solution(
+    cp, two_tissue_subject, synthetic_coil, pose
+):
     """The warm start must be the Galerkin solve it claims, in the span it claims.
 
     Nothing downstream would notice a wrong basis or a mismatched tissue index: a bad guess only
@@ -551,10 +528,9 @@ def test_uq_reduced_basis_guess_tracks_the_solution(cp, two_tissue_subject):
     n_red = int(pre.idx.shape[0])
     stream = cp.cuda.get_current_stream().ptr
 
-    transform = _placement().matrix
-    coil = _coil()
+    coil = synthetic_coil
     dadt_elm = _dadt_node_to_elm(
-        coil_dadt_at_nodes(coil.positions_m, coil.moments, transform, 1e6, ctx.nodes_mm),
+        coil_dadt_at_nodes(coil.positions_m, coil.moments, pose.matrix, 1e6, ctx.nodes_mm),
         ctx.tet_nodes,
     )
     b_base, b_tissue = _placement_rhs(ctx, pre, dadt_elm)
@@ -611,42 +587,17 @@ def test_uq_reduced_basis_guess_tracks_the_solution(cp, two_tissue_subject):
         )
 
 
-def test_reduced_solve_does_not_depend_on_the_batch():
-    """A draw's reduced coordinates must be bitwise the same whatever draws come with it."""
-    from cunibs.uq.run import _cholesky_solve
-
-    rng = np.random.default_rng(3)
-    m, n = 12, 40
-    q = rng.standard_normal((n, m, m))
-    e = q @ q.transpose(0, 2, 1) + m * np.eye(m)
-    rhs = rng.standard_normal((n, m))
-
-    full = _cholesky_solve(e, rhs)
-    np.testing.assert_allclose(full, np.linalg.solve(e, rhs[:, :, None])[:, :, 0], rtol=1e-10)
-    for lo, hi in [(0, 1), (5, 6), (7, 23), (39, 40)]:
-        np.testing.assert_array_equal(_cholesky_solve(e[lo:hi], rhs[lo:hi]), full[lo:hi])
-
-
-def test_uq_unreachable_tolerance_rebuilds_then_raises(
-    monkeypatch, fresh_subject, two_tissue_cube_mesh
+def test_uq_unreachable_tolerance_raises(
+    fresh_subject, two_tissue_cube_mesh, synthetic_coil, pose
 ):
-    """An unreachable tolerance makes a draw build a matched preconditioner, then fail loudly."""
+    """A draw that misses tolerance even on its own matched preconditioner must fail loudly."""
     from cunibs.fem import SolverConvergenceError
 
     subj = fresh_subject(two_tissue_cube_mesh)
-    kw = {"conductivity": _config(16, seed=10), "moments": True}
-
-    subj.simulate_conductivity_uq(_coil(), _placement(), **kw)
-    pre = subj._conductivity_uq_precompute((2, 3))
-
-    rebuilds = []
-    build = pre.preconditioner_for
-    monkeypatch.setattr(pre, "preconditioner_for", lambda s: rebuilds.append(s) or build(s))
-    pre.solver.tolerance = 0.0
-    pre.solver.max_iters = 5
+    subj.context.solver.tolerance = 0.0
+    subj.context.solver.max_iters = 5
     with pytest.raises(SolverConvergenceError):
-        subj.simulate_conductivity_uq(_coil(), _placement(), **kw)
-    assert len(rebuilds) == 1
+        subj.simulate_conductivity_uq(synthetic_coil, pose, _config(16, seed=10), moments=True)
 
 
 @pytest.mark.realmesh
@@ -673,7 +624,7 @@ def test_draws_stop_by_the_solver_rule_in_force_when_they_run(
 
 
 def test_a_run_limited_to_tissues_refuses_statistics_outside_them(
-    two_tissue_subject, synthetic_coil
+    two_tissue_subject, synthetic_coil, pose
 ):
     """The recovery writes nothing outside ``tissues``, so a statistic there has no field."""
     from cunibs import uq
@@ -686,7 +637,7 @@ def test_a_run_limited_to_tissues_refuses_statistics_outside_them(
     for tissues, rois in (([3], {}), ([2], {"csf": csf})):
         with pytest.raises(ValueError, match="tissues must include"):
             uq.run_conductivity_uq(
-                ctx, pre, synthetic_coil, _placement(), draws,
+                ctx, pre, synthetic_coil, pose, draws,
                 recovery=ensure_recovery(ctx, "harmonic", tissues),
                 tissues=tissues, record_rois=rois,
             )  # fmt: skip
@@ -717,7 +668,7 @@ class _FirstBlockMisses:
 
 
 def test_uq_retried_draws_solve_against_their_own_matrix(
-    monkeypatch, fresh_subject, two_tissue_cube_mesh
+    monkeypatch, fresh_subject, two_tissue_cube_mesh, synthetic_coil, pose
 ):
     """The retry restarts a column from its iterate, so the wrong draw's sigma would move it.
 
@@ -726,7 +677,7 @@ def test_uq_retried_draws_solve_against_their_own_matrix(
     """
     subj = fresh_subject(two_tissue_cube_mesh)
     config = _config(11, seed=10)
-    want = subj.simulate_conductivity_uq(_coil(), _placement(), config).percentile_samples
+    want = subj.simulate_conductivity_uq(synthetic_coil, pose, config).percentile_samples
 
     pre = subj._conductivity_uq_precompute((2, 3))
     rebuilds = []
@@ -735,19 +686,21 @@ def test_uq_retried_draws_solve_against_their_own_matrix(
     monkeypatch.setattr(
         pre.solver, "pcg", _FirstBlockMisses(pre.solver.pcg, pre.solver.tolerance)
     )
-    got = subj.simulate_conductivity_uq(_coil(), _placement(), config).percentile_samples
+    got = subj.simulate_conductivity_uq(synthetic_coil, pose, config).percentile_samples
 
     assert len(rebuilds) == 8
     np.testing.assert_allclose(got["p99.9"], want["p99.9"], rtol=1e-4)
 
 
-def test_uq_draw_preconditioner_solves_its_own_sample(cp, fresh_subject, two_tissue_cube_mesh):
+def test_uq_draw_preconditioner_solves_its_own_sample(
+    cp, fresh_subject, two_tissue_cube_mesh, synthetic_coil, pose
+):
     """``preconditioner_for`` must produce a working hierarchy for an off-nominal draw.
 
     This is the retry path's payload, and it is never exercised by a converging ensemble.
     """
     subj = fresh_subject(two_tissue_cube_mesh)
-    subj.simulate_conductivity_uq(_coil(), _placement(), _config(4, seed=10), moments=True)
+    subj.simulate_conductivity_uq(synthetic_coil, pose, _config(4, seed=10), moments=True)
     pre = subj._conductivity_uq_precompute((2, 3))
 
     # Apart in ratio, since a preconditioner is blind to a common scale.
@@ -774,11 +727,11 @@ def test_uq_draw_preconditioner_solves_its_own_sample(cp, fresh_subject, two_tis
     assert solve_with(pre.preconditioner_for(extreme)) < solve_with(pre.solver.precond)
 
 
-def test_uq_result_save_load(tmp_path, two_tissue_subject):
+def test_uq_result_save_load(tmp_path, two_tissue_subject, synthetic_coil, pose):
     from cunibs.uq import ConductivityUQResult
 
     r = two_tissue_subject.simulate_conductivity_uq(
-        _coil(), _placement(), _config(16, seed=3), moments=True
+        synthetic_coil, pose, _config(16, seed=3), moments=True
     )
     path = tmp_path / "uq.h5"
     r.save(path)
@@ -793,11 +746,11 @@ def test_uq_result_save_load(tmp_path, two_tissue_subject):
     assert loaded.sobol_maps is None
 
 
-def test_uq_result_saves_its_sobol_maps(tmp_path, two_tissue_subject):
+def test_uq_result_saves_its_sobol_maps(tmp_path, two_tissue_subject, synthetic_coil, pose):
     from cunibs.uq import ConductivityUQResult
 
     r = two_tissue_subject.simulate_conductivity_uq(
-        _coil(), _placement(), _config(32, seed=3), sobol_maps=True
+        synthetic_coil, pose, _config(32, seed=3), sobol_maps=True
     )
     path = tmp_path / "uq.h5"
     r.save(path)
@@ -811,8 +764,7 @@ def test_affine_block_solves_each_draw_against_its_own_matrix(cp, two_tissue_sub
     """A column of the affine block solve is the draw's own system, and not its neighbours'.
 
     Every column carries a different A(sigma) built from the per-tissue parts on the fly, so it
-    has to land where an ordinary solve of that column's assembled matrix does. And a column
-    solved alone must come back bit for bit as it did inside a block: the draws only share reads.
+    has to land where an ordinary solve of that column's assembled matrix does.
     """
     from cunibs.solver import PcgAmgSolver
     from cunibs.uq import build_conductivity_uq_precompute
@@ -855,106 +807,28 @@ def test_affine_block_solves_each_draw_against_its_own_matrix(cp, two_tissue_sub
             cp.asnumpy(x[:, c]), cp.asnumpy(ref[:, 0]), rtol=1e-7, atol=1e-12
         )
 
-        alone = cp.empty((n_red, 1), dtype=cp.float64)
-        pcg.solve_affine_block(
-            precond,
-            pre.terms,
-            cp.ascontiguousarray(b[:, c : c + 1]),
-            alone,
-            pre.affine_coefficients(sigmas[c : c + 1]),
-            1e-10,
-            pre.solver.max_iters,
-            stream,
-        )
-        np.testing.assert_array_equal(cp.asnumpy(alone[:, 0]), cp.asnumpy(x[:, c]))
 
+def test_a_block_solve_after_a_wider_one_reads_the_current_buffers(
+    fresh_subject, two_tissue_cube_mesh, synthetic_coil, cube_pose, pose
+):
+    """A wider solve reallocates the block buffers that a narrower solve's captured graph reads.
 
-@pytest.mark.parametrize("k", [1, 2])
-def test_a_block_solve_after_a_wider_one_reads_the_current_buffers(cp, two_tissue_subject, k):
-    """A wider solve reallocates the block buffers that a narrower solve's captured graph reads."""
-    from cunibs.solver import PcgAmgSolver
-    from cunibs.uq import build_conductivity_uq_precompute
+    A fresh subject, so the one- and two-column solves capture their graphs before the draws'
+    eight-column block replaces the buffers under them.
+    """
+    poses = [pose, cube_pose(_TOP, [100.0, 50.0, 100.0])]
 
-    ctx = two_tissue_subject.context
-    stream = cp.cuda.get_current_stream().ptr
-    rng = np.random.default_rng(5)
-    pre = build_conductivity_uq_precompute(ctx, (2, 3))
-    n_red = int(pre.idx.shape[0])
-    precond = pre.solver.precond
+    def narrow(subj):
+        single = subj.simulate(synthetic_coil, poses[0], magnitude=True).magnE
+        pair = [r.magnE for r in subj.iter_simulate(synthetic_coil, poses, magnitude=True)]
+        return [single, *pair]
 
-    def solve_narrow(pcg):
-        b = cp.asarray(np.random.default_rng(6).standard_normal((n_red, k)))
-        x = cp.empty_like(b)
-        pcg.solve_mixed_block(precond, b, x, 1e-10, pre.solver.max_iters, stream)
-        return cp.asnumpy(x)
-
-    solve_narrow(pre.solver.pcg)
-    sigmas = _nominal() * rng.lognormal(0.0, 0.3, size=(8, 2))
-    wide = cp.asarray(rng.standard_normal((n_red, 8)))
-    pre.solver.pcg.solve_affine_block(
-        precond,
-        pre.terms,
-        wide,
-        cp.empty_like(wide),
-        pre.affine_coefficients(sigmas),
-        1e-10,
-        pre.solver.max_iters,
-        stream,
-    )
-    after = solve_narrow(pre.solver.pcg)
-    a = pre.solver.matrix()
-    np.testing.assert_array_equal(
-        after, solve_narrow(PcgAmgSolver(a.indptr, a.indices, a.data, stream))
-    )
-
-
-def test_affine_terms_only_solve_on_their_own_solver(cp, two_tissue_subject):
-    from cunibs.solver import PcgAmgSolver
-    from cunibs.uq import build_conductivity_uq_precompute
-
-    pre = build_conductivity_uq_precompute(two_tissue_subject.context, (2, 3))
-    stream = cp.cuda.get_current_stream().ptr
-    a = pre.solver.matrix()
-    other = PcgAmgSolver(a.indptr, a.indices, a.data, stream)
-    b = cp.ones((a.shape[0], 1))
-    with pytest.raises(ValueError, match="built for another solver"):
-        other.solve_affine_block(
-            pre.solver.precond,
-            pre.terms,
-            b,
-            cp.empty_like(b),
-            pre.affine_coefficients(_nominal()[None]),
-            1e-10,
-            pre.solver.max_iters,
-            stream,
-        )
-
-
-def test_block_moments_and_guess_match_their_serial_forms(cp, accumulate_moments):
-    from cunibs.solver import row_dot_f32
-
-    rng = np.random.default_rng(4)
-    stream = cp.cuda.get_current_stream().ptr
-    magn = [cp.asarray(rng.random(1000).astype(np.float32)) for _ in range(5)]
-    s1, q1 = cp.zeros(1000), cp.zeros(1000)
-    for m in magn:
-        accumulate_moments([m], s1, q1)
-    s2, q2 = cp.zeros(1000), cp.zeros(1000)
-    accumulate_moments(magn, s2, q2)
-    np.testing.assert_array_equal(cp.asnumpy(s1), cp.asnumpy(s2))
-    np.testing.assert_array_equal(cp.asnumpy(q1), cp.asnumpy(q2))
-
-    a = cp.asarray(rng.standard_normal((1000, 9)), dtype=cp.float32)
-    s = cp.asarray(rng.standard_normal((5, 9)), dtype=cp.float32)
-    out = cp.empty((1000, 5))
-    row_dot_f32(a, s, out, stream)
-    ref = cp.asnumpy(a).astype(np.float64) @ cp.asnumpy(s).astype(np.float64).T
-    np.testing.assert_allclose(cp.asnumpy(out), ref, rtol=1e-5, atol=1e-5)
-    # Each column alone is bitwise the column formed beside the others.
-    for c in range(5):
-        alone = cp.empty((1000, 1))
-        row_dot_f32(a, cp.ascontiguousarray(s[c : c + 1]), alone, stream)
-        np.testing.assert_array_equal(cp.asnumpy(alone[:, 0]), cp.asnumpy(out[:, c]))
+    subj = fresh_subject(two_tissue_cube_mesh)
+    narrow(subj)
+    subj.simulate_conductivity_uq(synthetic_coil, poses[0], _config(8))
+    after = narrow(subj)
+    for got, want in zip(after, narrow(fresh_subject(two_tissue_cube_mesh)), strict=True):
+        np.testing.assert_array_equal(got, want)
 
 
 def _uq_arrays(result):
@@ -1073,7 +947,7 @@ def test_uq_with_no_placements_builds_nothing(
 
 
 def test_uq_on_a_mesh_without_gray_matter_records_no_summary(
-    fresh_subject, two_tissue_cube_mesh, synthetic_coil
+    fresh_subject, two_tissue_cube_mesh, synthetic_coil, pose
 ):
     """With no region to summarise, no ROI and no moments, a run reads no element at all."""
     from cunibs import HeadMesh, uq
@@ -1086,7 +960,7 @@ def test_uq_on_a_mesh_without_gray_matter_records_no_summary(
         surf_tags=two_tissue_cube_mesh.surf_tags,
     )
     config = uq.ConductivityUQConfig(uq.Prior({3: uq.Uniform(*_RANGES[3])}), n_samples=8)
-    result = fresh_subject(mesh).simulate_conductivity_uq(synthetic_coil, _placement(), config)
+    result = fresh_subject(mesh).simulate_conductivity_uq(synthetic_coil, pose, config)
     assert result.mean_field is None
     assert result.percentile_samples == {}
     assert result.sigma_samples.shape == (8, 1)

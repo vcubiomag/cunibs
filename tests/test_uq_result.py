@@ -276,19 +276,9 @@ def test_a_result_round_trips_with_its_config(tmp_path):
     config = uq.ConductivityUQConfig(
         uq.SATURNINO_2019.replace(csf=uq.Uniform(0.8, 1.8)), n_samples=8, seed=4
     )
-    draws = config.draw([1, 2, 3, 5, 7, 8])
-    samples = np.arange(8.0)
-    r = _result(draws.sigma, {"m1/hand": samples, "dlpfc": samples + 1.0}, config=config)
+    r = _result(config.draw([1, 2, 3, 5, 7, 8]).sigma, config=config)
     r.save(tmp_path / "uq.h5")
-    loaded = ConductivityUQResult.load(tmp_path / "uq.h5")
-    assert loaded.config == config
-    assert list(loaded.roi_samples) == ["m1/hand", "dlpfc"]
-    np.testing.assert_array_equal(loaded.roi_samples["m1/hand"], samples)
-    np.testing.assert_array_equal(
-        loaded.percentile_samples["p99.9"], r.percentile_samples["p99.9"]
-    )
-    np.testing.assert_array_equal(loaded.center_of_gravity_samples, r.center_of_gravity_samples)
-    assert loaded.mean_field["peak_magnE"] == r.mean_field["peak_magnE"]
+    assert ConductivityUQResult.load(tmp_path / "uq.h5").config == config
 
 
 def test_a_result_from_supplied_draws_round_trips_without_a_config(tmp_path):

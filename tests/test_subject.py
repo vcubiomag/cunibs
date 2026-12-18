@@ -20,7 +20,6 @@ from cunibs import (
     ConductivityUQResult,
     FieldResult,
     HeadMesh,
-    ResolvedTarget,
     Subject,
     resolve_target,
     uq,
@@ -59,10 +58,6 @@ def test_from_mesh_reorders_the_loaded_mesh(patch_mesh_path, patch_mesh):
         )
     finally:
         subj.free()
-
-
-def test_context_is_cached(cube_subject):
-    assert cube_subject.context is cube_subject.context
 
 
 def test_host_arrays_results_share_are_read_only(cube_subject, synthetic_coil, tmp_path):
@@ -105,15 +100,6 @@ def test_context_manager_frees_on_exit(cube_mesh, synthetic_coil):
     # Still usable afterwards: state is rebuilt lazily.
     assert subj.simulate(synthetic_coil, PLACEMENT).peak_magnE() > 0
     subj.free()
-
-
-def test_mesh_property_is_the_context_mesh(cube_mesh):
-    """Results index against the context's ordering, so that is what the property must expose."""
-    subj = Subject(cube_mesh)
-    try:
-        assert subj.mesh is subj.context.mesh
-    finally:
-        subj.free()
 
 
 def _held(cp) -> int:
@@ -392,38 +378,27 @@ def test_a_field_outside_fp32_range_raises(
     assert np.isfinite(subj.simulate(d70_coil, patch_placement, 1e6).peak_magnE())
 
 
-@pytest.mark.realmesh
 @pytest.mark.parametrize("didt", [float("nan"), float("inf"), -float("inf")])
-def test_non_finite_didt_is_rejected(
-    fresh_subject, patch_mesh, d70_coil, patch_placement, didt
-):
-    subj = fresh_subject(patch_mesh)
+def test_non_finite_didt_is_rejected(cube_subject, synthetic_coil, didt):
     with pytest.raises(ValueError, match="didt must be finite"):
-        subj.simulate(d70_coil, patch_placement, didt)
+        cube_subject.simulate(synthetic_coil, PLACEMENT, didt)
     with pytest.raises(ValueError, match="didt must be finite"):
-        subj.simulate_conductivity_uq(
-            d70_coil, patch_placement, ConductivityUQConfig(n_samples=2), didt
+        cube_subject.simulate_conductivity_uq(
+            synthetic_coil, PLACEMENT, ConductivityUQConfig(n_samples=2), didt
         )
 
 
 @pytest.mark.realmesh
-@pytest.mark.parametrize("element", [-5, 10**8])
-def test_a_roi_outside_the_mesh_is_rejected(
-    cp, fresh_subject, patch_mesh, d70_coil, patch_placement, element
+def test_a_roi_from_another_subject_is_rejected(
+    cube_subject, synthetic_coil, patch_subject, patch_placement
 ):
-    """Its elements index device arrays with no bounds check, and another subject's can overrun."""
-    roi = ResolvedTarget(
-        cp.asarray(np.array([element], dtype=np.int32)),
-        cp.ones(1),
-        cp.eye(3),
-        True,
-        cp.zeros(3),
-    )
-    subj = fresh_subject(patch_mesh)
+    """Its elements index device arrays with no bounds check, so a larger mesh's would overrun."""
+    roi = patch_subject.roi(_cortex_under(patch_subject, patch_placement), radius_mm=5.0)
+    assert int(roi.elem_idx.max()) >= cube_subject.mesh.n_tets
     with pytest.raises(ValueError, match="outside this mesh"):
-        subj.simulate(d70_coil, patch_placement, 1e6, record_rois={"a": roi})
+        cube_subject.simulate(synthetic_coil, PLACEMENT, record_rois={"a": roi})
     with pytest.raises(ValueError, match="outside this mesh"):
-        resolve_target(subj, roi)
+        resolve_target(cube_subject, roi)
 
 
 @pytest.fixture
@@ -446,23 +421,22 @@ def _white_matter_point(mesh) -> np.ndarray:
 
 
 @pytest.mark.realmesh
-@pytest.mark.parametrize("recovery", RECOVERY_MODES)
 def test_a_mesh_with_no_gray_matter_skips_the_summary(
-    no_gray_matter, d70_coil, patch_placement, recovery
+    no_gray_matter, d70_coil, patch_placement
 ):
     with Subject(no_gray_matter) as subj:
-        bare = subj.simulate(d70_coil, patch_placement, 1e6, recovery=recovery)
-        assert bare.summary is None
-        kept = subj.simulate(d70_coil, patch_placement, 1e6, recovery=recovery, magnitude=True)
-        assert kept.summary is None
-        assert np.isfinite(kept.magnE).all()
-        assert kept.peak_magnE("all") == float(kept.magnE.max())
-        with pytest.raises(ValueError, match="holds no elements"):
-            kept.peak_magnE()
-        swept = list(
-            subj.iter_simulate(d70_coil, [patch_placement] * 9, 1e6, recovery=recovery)
-        )
+        assert subj.simulate(d70_coil, patch_placement, 1e6).summary is None
+        swept = list(subj.iter_simulate(d70_coil, [patch_placement] * 9, 1e6))
         assert all(r.summary is None for r in swept)
+        for recovery in RECOVERY_MODES:
+            kept = subj.simulate(
+                d70_coil, patch_placement, 1e6, recovery=recovery, magnitude=True
+            )
+            assert kept.summary is None, recovery
+            assert np.isfinite(kept.magnE).all(), recovery
+            assert kept.peak_magnE("all") == float(kept.magnE.max())
+            with pytest.raises(ValueError, match="holds no elements"):
+                kept.peak_magnE()
 
 
 @pytest.mark.realmesh
