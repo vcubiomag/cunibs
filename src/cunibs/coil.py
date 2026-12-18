@@ -52,6 +52,8 @@ class Coil:
                 f"Coil positions and moments must both be (n, 3), got {positions.shape} and "
                 f"{moments.shape}."
             )
+        if positions.shape[0] == 0:
+            raise ValueError("A coil needs at least one dipole.")
         if not (np.isfinite(positions).all() and np.isfinite(moments).all()):
             raise ValueError("Coil positions and moments must be finite.")
         casing = None
@@ -169,8 +171,11 @@ def _read_ccd(ccd_file: Path) -> tuple[npt.NDArray[np.float64], dict[str, str | 
         meta_line = f.readline().strip().lstrip("#").strip()
         second = f.readline().strip()
         declared = None if second.startswith("#") else int(second)
-        data = np.loadtxt(f, dtype=np.float64, ndmin=2)
-    if data.size and data.shape[1] != 6:
+        rows = [line for line in f if line.strip()]
+    if not rows:
+        raise ValueError(f"{ccd_file}: holds no dipoles; a coil needs at least one dipole")
+    data = np.loadtxt(rows, dtype=np.float64, ndmin=2)
+    if data.shape[1] != 6:
         raise ValueError(f"{ccd_file}: expected 6 columns per dipole, found {data.shape[1]}")
     if declared is not None and data.shape[0] != declared:
         raise ValueError(f"{ccd_file}: header says {declared} dipoles, found {data.shape[0]}")

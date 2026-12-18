@@ -193,6 +193,15 @@ def test_coil_rejects_dipoles_that_are_not_paired_three_vectors(positions, momen
         Coil(positions, moments)
 
 
+def test_coil_rejects_a_coil_with_no_dipoles(tmp_path):
+    with pytest.raises(ValueError, match="at least one dipole"):
+        Coil(np.empty((0, 3)), np.empty((0, 3)))
+    ccd = tmp_path / "empty.ccd"
+    ccd.write_text("# dIdtmax=100.0\n0\n")
+    with pytest.raises(ValueError, match="at least one dipole"):
+        Coil.load(ccd)
+
+
 def test_coil_keeps_its_own_read_only_arrays():
     """The device arrays cached per coil would not follow an edit of the host ones."""
     positions, moments = np.zeros((2, 3)), np.ones((2, 3))
