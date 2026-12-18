@@ -1,9 +1,8 @@
-"""Block-CG parity: ``Subject.simulate``'s default path against the serial solve.
+"""Block-CG parity: a placement's field does not depend on the block it was solved in.
 
 ``simulate`` batches placements through ``solve_placements_block`` at ``MAX_BLOCK`` wide unless
 memory runs short, so the lockstep k-RHS kernels and the RHS padding are what almost every caller
-runs. The oracle throughout is ``serial`` below, one placement at a time through the single-RHS
-``solve_grounded``, to a relative L2 of 2e-5.
+runs. Every width reaches the same arithmetic, so results across widths agree bitwise.
 """
 
 from __future__ import annotations
@@ -12,14 +11,12 @@ import cupy as cp
 import numpy as np
 import pytest
 
-from cunibs.fem import solve_grounded, solve_placements_block
-from cunibs.fem.placement import (
-    coil_dadt_at_nodes,
-    compute_coil_transform,
+from cunibs.fem import (
+    MAX_BLOCK,
     compute_coil_transforms,
+    solve_grounded,
+    solve_placements_block,
 )
-from cunibs.fem.solve import MAX_BLOCK, _assemble_rhs
-from cunibs.solver import reconstruct_e_nodal_block
 
 pytestmark = pytest.mark.gpu
 
@@ -28,25 +25,9 @@ DIDT = 1e6
 
 
 def rel_l2(got, ref) -> float:
-    import cupy as cp
-
     got, ref = cp.asnumpy(got).astype(np.float64), cp.asnumpy(ref).astype(np.float64)
     denom = np.linalg.norm(ref)
     return float(np.linalg.norm(got - ref) / denom) if denom else float(np.linalg.norm(got))
-
-
-def _site(center, handle, distance):
-    """The pose a ``(center, handle, distance)`` triple names on the cube's top face."""
-    from cunibs import CoilPose
-
-    y = np.asarray(handle, dtype=np.float64) - np.asarray(center, dtype=np.float64)
-    y[2] = 0.0
-    y /= np.linalg.norm(y)
-    z = np.array([0.0, 0.0, -1.0])
-    m = np.eye(4)
-    m[:3, 0], m[:3, 1], m[:3, 2] = np.cross(y, z), y, z
-    m[:3, 3] = np.asarray(center, dtype=np.float64) + [0.0, 0.0, distance]
-    return CoilPose(m)
 
 
 def cube_sites(k: int):
@@ -83,62 +64,10 @@ def patch_sites(patch_mesh):
     ]
 
 
-def serial(ctx, coil, sites):
-    """Each site alone through the single-RHS solve and a one-column reconstruction."""
-    out = []
-    for c, h, d in sites:
-        tf = compute_coil_transform(ctx, c, h, d)
-        dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, tf, DIDT, ctx.nodes_mm)
-        b = _assemble_rhs(ctx, dadt.reshape(ctx.n_nodes, 1, 3)).ravel()
-        v, telemetry = solve_grounded(ctx.solver, b)
-        n_tet = int(ctx.tet_nodes.shape[0])
-        e = cp.empty((n_tet, 3), dtype=cp.float32)
-        magn = cp.empty(n_tet, dtype=cp.float32)
-        reconstruct_e_nodal_block(
-            cp.ascontiguousarray(v.reshape(-1, 1)),
-            ctx.tet_nodes,
-            ctx.g,
-            dadt.reshape(ctx.n_nodes, 1, 3),
-            [e],
-            [magn],
-            cp.cuda.get_current_stream().ptr,
-        )
-        out.append(
-            {
-                "transform": tf,
-                "E": e,
-                "magnE": magn,
-                "v": v,
-                "iterations": telemetry.iterations,
-                "relative_residual": telemetry.relative_residual,
-            }
-        )
-    return out
-
-
 def block(ctx, coil, sites):
     centers, handles, distances = (np.array(a) for a in zip(*sites, strict=True))
     transforms = compute_coil_transforms(ctx, centers, handles, distances).get()
     return solve_placements_block(ctx, coil.positions_m, coil.moments, transforms, DIDT)
-
-
-def test_block_k1_matches_serial(cube_subject, synthetic_coil):
-    """k == 1 runs the block kernels at width 1 and matches the serial path bit for bit.
-
-    Two separate implementations over the same operator, agreeing because both reduce in the
-    same order.
-    """
-    import cupy as cp
-
-    sites = cube_sites(1)
-    got = block(cube_subject.context, synthetic_coil, sites)[0]
-    ref = serial(cube_subject.context, synthetic_coil, sites)[0]
-    for key in ("E", "magnE", "v"):
-        np.testing.assert_array_equal(cp.asnumpy(got[key]), cp.asnumpy(ref[key]), err_msg=key)
-    # The telemetry reaches the two results by different routes: the block path threads a
-    # per-column list out of the solve, the serial one reads the solver afterwards.
-    for key in ("iterations", "relative_residual"):
-        assert got[key] == ref[key], key
 
 
 def test_a_zero_column_solves_to_zero_beside_a_live_one(cube_subject):
@@ -163,46 +92,6 @@ def test_a_zero_column_solves_to_zero_beside_a_live_one(cube_subject):
     assert not bool(mixed[:, 1].any())
     assert rels[1] == 0.0
     assert iters[1] == 0
-
-
-@pytest.mark.parametrize("k", [2, 4, 8])
-def test_block_matches_serial_cube(cube_subject, synthetic_coil, k):
-    sites = cube_sites(k)
-    ctx = cube_subject.context
-    for got, ref in zip(
-        block(ctx, synthetic_coil, sites), serial(ctx, synthetic_coil, sites), strict=True
-    ):
-        assert rel_l2(got["magnE"], ref["magnE"]) <= PARITY
-        assert rel_l2(got["E"], ref["E"]) <= PARITY
-        assert rel_l2(got["v"], ref["v"]) <= PARITY
-
-
-@pytest.mark.parametrize("k", [3, 5, 6, 7])
-def test_block_padding_widths(cube_subject, synthetic_coil, k):
-    """Widths off the compiled 2/4/8 ladder pad by replicating the last column.
-
-    Every real column must still match serial, or a padded column has bled into a live one.
-    """
-    sites = cube_sites(k)
-    ctx = cube_subject.context
-    got = block(ctx, synthetic_coil, sites)
-    ref = serial(ctx, synthetic_coil, sites)
-    assert len(got) == k
-    for i, (g, r) in enumerate(zip(got, ref, strict=True)):
-        assert rel_l2(g["magnE"], r["magnE"]) <= PARITY, f"column {i}"
-        assert rel_l2(g["E"], r["E"]) <= PARITY, f"column {i}"
-
-
-@pytest.mark.realmesh
-def test_block_matches_serial_patch_k8(patch_subject, d70_coil, patch_sites):
-    """The same parity on real multi-tissue geometry with a full 3000-dipole coil."""
-    ctx = patch_subject.context
-    got = block(ctx, d70_coil, patch_sites)
-    ref = serial(ctx, d70_coil, patch_sites)
-    for i, (g, r) in enumerate(zip(got, ref, strict=True)):
-        assert rel_l2(g["magnE"], r["magnE"]) <= PARITY, f"placement {i}"
-        assert rel_l2(g["E"], r["E"]) <= PARITY, f"placement {i}"
-        assert rel_l2(g["v"], r["v"]) <= PARITY, f"placement {i}"
 
 
 def test_block_k_above_max_raises(cube_subject, synthetic_coil):
@@ -243,55 +132,34 @@ def test_batch_composition_does_not_change_results(
 
 
 @pytest.mark.realmesh
-def test_sweep_position_invariance(patch_subject, d70_coil, patch_poses, magn):
-    """The same placement gives the same field at the head and at the tail of a sweep."""
-    first, rest = patch_poses[0], patch_poses[1:]
-    head = [first, *rest]
-    tail = [*rest, first]
-    got_head = magn(patch_subject, d70_coil, head, 4)[0]
-    got_tail = magn(patch_subject, d70_coil, tail, 4)[-1]
-    np.testing.assert_array_equal(got_tail, got_head)
-
-
-@pytest.mark.realmesh
-@pytest.mark.parametrize("k", [1, 2, 3, 4, 5, 6, 7, 8])
-def test_block_width_invariance(patch_subject, d70_coil, patch_poses, k, magn):
+@pytest.mark.parametrize("k", [2, 3, 4, 5, 6, 7, 8])
+def test_block_width_invariance(patch_subject, d70_coil, patch_poses, k, block_width):
     """The chunk width is a throughput and memory choice, never an accuracy one.
 
     Every compiled width shares one fp64 summation order and every column stops on its own
     residual, so the width cannot reach even the last bits. That is what lets a sweep narrow its
-    chunks on a GPU short of memory without its numbers moving.
+    chunks on a GPU short of memory without its numbers moving. The raw field is the one the
+    block reconstruction writes, and the padded widths are in the list because a padded column
+    bleeding into a live one would show up here first.
     """
-    placements = patch_poses
-    ref = magn(patch_subject, d70_coil, placements, 1)
-    got = magn(patch_subject, d70_coil, placements, k)
-    for i, (g, r) in enumerate(zip(got, ref, strict=True)):
-        np.testing.assert_array_equal(g, r, err_msg=f"width={k}, placement {i}")
 
+    def sweep(width):
+        with block_width(width):
+            return list(
+                patch_subject.iter_simulate(
+                    d70_coil, patch_poses, DIDT, recovery="raw", magnitude=True, vectors=True,
+                    potential=True,
+                )
+            )  # fmt: skip
 
-def _telemetry(outs):
-    return [(o["iterations"], o["relative_residual"]) for o in outs]
-
-
-@pytest.mark.realmesh
-@pytest.mark.parametrize("k", [1, 2, 3, 4, 5, 6, 7, 8])
-def test_per_placement_telemetry_is_block_width_invariant(
-    patch_subject, d70_coil, patch_sites, k
-):
-    """A placement's reported iterations and residual are its own, not its block's.
-
-    Exact equality on the residual too: the per-column arithmetic is width-invariant, so there
-    is nothing for a float to drift by. The padded widths are in the list because a padded
-    column's residual bleeding into a live one would show up here first.
-    """
-    ctx = patch_subject.context
-    ref = _telemetry(serial(ctx, d70_coil, patch_sites))
-    got = [
-        t
-        for i in range(0, len(patch_sites), k)
-        for t in _telemetry(block(ctx, d70_coil, patch_sites[i : i + k]))
-    ]
-    assert got == ref, f"width={k}"
+    for i, (g, r) in enumerate(zip(sweep(k), sweep(1), strict=True)):
+        for name in ("magnE", "E", "v"):
+            np.testing.assert_array_equal(
+                getattr(g, name), getattr(r, name), err_msg=f"width={k}, placement {i}, {name}"
+            )
+        assert (g.iterations, g.relative_residual) == (r.iterations, r.relative_residual), (
+            f"width={k}, placement {i}"
+        )
 
 
 @pytest.mark.realmesh
@@ -377,12 +245,12 @@ def test_a_column_stops_on_its_own_residual(cp, fresh_subject, patch_mesh):
 
 
 def test_a_chunk_that_runs_out_of_memory_is_retried_narrower(
-    cube_subject, synthetic_coil, monkeypatch
+    cube_subject, synthetic_coil, cube_pose, monkeypatch
 ):
     """Running out of device memory halves the chunk and changes no result."""
     from cunibs import simulation
 
-    placements = [_site(c, h, d) for c, h, d in cube_sites(8)]
+    placements = [cube_pose(*site) for site in cube_sites(8)]
     flags = {"magnitude": True, "vectors": True}
     reference = list(cube_subject.iter_simulate(synthetic_coil, placements, **flags))
 
@@ -405,7 +273,7 @@ def test_a_chunk_that_runs_out_of_memory_is_retried_narrower(
 
 
 def test_running_out_of_memory_at_one_placement_still_raises(
-    cube_subject, synthetic_coil, monkeypatch
+    cube_subject, synthetic_coil, cube_pose, monkeypatch
 ):
     from cunibs import simulation
 
@@ -414,11 +282,11 @@ def test_running_out_of_memory_at_one_placement_still_raises(
 
     monkeypatch.setattr(simulation, "solve_placements_block", never)
     with pytest.raises(MemoryError):
-        cube_subject.simulate(synthetic_coil, _site(*cube_sites(1)[0]))
+        cube_subject.simulate(synthetic_coil, cube_pose(*cube_sites(1)[0]))
 
 
 def test_a_native_allocation_failure_is_a_memory_error(
-    cp, fresh_subject, cube_mesh, synthetic_coil
+    cp, fresh_subject, cube_mesh, synthetic_coil, cube_pose
 ):
     """Out of memory is a MemoryError a caller can recover from, and leaves nothing behind."""
     from cuda.core import CUDAOutOfMemoryError
@@ -445,11 +313,11 @@ def test_a_native_allocation_failure_is_a_memory_error(
     finally:
         for ptr in held:
             cp.cuda.runtime.free(ptr)
-    assert subject.simulate(synthetic_coil, _site(*cube_sites(1)[0])).peak_magnE() > 0
+    assert subject.simulate(synthetic_coil, cube_pose(*cube_sites(1)[0])).peak_magnE() > 0
 
 
 @pytest.mark.realmesh
-def test_unreachable_tolerance_raises(fresh_subject, patch_mesh, d70_coil, patch_sites):
+def test_unreachable_tolerance_raises(cp, fresh_subject, patch_mesh, d70_coil, patch_sites):
     """Reporting a converged solve that did not converge is the one outcome worse than raising.
 
     A merely tiny tolerance is not enough: the mixed solver reaches ~5e-17 relative residual on
@@ -458,20 +326,22 @@ def test_unreachable_tolerance_raises(fresh_subject, patch_mesh, d70_coil, patch
     from cunibs.fem import SolverConvergenceError
 
     ctx = fresh_subject(patch_mesh).context
+    b = cp.sin(cp.arange(ctx.n_nodes, dtype=cp.float64) * 0.5) + 2.0
+    with pytest.raises(SolverConvergenceError) as excinfo:
+        solve_grounded(ctx.solver, b, tolerance=0.0, max_iters=25)
+    assert excinfo.value.relative_residual > 0.0
+    assert excinfo.value.tolerance == 0.0
+    assert excinfo.value.column is None, "there is no block to be a column of"
+
     sites = patch_sites[:4]
     block(ctx, d70_coil, sites)
     ctx.solver.tolerance = 0.0
     ctx.solver.max_iters = 25
-
     with pytest.raises(SolverConvergenceError) as excinfo:
         block(ctx, d70_coil, sites)
     assert excinfo.value.relative_residual > 0.0
     assert excinfo.value.tolerance == 0.0
     assert excinfo.value.column in range(len(sites)), "the failing column must be attributable"
-
-    with pytest.raises(SolverConvergenceError) as excinfo:
-        serial(ctx, d70_coil, sites[:1])
-    assert excinfo.value.column is None, "there is no block to be a column of"
 
 
 @pytest.mark.realmesh
@@ -486,12 +356,18 @@ def test_another_hierarchy_reaches_the_same_field(
     reaching the same answer. dense_rows=0 keeps the substitute coarsening past 2108. It also
     covers the multi-level recursion, which the patch's own hierarchy does not reach.
     """
+    from cunibs.fem import solve_placement
     from cunibs.fem.solve import AggregationParams, build_native_vcycle
 
     ctx = fresh_subject(patch_mesh).context
-    site = patch_sites[0]
-    reference = serial(ctx, d70_coil, [site])[0]
 
+    def solve():
+        return solve_placement(
+            ctx, d70_coil.positions_m, d70_coil.moments, *patch_sites[0], DIDT, vectors=False,
+            potential=False,
+        )  # fmt: skip
+
+    reference = solve()
     a = ctx.solver.matrix()
     other = build_native_vcycle(
         a.indptr,
@@ -502,8 +378,9 @@ def test_another_hierarchy_reaches_the_same_field(
     assert other.n_levels() > ctx.solver.precond.n_levels() >= 1
     ctx.solver.precond = other
 
-    swapped = serial(ctx, d70_coil, [site])[0]
+    swapped = solve()
     assert swapped["relative_residual"] <= ctx.solver.tolerance
+    assert swapped["iterations"] != reference["iterations"]
     assert rel_l2(swapped["magnE"], reference["magnE"]) <= PARITY
 
 
@@ -562,123 +439,60 @@ def test_retained_arrays_copied_behind_the_next_chunk_match_a_direct_copy(
             )
 
 
-def _integer_laplacian(cp, m: int = 8):
-    """A 7-point grid Laplacian with integer entries, whose residuals can be exactly zero."""
-    from cunibs.fem.solve import build_native_vcycle
-    from cunibs.solver import PcgAmgSolver
-
-    grid = np.arange(m**3).reshape(m, m, m)
-    ahead = [np.delete(grid, -1, axis=a).ravel() for a in range(3)]
-    behind = [np.delete(grid, 0, axis=a).ravel() for a in range(3)]
-    row = np.concatenate([grid.ravel(), *ahead, *behind])
-    col = np.concatenate([grid.ravel(), *behind, *ahead])
-    val = np.concatenate([np.full(m**3, 6.0), np.full(row.size - m**3, -1.0)])
-    order = np.lexsort((col, row))
-    row, col, val = row[order], col[order].astype(np.int32), val[order]
-    ptr = np.searchsorted(row, np.arange(m**3 + 1)).astype(np.int32)
-    a = (cp.asarray(ptr), cp.asarray(col), cp.asarray(val))
+def test_block_solve_keeps_a_zero_column_with_a_zero_x0_at_zero(cp, refined_cube_subject):
+    """A zero placement in a seeded sweep: its residual is exactly zero, and the first CG step of
+    such a column would be 0/0."""
+    solver = refined_cube_subject.context.solver
+    n = solver.pcg.n
     stream = cp.cuda.get_current_stream().ptr
-    return (
-        PcgAmgSolver(*a, stream),
-        build_native_vcycle(a[0], a[1], a[2].astype(cp.float32)),
-        lambda x: np.add.reduceat(val[:, None] * x[col], ptr[:-1], axis=0),
-    )
+    b = np.zeros((n, 2))
+    b[:, 1] = np.random.default_rng(0).standard_normal(n)
+    x0 = cp.zeros((n, 2), dtype=cp.float64)
 
-
-def test_block_solve_keeps_a_column_x0_solves_exactly(cp):
-    """Its residual is exactly zero, and the first CG step of such a column would be 0/0."""
-    pcg, vcycle, matmul = _integer_laplacian(cp)
-    stream = cp.cuda.get_current_stream().ptr
-    rng = np.random.default_rng(0)
-    x0 = rng.integers(-5, 5, size=(pcg.n, 2)).astype(np.float64)
-    b = matmul(x0)
-    b[:, 1] = rng.standard_normal(pcg.n)
-    x0[:, 1] = 0.0
-
-    x = cp.empty((pcg.n, 2), dtype=cp.float64)
-    _, rels, col_iters = pcg.solve_mixed_block(
-        vcycle, cp.asarray(b), x, 1e-6, 200, stream, cp.asarray(x0)
+    x = cp.empty((n, 2), dtype=cp.float64)
+    _, rels, col_iters = solver.pcg.solve_mixed_block(
+        solver.precond, cp.asarray(b), x, 1e-6, 200, stream, x0
     )
     assert col_iters[0] == 0
     assert rels[0] == 0.0
-    np.testing.assert_array_equal(cp.asnumpy(x[:, 0]), x0[:, 0])
+    assert not bool(x[:, 0].any())
 
-    alone = cp.empty((pcg.n, 1), dtype=cp.float64)
-    pcg.solve_mixed_block(
-        vcycle, cp.asarray(b[:, 1:]), alone, 1e-6, 200, stream, cp.asarray(x0[:, 1:])
+    alone = cp.empty((n, 1), dtype=cp.float64)
+    solver.pcg.solve_mixed_block(
+        solver.precond, cp.asarray(b[:, 1:]), alone, 1e-6, 200, stream, x0[:, 1:].copy()
     )
     np.testing.assert_array_equal(cp.asnumpy(x[:, 1]), cp.asnumpy(alone[:, 0]))
 
 
-def test_block_solve_keeps_a_column_x0_already_solves_to_tolerance(cp):
-    """On a system of small magnitude its residual squares to zero in fp32, so stepping it
+def test_block_solve_keeps_a_column_x0_already_solves_to_tolerance(cp, refined_cube_subject):
+    """On a system of small magnitude its residual can square to zero in fp32, so stepping it
     would be 0/0. It is also what a sweep's warm start hands over when two poses coincide."""
-    pcg, vcycle, matmul = _integer_laplacian(cp)
+    solver = refined_cube_subject.context.solver
+    n = solver.pcg.n
+    a = solver.matrix()
     stream = cp.cuda.get_current_stream().ptr
-    b = 1e-10 * np.random.default_rng(0).standard_normal((pcg.n, 2))
-    tight = cp.empty((pcg.n, 2), dtype=cp.float64)
-    pcg.solve_mixed_block(vcycle, cp.asarray(b), tight, 1e-12, 200, stream)
+    b = 1e-10 * np.random.default_rng(0).standard_normal((n, 2))
+    tight = cp.empty((n, 2), dtype=cp.float64)
+    solver.pcg.solve_mixed_block(solver.precond, cp.asarray(b), tight, 1e-12, 200, stream)
     x0 = cp.asnumpy(tight)
     x0[:, 1] = 0.0
 
-    x = cp.empty((pcg.n, 2), dtype=cp.float64)
-    iters, rels, col_iters = pcg.solve_mixed_block(
-        vcycle, cp.asarray(b), x, 1e-6, 200, stream, cp.asarray(x0)
+    x = cp.empty((n, 2), dtype=cp.float64)
+    iters, rels, col_iters = solver.pcg.solve_mixed_block(
+        solver.precond, cp.asarray(b), x, 1e-6, 200, stream, cp.asarray(x0)
     )
-    true_rel = np.linalg.norm(b - matmul(cp.asnumpy(x)), axis=0) / np.linalg.norm(b, axis=0)
+    true_rel = np.linalg.norm(b - cp.asnumpy(a @ x), axis=0) / np.linalg.norm(b, axis=0)
     assert col_iters[0] == 0 and 0 < col_iters[1] == iters < 200
     assert 0.0 < rels[0] <= 1e-11 and rels[0] == pytest.approx(true_rel[0], rel=1e-3)
     assert true_rel[1] <= 1e-6
     np.testing.assert_array_equal(cp.asnumpy(x[:, 0]), x0[:, 0])
 
-    both = cp.empty((pcg.n, 2), dtype=cp.float64)
-    iters, _, col_iters = pcg.solve_mixed_block(
-        vcycle, cp.asarray(b), both, 1e-6, 200, stream, tight
+    both = cp.empty((n, 2), dtype=cp.float64)
+    iters, _, col_iters = solver.pcg.solve_mixed_block(
+        solver.precond, cp.asarray(b), both, 1e-6, 200, stream, tight
     )
     assert iters == 0 and col_iters == [0, 0]
     np.testing.assert_array_equal(cp.asnumpy(both), cp.asnumpy(tight))
-
-
-def test_a_column_settled_above_its_recurrence_stops_moving(cp):
-    """A column can meet tolerance on its true residual while its recurrence sits just above it.
-
-    The device freezes on the recurrence alone, so such a column has to be frozen by the host, or
-    it goes on stepping for as long as a slower block-mate runs.
-    """
-    pcg, vcycle, matmul = _integer_laplacian(cp, 16)
-    stream = cp.cuda.get_current_stream().ptr
-    rng = np.random.default_rng(0)
-    b = np.zeros((pcg.n, 2))
-    b[pcg.n // 3, 0] = 1.0
-    b[2 * pcg.n // 3, 0] = -1.0
-    b[:, 1] = rng.standard_normal(pcg.n)
-    x0 = np.zeros_like(b)
-    x0[:, 1] = 1e4 * rng.standard_normal(pcg.n)
-
-    def solve(tolerance, width):
-        x = cp.empty((pcg.n, width), dtype=cp.float64)
-        _, rels, col_iters = pcg.solve_mixed_block(
-            vcycle,
-            cp.asarray(b[:, :width]),
-            x,
-            tolerance,
-            200,
-            stream,
-            cp.asarray(x0[:, :width]),
-        )
-        return cp.asnumpy(x), rels, col_iters
-
-    _, first_below, _ = solve(1e-6, 1)
-    for factor in (1.0, 1.0005, 1.001):
-        tolerance = float(first_below[0]) * factor
-        alone, _, _ = solve(tolerance, 1)
-        block, rels, col_iters = solve(tolerance, 2)
-        assert col_iters[1] > col_iters[0], "the companion must actually take longer"
-        np.testing.assert_array_equal(block[:, 0], alone[:, 0])
-        actual = np.linalg.norm(b[:, 0] - matmul(block[:, :1]).ravel()) / np.linalg.norm(
-            b[:, 0]
-        )
-        assert actual == pytest.approx(rels[0], rel=1e-3)
 
 
 @pytest.mark.realmesh

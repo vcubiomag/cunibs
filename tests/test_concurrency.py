@@ -16,7 +16,6 @@ import pytest
 from cunibs import ConductivityUQConfig, Subject
 from cunibs._memory import release_scratch, scratch_pool
 from cunibs.adm import Target, build_reciprocity, evaluate, evaluate_frames
-from cunibs.adm.optimize import _frames, _project
 from cunibs.placement import scalp_normal_poses
 from cunibs.uq import SATURNINO_2019
 
@@ -211,16 +210,18 @@ def test_adjoint_builds_racing_a_cold_subject_match_serial(patch_mesh, d70_coil,
             assert _in_threads(*[lambda: field_at(subject)] * THREADS) == [want] * THREADS
 
 
-def test_threads_sampling_one_field_on_demand_match_serial(cp, patch_mesh, d70_coil, adm_case):
+def test_threads_sampling_one_field_on_demand_match_serial(patch_mesh, d70_coil, adm_case):
     """A frame off the coverage grows the field's arrays, while other threads read them."""
     target, (center, _) = adm_case
     centers = center[None]
+    angles = np.linspace(0.0, 6.0, 5)
+    handles = center + 40.0 * np.stack([np.cos(angles), np.sin(angles), 0 * angles], axis=1)
 
     def tilted(subject, degrees):
-        proj, normal, u, v = _project(subject.context, cp.asarray(centers), 4.0)
-        frames = _frames(proj, normal, u, v, cp.linspace(0.0, 6.0, 5), 4.0)
+        poses = scalp_normal_poses(subject, np.repeat(centers, len(angles), axis=0), handles)
+        frames = np.stack([pose.matrix for pose in poses])
         t = np.deg2rad(degrees)
-        rot = cp.asarray([[1, 0, 0], [0, np.cos(t), -np.sin(t)], [0, np.sin(t), np.cos(t)]])
+        rot = np.array([[1, 0, 0], [0, np.cos(t), -np.sin(t)], [0, np.sin(t), np.cos(t)]])
         frames[:, :3, :3] = frames[:, :3, :3] @ rot
         return frames
 

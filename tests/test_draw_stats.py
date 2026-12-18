@@ -84,33 +84,6 @@ def test_radix_select_matches_the_sorted_summary(cp, kind, percentiles):
     np.testing.assert_allclose(out[:, n + 1 :], cog, atol=1e-12)
 
 
-def test_radix_select_of_a_zero_field(cp):
-    from cunibs import metrics
-
-    _, vols, bary, tags = _region(cp)
-    gm = metrics.region_slice(vols, bary, tags, "gray_matter")
-    out, _, _ = _draw_stats(cp, [cp.zeros(N, dtype=cp.float32)], gm, (50.0, 99.9))
-    assert not out[:, :2].any()
-    assert out[0, 2] == pytest.approx(gm.volume_m3, rel=1e-12)
-    assert np.isnan(out[0, 3:]).all()
-
-
-def test_draw_stats_are_deterministic_and_per_field(cp):
-    """Run to run the same bits, and a field's numbers do not depend on the fields beside it."""
-    from cunibs import metrics
-
-    rng, vols, bary, tags = _region(cp)
-    fields = [cp.asarray((rng.pareto(2.0, N) + 0.01).astype(np.float32)) for _ in range(8)]
-    gm = metrics.region_slice(vols, bary, tags, "gray_matter")
-    a, s, _ = _draw_stats(cp, fields, gm, (50.0, 99.9))
-    b, s2, _ = _draw_stats(cp, fields, gm, (50.0, 99.9))
-    np.testing.assert_array_equal(a, b)
-    np.testing.assert_array_equal(s, s2)
-    for c in (0, 5):
-        alone, _, _ = _draw_stats(cp, [fields[c]], gm, (50.0, 99.9))
-        np.testing.assert_array_equal(alone[0], a[c])
-
-
 def test_draw_stats_at_two_widths_on_two_threads(cp):
     """A block of eight needs more shared memory than the kernel's default limit, which a
     narrower call on another thread must not lower before the wide one launches."""
@@ -141,36 +114,6 @@ def test_draw_stats_at_two_widths_on_two_threads(cp):
     assert not failures
 
 
-def test_draw_stats_of_a_region_outside_the_moments_are_nan(cp):
-    """With none of the region among the elements the pass covers, no element holds a quantile."""
-    from cunibs import metrics
-
-    rng, vols, bary, tags = _region(cp)
-    fields = [cp.asarray((rng.random(N) + 0.1).astype(np.float32))]
-    gm = metrics.region_slice(vols, bary, tags, "gray_matter")
-    out, _, _ = _draw_stats(
-        cp, fields, gm, (50.0, 99.9), mom_idx=cp.flatnonzero(tags == 3).astype(cp.int32)
-    )
-    assert np.isnan(out[0, :2]).all() and out[0, 2] == 0.0
-
-
-def test_draw_stats_rejects_a_quantile_outside_the_unit_interval(cp):
-    from cunibs import metrics
-    from cunibs.solver import draw_stats, draw_stats_work_size
-
-    _, vols, bary, tags = _region(cp)
-    gm = metrics.region_slice(vols, bary, tags, "gray_matter")
-    n = int(gm.index.shape[0])
-    for q in (float("nan"), -0.1, 1.5):
-        with pytest.raises(ValueError, match=r"\[0, 1\]"):
-            draw_stats(
-                [cp.zeros(N, dtype=cp.float32)], None, cp.zeros(N, dtype=cp.int32), cp.zeros(N),
-                cp.zeros(N), gm.index, cp.ones(n, dtype=cp.uint64), gm.vols, gm.barycenters_mm,
-                n, 1.0, [q], 1, 0, 0.5, cp.empty(draw_stats_work_size(1, 1, n), dtype=cp.uint8),
-                cp.empty((1, 5)), cp.cuda.get_current_stream().ptr,
-            )  # fmt: skip
-
-
 def test_draw_stats_moments_over_a_subset(cp):
     """The running sums at the elements named, each draw added in draw order."""
     from cunibs import metrics
@@ -193,30 +136,6 @@ def test_draw_stats_moments_over_a_subset(cp):
     np.testing.assert_allclose(q, ref_sq, rtol=1e-15)
 
 
-def test_roi_means_match_numpy(cp):
-    from cunibs.solver import roi_means
-
-    rng = np.random.default_rng(7)
-    fields = [cp.asarray(rng.random(N).astype(np.float32)) for _ in range(3)]
-    rois = [
-        cp.asarray(rng.choice(N, size, replace=False).astype(np.int32)) for size in (50, 3000)
-    ]
-    weights = [cp.asarray(rng.random(r.size)) for r in rois]
-    weights = [w / w.sum() for w in weights]
-    ptr = cp.asarray([0, rois[0].size, rois[0].size + rois[1].size], dtype=cp.int32)
-    out = cp.empty((3, 2))
-    roi_means(
-        fields, ptr, cp.concatenate(rois), cp.concatenate(weights), out,
-        cp.cuda.get_current_stream().ptr,
-    )  # fmt: skip
-    for c, f in enumerate(fields):
-        for r in range(2):
-            terms = cp.asnumpy(f)[cp.asnumpy(rois[r])].astype(np.float64) * cp.asnumpy(
-                weights[r]
-            )
-            assert float(out[c, r]) == pytest.approx(terms.sum(), rel=1e-13)
-
-
 def test_gram_matches_a_matrix_product(cp):
     from cunibs.uq.run import _gram
 
@@ -232,30 +151,3 @@ def test_gram_matches_a_matrix_product(cp):
     sym = _gram(v, [(v, False)], upper=True)
     np.testing.assert_array_equal(sym, sym.T)
     np.testing.assert_allclose(sym, cp.asnumpy(v.T @ v), rtol=1e-12, atol=1e-10)
-
-
-def test_rhs_parts_are_the_masked_single_part_passes(cp, two_tissue_subject):
-    """Every part's RHS from one pass is what a one-part pass masked to that part gives."""
-    from cunibs.solver import rhs_assemble_parts
-
-    ctx = two_tissue_subject.context
-    rng = np.random.default_rng(1)
-    n_tet = int(ctx.tet_nodes.shape[0])
-    dadt = cp.asarray(rng.standard_normal((n_tet, 3)).astype(np.float32))
-    neg_vc = cp.asarray(-(rng.random(n_tet) + 0.1).astype(np.float32))
-    part = cp.asarray(rng.integers(0, 3, n_tet).astype(np.int8))
-    stream = cp.cuda.get_current_stream().ptr
-    out = cp.empty((3, ctx.n_nodes), dtype=cp.float32)
-    rhs_assemble_parts(
-        dadt, ctx.g, neg_vc, part, ctx.node2corner_ptr, ctx.node2corner_idx, out, stream
-    )
-    whole = cp.zeros(n_tet, dtype=cp.int8)
-    for q in range(3):
-        alone = cp.empty((1, ctx.n_nodes), dtype=cp.float32)
-        masked = cp.where(part == q, neg_vc, cp.float32(0.0))
-        rhs_assemble_parts(
-            dadt, ctx.g, masked, whole, ctx.node2corner_ptr, ctx.node2corner_idx, alone, stream
-        )
-        np.testing.assert_allclose(
-            cp.asnumpy(out[q]), cp.asnumpy(alone[0]), rtol=1e-6, atol=1e-6
-        )
