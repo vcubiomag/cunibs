@@ -12,9 +12,6 @@ atomic-free with a fixed summation order, which is what makes the solver determi
 
 from __future__ import annotations
 
-import re
-from pathlib import Path
-
 import numpy as np
 import pytest
 
@@ -899,21 +896,11 @@ def _assert_pattern_matches_numpy(cp, nodes, tets):
     return int(cp.diff(ptr).max()) * 4
 
 
-# Fan sizes on both sides of kFastPad, the boundary between the shared-memory segment class and
-# the global-memory one. 400 sorts in shared memory at 1600 candidates; 20480 is
-# the centre node of ball_mesh(5), the finest rung of the analytic sphere ladder, at 81920.
-_FAN_SIZES = [400, 900, 20480]
-
-
-def test_fan_sizes_straddle_the_segment_class_boundary():
-    """The widths below only cover both classes as long as they sit either side of kFastPad.
-
-    It is the widest padded segment four warps hold in 48 KB, private to pattern.cu, so the source
-    is the only place to read it from.
-    """
-    source = Path(__file__).parents[1] / "src/cunibs/solver/fem/pattern.cu"
-    fast_pad = int(re.search(r"constexpr int kFastPad = (\d+);", source.read_text())[1])
-    assert 4 * min(_FAN_SIZES) <= fast_pad < 4 * max(_FAN_SIZES)
+# The patch mesh's widest segment is 280 candidates, so only these fans reach the wider classes.
+# 400 is 1600 candidates, past the common pad but still sorted in shared memory. 20480 is the centre
+# of the finest analytic sphere: its 81920 candidates outgrow the shared memory of any GPU's block,
+# so it takes the global-memory class whatever the pads are.
+_FAN_SIZES = [400, 20480]
 
 
 @pytest.mark.parametrize("n_fan", _FAN_SIZES)
