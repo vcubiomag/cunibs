@@ -2,7 +2,7 @@
 #include "core/common.hpp"
 
 #include <cub/device/device_scan.cuh>
-#include <cuda/stream_ref>
+#include <cuda/stream>
 
 // Exclusive scan of counts[0, n) into the (n + 1)-entry ptr, returning the total, which is the
 // length the caller allocates the next array at. counts holds n + 1 entries, the last of which
