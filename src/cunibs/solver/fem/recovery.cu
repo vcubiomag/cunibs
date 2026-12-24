@@ -311,6 +311,8 @@ __global__ void hpr_grad_kernel(const float* __restrict__ v, const float3* __res
     if (live) {
         const auto v0 = load_row<2 * K>(v, node);
         const int end = pptr[s + 1];
+        // Two entries in flight a lane, which not every compiler arranges by itself.
+#pragma unroll 2
         for (int p = pptr[s] + lane; p < end; p += kPatchLanes) {
             const float3 wp = w[p];
             const auto vm = load_row<2 * K>(v, pidx[p]);
