@@ -33,7 +33,7 @@ from cunibs.solver import (
     NativeVCycle,
     PcgAmgSolver,
     aggregate_rows,
-    reconstruct_e_nodal_block,
+    reconstruct,
     rhs_operator_apply,
     skin_normals,
 )
@@ -749,7 +749,7 @@ def solve_placements_block(
             es = [cp.empty((n_tet, 3), dtype=cp.float32) for _ in range(k)]
         if recovery is None:
             magns = [cp.empty(n_tet, dtype=cp.float32) for _ in range(k)]
-        reconstruct_e_nodal_block(v_block, ctx.tet_nodes, ctx.g, dadt_block, es, magns, stream)
+        reconstruct(v_block, ctx.tet_nodes, ctx.g, dadt_block, es, magns, stream)
 
     slots: list[cp.ndarray] = []
     if recovery is not None:

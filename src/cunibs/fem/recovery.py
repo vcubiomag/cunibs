@@ -22,9 +22,9 @@ Nodes on the boundary of the volume the patch is drawn from take a volume-weight
 instead, which is also a scalar per corner, so one array covers both rules. That volume is the
 whole mesh for ``"spr_global"`` and one tissue for ``"spr_tissue"``.
 
-The fit runs in the node-centred, radius-scaled frame ``[1, (b_e - x_n) / h]``. That is an
-affine change of basis, so the recovered value is unchanged in exact arithmetic, but it leaves
-the normal matrix far better conditioned on head-mesh coordinates.
+The fit runs in the node-centred frame ``[1, b_e - x_n]``. That is an affine change of basis, so
+the recovered value is unchanged in exact arithmetic, but it leaves the normal matrix far better
+conditioned on head-mesh coordinates.
 
 Harmonic recovery
 -----------------
@@ -55,14 +55,13 @@ from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
 import cupy as cp
+import numpy as np
 
 from cunibs._memory import build_arena
-from cunibs.fem.assembly import build_node2corner, build_rows, incident_node_csr
+from cunibs.fem.assembly import build_rows, incident_node_csr
 from cunibs.solver import (
     hpr_grad,
-    hpr_grad_work_size,
     hpr_weights,
-    mark_outer_boundary,
     patch_nodes,
     recover_elements,
     recover_nodes,
@@ -114,37 +113,23 @@ def validate_recovery(recovery: str) -> Recovery:
     return recovery
 
 
-def outer_boundary_nodes(
-    tet_nodes: cp.ndarray,
-    n_nodes: int,
-    node2corner: tuple[cp.ndarray, cp.ndarray] | None = None,
-) -> cp.ndarray:
-    """Mark nodes lying on the outer boundary of the tetrahedral volume.
+def outer_boundary_nodes(ctx: SolverContext) -> cp.ndarray:
+    """Mark the nodes on the outer boundary of the tetrahedral volume, ``(n_nodes,)`` bool.
 
-    A boundary face is one that only a single tetrahedron owns, and every owner of a face holds
-    each of its three nodes, so the owners are counted by walking one node's segment of the
-    node-to-corner incidence CSR. ``node2corner`` is that CSR, ``build_node2corner``'s result;
-    pass it when the caller already holds one, otherwise it is built here.
+    The faces opposite an interior node close into a sphere around it. Euler's formula gives such a
+    surface of ``F`` triangles ``F / 2 + 2`` vertices, which are the node's neighbours. Around a
+    boundary node the faces leave the sphere open, and every such surface has more.
 
     ``mesh.skin_tris`` is not a substitute: it carries surface tag 1005 alone, while the
     volume's boundary also includes whatever the loader's volume-tag filtering exposed.
     """
-    is_boundary = cp.zeros(n_nodes, dtype=cp.int32)
-    if int(tet_nodes.shape[0]) == 0:
-        return is_boundary
-
-    ptr, idx = node2corner if node2corner is not None else build_node2corner(tet_nodes, n_nodes)
-    mark_outer_boundary(tet_nodes, ptr, idx, is_boundary, cp.cuda.get_current_stream().ptr)
-    return is_boundary
+    # A row of the stiffness pattern holds the node's neighbours and the node itself.
+    neighbours = cp.diff(ctx.rhs_indptr) - 1
+    return 2 * neighbours - cp.diff(ctx.node2corner_ptr) != 4
 
 
-def tissue_boundary_nodes(
-    tet_nodes: cp.ndarray,
-    n_nodes: int,
-    slot_node: cp.ndarray,
-    node2corner: tuple[cp.ndarray, cp.ndarray] | None = None,
-) -> cp.ndarray:
-    """Mark nodes lying on the boundary of *their own tissue's* submesh.
+def tissue_boundary_nodes(ctx: SolverContext, slot_node: cp.ndarray) -> cp.ndarray:
+    """Mark the nodes on the boundary of *their own tissue's* submesh, ``(n_nodes,)`` bool.
 
     This is the set SimNIBS's tissue path sees: it crops the mesh to one tag and runs
     ``elm_data2node_data`` there, where ``get_outside_faces`` returns the cropped volume's
@@ -161,12 +146,8 @@ def tissue_boundary_nodes(
     ``slot_node`` is :func:`tissue_slots`' sorted map from slot to node, so a node carrying more
     than one tag repeats.
     """
-    is_boundary = outer_boundary_nodes(tet_nodes, n_nodes, node2corner=node2corner)
-    if int(slot_node.shape[0]) < 2:
-        return is_boundary
-
-    repeated = slot_node[:-1][slot_node[1:] == slot_node[:-1]]
-    is_boundary[repeated] = 1
+    is_boundary = outer_boundary_nodes(ctx)
+    is_boundary[slot_node[1:][slot_node[1:] == slot_node[:-1]]] = True
     return is_boundary
 
 
@@ -188,40 +169,23 @@ def tissue_slots(tet_nodes: cp.ndarray, tet_tags: cp.ndarray) -> TissueSlots:
     sort is stable for the same reason that one is: it fixes which corner contributes when, and
     so keeps the weights and every field built from them reproducible run to run.
     """
-    n_tet = int(tet_nodes.shape[0])
-    if n_tet == 0:
-        empty = cp.empty(0, dtype=cp.int32)
-        return TissueSlots(cp.zeros(1, dtype=cp.int32), empty, empty, empty, empty)
-
-    corner_node = tet_nodes.reshape(-1).astype(cp.int64)
-    corner_tag = cp.repeat(tet_tags.astype(cp.int64), 4)
-    stride = cp.int64(int(tet_tags.max()) + 1)
-    key = corner_node * stride + corner_tag
-
+    stride = int(tet_tags.max()) + 1
+    # A radix sort costs by the width of its keys, so they take the narrowest type that holds them.
+    dtype = np.min_scalar_type((int(tet_nodes.max()) + 1) * stride)
+    key = tet_nodes.reshape(-1).astype(dtype) * stride + cp.repeat(tet_tags.astype(dtype), 4)
     order = cp.argsort(key, kind="stable")
-    sorted_key = key[order]
-    starts = cp.flatnonzero(
-        cp.concatenate([cp.ones(1, dtype=bool), sorted_key[1:] != sorted_key[:-1]])
-    )
-    n_slots = int(starts.shape[0])
-
-    slot_of_sorted = cp.zeros(sorted_key.shape[0], dtype=cp.int32)
-    slot_of_sorted[starts] = 1
-    slot_of_sorted = cp.cumsum(slot_of_sorted, dtype=cp.int32) - 1
-
-    ptr = cp.zeros(n_slots + 1, dtype=cp.int32)
-    ptr[:-1] = starts.astype(cp.int32)
-    ptr[-1] = cp.int32(sorted_key.shape[0])
-    idx = order.astype(cp.int32)
-
-    slot_of_corner = cp.empty(4 * n_tet, dtype=cp.int32)
-    slot_of_corner[order] = slot_of_sorted
+    key = key[order]
+    first = cp.concatenate([cp.ones(1, dtype=bool), key[1:] != key[:-1]])
+    starts = cp.flatnonzero(first)
+    slot_of_corner = cp.empty(order.size, dtype=cp.int32)
+    slot_of_corner[order] = cp.cumsum(first, dtype=cp.int32) - 1
+    slot_key = key[starts]
     return TissueSlots(
-        ptr=ptr,
-        idx=idx,
+        ptr=cp.append(starts, order.size).astype(cp.int32),
+        idx=order.astype(cp.int32),
         slot_of_corner=slot_of_corner,
-        slot_node=cp.ascontiguousarray((sorted_key[starts] // stride).astype(cp.int32)),
-        slot_tag=cp.ascontiguousarray((sorted_key[starts] % stride).astype(cp.int32)),
+        slot_node=(slot_key // stride).astype(cp.int32),
+        slot_tag=(slot_key % stride).astype(cp.int32),
     )
 
 
@@ -267,10 +231,11 @@ class RecoveryOperator:
     ``n_undetermined`` counts slots where no gradient was determined at all, leaving ``-dA/dt``
     there; that takes an all-coplanar patch, so anything but zero is worth investigating.
 
-    ``status`` is the harmonic mode's per-slot rung and is ``None`` elsewhere: 0 harmonic cubic,
-    1 harmonic quadratic, 2 linear, 3 undetermined, and -1 for a slot not fitted yet. It is the
-    array the two counts above are reductions of, and what makes a rejected fit attributable to a
-    place on the mesh rather than only countable.
+    ``status`` is the array the two counts above are reductions of, and what makes a rejected fit
+    attributable to a place on the mesh rather than only countable. It is one int8 per slot. For the
+    SPR modes, 0 is the fit and 1 the average. For the harmonic mode it is the rung of the fit: 0
+    harmonic cubic, 1 harmonic quadratic, 2 linear, 3 undetermined, and -1 for a slot not fitted
+    yet.
 
     A harmonic operator fits its slots per tissue, on demand: ``fitted`` holds the tissues done so
     far and ``tags`` every tissue the mesh has. A slot's fit reads only its own patch, so fitting
@@ -283,11 +248,10 @@ class RecoveryOperator:
     w: cp.ndarray
     slot_of_corner: cp.ndarray
     slot_node: cp.ndarray
+    status: cp.ndarray
     n_slots: int
     n_nodes: int
     slot_tag: cp.ndarray | None = None
-    status: cp.ndarray | None = None
-    spr_fallbacks: int = 0
     fitted: set[int] | None = None
     tags: frozenset[int] = frozenset()
     # The slots and elements of each tissue set an apply was restricted to, keyed by the set.
@@ -297,13 +261,11 @@ class RecoveryOperator:
 
     @property
     def n_fallback(self) -> int:
-        if self.status is None:
-            return self.spr_fallbacks
-        return int((self.status >= 2).sum())
+        return int((self.status >= (2 if self.on_potential else 1)).sum())
 
     @property
     def n_undetermined(self) -> int:
-        return 0 if self.status is None else int((self.status == 3).sum())
+        return int((self.status == 3).sum())
 
     def restricted_to(self, tissues: Collection[int]) -> tuple[cp.ndarray, cp.ndarray]:
         """The slots and elements of ``tissues``, for an apply that needs only those."""
@@ -340,7 +302,7 @@ def _build_harmonic_operator(
         with arena.resident():
             patch = slots.slot_node[patch_slots]
             w = cp.empty((int(patch.shape[0]), 3), dtype=cp.float32)
-            status = cp.full(n_slots, -1, dtype=cp.int32)
+            status = cp.full(n_slots, -1, dtype=cp.int8)
         op = RecoveryOperator(
             mode="harmonic",
             ptr=arena.keep(patch_ptr),
@@ -361,7 +323,7 @@ def _build_harmonic_operator(
 
 def fit_harmonic(ctx: SolverContext, op: RecoveryOperator, tissues: Collection[int]) -> None:
     """Fit the slots of whichever of ``tissues`` ``op`` has not fitted yet."""
-    assert op.fitted is not None and op.slot_tag is not None and op.status is not None
+    assert op.fitted is not None and op.slot_tag is not None
     missing = sorted(({int(t) for t in tissues} & op.tags) - op.fitted)
     if not missing:
         return
@@ -369,20 +331,15 @@ def fit_harmonic(ctx: SolverContext, op: RecoveryOperator, tissues: Collection[i
     with build_arena():
         wanted = cp.asarray(missing, dtype=op.slot_tag.dtype)
         active = cp.flatnonzero(cp.isin(op.slot_tag, wanted)).astype(cp.int32)
-        # In metres, not millimetres. These weights differentiate, so unlike the SPR ones they
-        # carry a length unit: v is in volts and E has to come out in V/m. The scaling cancels in
-        # any check whose reference gradient is also per millimetre, so it stays invisible until
-        # dA/dt is added.
-        nodes_m = cp.ascontiguousarray(ctx.nodes_mm * 1e-3)
         hpr_weights(
-            nodes_m,
+            ctx.nodes_mm,
             op.ptr,
             op.idx,
             op.slot_node,
             op.w,
             op.status,
-            cp.cuda.get_current_stream().ptr,
             active,
+            cp.cuda.get_current_stream().ptr,
         )
     op.fitted.update(missing)
 
@@ -394,7 +351,6 @@ def _build_spr_operator(ctx: SolverContext, mode: Recovery) -> RecoveryOperator:
         if mode in TISSUE_SLOT_MODES:
             slots = tissue_slots(ctx.tet_nodes, ctx.tet_tags)
             ptr, idx, slot_of_corner, slot_node, slot_tag = (arena.keep(a) for a in slots)
-            slot_arg = slot_node
             del slots
         else:
             # A slot is a node, so the corner CSR is the one the RHS assembly already carries and
@@ -404,30 +360,26 @@ def _build_spr_operator(ctx: SolverContext, mode: Recovery) -> RecoveryOperator:
             with arena.resident():
                 slot_node = cp.arange(n_nodes, dtype=cp.int32)
             slot_tag = None
-            slot_arg = None
 
-        node2corner = (ctx.node2corner_ptr, ctx.node2corner_idx)
         is_boundary = (
-            tissue_boundary_nodes(ctx.tet_nodes, n_nodes, slot_node, node2corner=node2corner)
+            tissue_boundary_nodes(ctx, slot_node)
             if mode in TISSUE_SLOT_MODES
-            else outer_boundary_nodes(ctx.tet_nodes, n_nodes, node2corner=node2corner)
+            else outer_boundary_nodes(ctx)
         )
         with arena.resident():
             w = cp.empty(int(idx.shape[0]), dtype=cp.float32)
-        counter = cp.zeros(1, dtype=cp.int32)
+            status = is_boundary[slot_node].astype(cp.int8)
         spr_weights(
+            ctx.tet_barycenters_mm,
             ctx.nodes_mm,
-            ctx.tet_nodes,
             ctx.vols,
             ptr,
             idx,
-            slot_arg,
-            is_boundary,
+            slot_node,
             w,
-            counter,
+            status,
             cp.cuda.get_current_stream().ptr,
         )
-        n_fallback = int(counter[0])
     return RecoveryOperator(
         mode=mode,
         ptr=ptr,
@@ -435,10 +387,10 @@ def _build_spr_operator(ctx: SolverContext, mode: Recovery) -> RecoveryOperator:
         w=w,
         slot_of_corner=slot_of_corner,
         slot_node=slot_node,
-        slot_tag=slot_tag,
+        status=status,
         n_slots=int(slot_node.shape[0]),
         n_nodes=n_nodes,
-        spr_fallbacks=n_fallback,
+        slot_tag=slot_tag,
     )
 
 
@@ -575,8 +527,7 @@ def apply_recovery_into(
             )
         if dadt.shape[1] != 1:
             _check_width(int(dadt.shape[1]), out, op.mode)
-        k = len(out.E_slots)
-        work = cp.empty(hpr_grad_work_size(op.n_nodes, k), dtype=cp.float32)
+        work = cp.empty(2 * op.n_nodes * len(out.E_slots), dtype=cp.float32)
         hpr_grad(
             potential,
             op.w,
@@ -625,12 +576,9 @@ def apply_recovery(
     """Recover a block of placements, allocating the outputs.
 
     The allocating form of :func:`apply_recovery_into`; see it for which inputs an operator
-    reads. A potential-consuming operator recovers one placement per column of ``potential``, and
-    a one-dimensional ``potential``, as :func:`~cunibs.fem.solve_grounded` returns, is one.
+    reads. A potential-consuming operator recovers one placement per column of ``potential``.
     """
     if op.on_potential:
-        if potential is not None:
-            potential = potential.reshape(potential.shape[0], -1)
         k = 0 if potential is None else int(potential.shape[1])
     else:
         k = len(elements or ())

@@ -103,10 +103,8 @@ def test_rhs_operator_matches_numpy(cp, refined_cube_subject, dev, mesh_arrays, 
     np.testing.assert_allclose(cp.asnumpy(b[:, 0]), ref, atol=1e-6 * np.abs(ref).max())
 
 
-def test_reconstruct_e_nodal_block_skips_an_output_without_moving_the_other(
-    cp, dev, mesh_arrays, stream
-):
-    from cunibs.solver import reconstruct_e_nodal_block
+def test_reconstruct_skips_an_output_without_moving_the_other(cp, dev, mesh_arrays, stream):
+    from cunibs.solver import reconstruct
 
     n_tet, n_nodes = _sizes(mesh_arrays)
     k = 4
@@ -115,12 +113,12 @@ def test_reconstruct_e_nodal_block_skips_an_output_without_moving_the_other(
     nodal = cp.asarray(rng.standard_normal((n_nodes, k, 3)).astype(np.float32))
     es = [cp.empty((n_tet, 3), dtype=cp.float32) for _ in range(k)]
     magns = [cp.empty(n_tet, dtype=cp.float32) for _ in range(k)]
-    reconstruct_e_nodal_block(v_block, dev["tet_nodes"], dev["g"], nodal, es, magns, stream)
+    reconstruct(v_block, dev["tet_nodes"], dev["g"], nodal, es, magns, stream)
 
     magn_only = [cp.full(n_tet, cp.nan, dtype=cp.float32) for _ in range(k)]
-    reconstruct_e_nodal_block(v_block, dev["tet_nodes"], dev["g"], nodal, [], magn_only, stream)
+    reconstruct(v_block, dev["tet_nodes"], dev["g"], nodal, [], magn_only, stream)
     e_only = [cp.full((n_tet, 3), cp.nan, dtype=cp.float32) for _ in range(k)]
-    reconstruct_e_nodal_block(v_block, dev["tet_nodes"], dev["g"], nodal, e_only, [], stream)
+    reconstruct(v_block, dev["tet_nodes"], dev["g"], nodal, e_only, [], stream)
     for c in range(k):
         np.testing.assert_array_equal(cp.asnumpy(magn_only[c]), cp.asnumpy(magns[c]))
         np.testing.assert_array_equal(cp.asnumpy(e_only[c]), cp.asnumpy(es[c]))

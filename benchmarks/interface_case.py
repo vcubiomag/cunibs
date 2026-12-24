@@ -74,7 +74,7 @@ def run(ctx: _run.Context) -> dict:
     mesh = subject.mesh
     tets, tags = mesh.tet_nodes.astype(np.int64), mesh.tet_tags
     node, normal = _interface_normals(mesh.nodes_mm, tets, tags)
-    surface = cp.asnumpy(outer_boundary_nodes(subject.context.tet_nodes, mesh.n_nodes)) > 0
+    surface = cp.asnumpy(outer_boundary_nodes(subject.context))
     gm = tags == _data.GRAY_MATTER
 
     coil = Coil.load(_data.COIL)

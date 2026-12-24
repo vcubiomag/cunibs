@@ -180,30 +180,15 @@ auto pack(const std::vector<A>& arrays, int k, std::size_t n, const char* what) 
     return out;
 }
 
-// The per-placement pointers of a list of k arrays, each `rows` long.
-template <typename Ptr, typename Array>
-std::array<Ptr, kMaxStageBlock> pointers(const std::vector<Array>& arrays, int k,
-                                         std::size_t rows, const char* what) {
-    require(arrays.size() == static_cast<std::size_t>(k), what);
-    std::array<Ptr, kMaxStageBlock> out{};
-    for (int c = 0; c < k; ++c) {
-        require(arrays[c].shape(0) == rows, what);
-        out[c] = arrays[c].data();
-    }
-    return out;
+// The same for an output a caller may skip: an empty list leaves every column null.
+template <typename V, typename A>
+Pack<V> optional_pack(const std::vector<A>& arrays, int k, std::size_t n, const char* what) {
+    return arrays.empty() ? Pack<V>{} : pack<V>(arrays, k, n, what);
 }
 
 // NaN compares false, so a NaN tolerance would otherwise run every solve to its iteration limit.
 void require_tolerance(double tolerance) {
     require(tolerance >= 0.0, "tolerance must be non-negative");
-}
-
-// The same for an output a caller may skip: an empty list leaves every pointer null.
-template <typename Array>
-std::array<float*, kMaxStageBlock> optional_pack(const std::vector<Array>& arrays, int k,
-                                                 std::size_t rows, const char* what) {
-    if (arrays.empty()) return {};
-    return pointers<float*>(arrays, k, rows, what);
 }
 
 // cuda.core is imported on the first failure rather than with the extension, since it adds tens of
@@ -490,71 +475,48 @@ NB_MODULE(_solver_ext, m) {
         "(Bx, By, Bz, column).");
 
     m.def(
-        "reconstruct_e_nodal_block",
-        [](const In<f64_2d>& v_block, const In<Tets>& tet_nodes, const In<TetGradf>& g,
-           const In<Interleaved>& dadt_nodes, const std::vector<Rows3f>& e_out,
+        "reconstruct",
+        [](const In<f64_2d>& v, const In<Tets>& tet_nodes, const In<TetGradf>& g,
+           const In<Interleaved>& dadt, const std::vector<Rows3f>& e_out,
            const std::vector<f32_1d>& magn_out, Stream stream) {
-            const int k = block_width(v_block.shape(1), "reconstruct_e_nodal_block: bad width");
-            const std::size_t kd = dadt_nodes.shape(1);
-            require(dadt_nodes.shape(0) == v_block.shape(0) &&
-                        (kd == static_cast<std::size_t>(k) || kd == 1),
-                    "reconstruct_e_nodal_block: dadt_nodes must be (n_nodes, k or 1, 3)");
+            const int k = block_width(v.shape(1), "reconstruct: bad width");
+            require(dadt.shape(0) == v.shape(0) &&
+                        (dadt.shape(1) == v.shape(1) || dadt.shape(1) == 1),
+                    "reconstruct: dadt must be (n_nodes, k or 1, 3)");
             const std::size_t n_tet = tet_nodes.shape(0);
-            require(g.shape(0) == n_tet, "reconstruct_e_nodal_block: g must have one row per tet");
-            const char* bad = "reconstruct_e_nodal_block: e_out and magn_out must be k arrays";
-            const auto eo = optional_pack(e_out, k, n_tet, bad);
-            const auto mo = optional_pack(magn_out, k, n_tet, bad);
-            launch_reconstruct_nodal_block(v_block.data(), tet_nodes.data(), g.data(),
-                                           dadt_nodes.data(), kd == 1, eo.data(), mo.data(),
-                                           narrow(n_tet), k, stream);
+            require(g.shape(0) == n_tet, "reconstruct: g must have one row per tet");
+            const char* bad = "reconstruct: e_out and magn_out must be k arrays";
+            launch_reconstruct(v.data(), rows<int4>(tet_nodes), rows<float3>(g),
+                               rows<float3>(dadt), extent(dadt, 1),
+                               optional_pack<float3>(e_out, k, n_tet, bad),
+                               optional_pack<float>(magn_out, k, n_tet, bad), narrow(n_tet), k,
+                               stream);
         },
-        native_call, dev("v_block"), dev("tet_nodes"), dev("g"), dev("dadt_nodes"), dev("e_out"),
+        native_call, dev("v"), dev("tet_nodes"), dev("g"), dev("dadt"), dev("e_out"),
         dev("magn_out"), nb::arg("stream"),
-        "E and its magnitude per tetrahedron from k potentials and nodal dA/dt, averaged onto each "
-        "element in the kernel. An empty e_out or magn_out is not written. dadt_nodes is "
-        "interleaved (n_nodes, k, 3), or (n_nodes, 1, 3) for one field every placement shares.");
-
-    m.def(
-        "mark_outer_boundary",
-        [](const In<Tets>& tet_nodes, const In<i32_1d>& ptr, const In<i32_1d>& idx,
-           const i32_1d& is_boundary, Stream stream) {
-            const std::size_t n_tet = tet_nodes.shape(0);
-            require(idx.shape(0) == n_tet * 4,
-                    "mark_outer_boundary: idx must hold one entry per tet corner");
-            require(ptr.shape(0) == is_boundary.shape(0) + 1,
-                    "mark_outer_boundary: ptr must hold n_nodes + 1 entries");
-            launch_mark_outer_boundary(tet_nodes.data(), ptr.data(), idx.data(), is_boundary.data(),
-                                       narrow(n_tet), stream);
-        },
-        native_call, dev("tet_nodes"), dev("ptr"), dev("idx"), dev("is_boundary"),
-        nb::arg("stream"),
-        "Mark the nodes of every face owned by exactly one tet, counted over the node2corner "
-        "incidence CSR. is_boundary is only ever set, so it arrives zeroed.");
+        "E and its magnitude per tetrahedron from k potentials and nodal dA/dt, averaged onto "
+        "each element in the kernel. An empty e_out or magn_out is not written. dadt is (n_nodes, "
+        "k, 3), or (n_nodes, 1, 3) for one field every placement shares.");
 
     m.def(
         "spr_weights",
-        [](const In<Rows3d>& nodes_mm, const In<Tets>& tet_nodes, const In<f32_1d>& vols,
-           const In<i32_1d>& ptr, const In<i32_1d>& idx, const std::optional<In<i32_1d>>& slot_node,
-           const In<i32_1d>& is_boundary, const f32_1d& w, const i32_1d& n_fallback,
-           Stream stream) {
+        [](const In<Rows3d>& barycenters_mm, const In<Rows3d>& nodes_mm, const In<f32_1d>& vols,
+           const In<i32_1d>& ptr, const In<i32_1d>& idx, const In<i32_1d>& slot_node,
+           const f32_1d& w, const i8_1d& status, Stream stream) {
             const std::size_t n_slots = ptr.shape(0) - 1;
             require(w.shape(0) == idx.shape(0), "spr_weights: w must have one entry per corner");
-            require(vols.shape(0) == tet_nodes.shape(0),
+            require(vols.shape(0) == barycenters_mm.shape(0),
                     "spr_weights: vols must have one entry per tet");
-            require(!slot_node || slot_node->shape(0) == n_slots,
-                    "spr_weights: slot_node must have one entry per slot");
-            require(is_boundary.shape(0) == nodes_mm.shape(0),
-                    "spr_weights: is_boundary must have one entry per node");
-            require(n_fallback.shape(0) == 1, "spr_weights: n_fallback must hold one counter");
-            launch_spr_weights(nodes_mm.data(), tet_nodes.data(), vols.data(), ptr.data(),
-                               idx.data(), data_or_null(slot_node), is_boundary.data(), w.data(),
-                               n_fallback.data(), narrow(n_slots), stream);
+            require(slot_node.shape(0) == n_slots && status.shape(0) == n_slots,
+                    "spr_weights: slot_node and status must have one entry per slot");
+            launch_spr_weights(rows<double3>(barycenters_mm), rows<double3>(nodes_mm),
+                               vols.data(), ptr.data(), idx.data(), slot_node.data(), w.data(),
+                               status.data(), narrow(n_slots), stream);
         },
-        native_call, dev("nodes_mm"), dev("tet_nodes"), dev("vols"), dev("ptr"), dev("idx"),
-        dev("slot_node"), dev("is_boundary"), dev("w"), dev("n_fallback"), nb::arg("stream"),
-        "One scalar patch weight per corner. Pass slot_node=None when a slot is a node. "
-        "is_boundary is one int per node, zero to fit it; n_fallback is one counter the kernel "
-        "adds to.");
+        native_call, dev("barycenters_mm"), dev("nodes_mm"), dev("vols"), dev("ptr"), dev("idx"),
+        dev("slot_node"), dev("w"), dev("status"), nb::arg("stream"),
+        "One scalar patch weight per corner. A slot whose status is 1 takes the volume-weighted "
+        "average, and one whose patch determines no fit is set to 1 and takes it too.");
 
     m.def(
         "skin_normals",
@@ -593,61 +555,48 @@ NB_MODULE(_solver_ext, m) {
 
     m.def(
         "hpr_weights",
-        [](const In<Rows3d>& nodes_m, const In<i32_1d>& pptr, const In<i32_1d>& pidx,
-           const In<i32_1d>& slot_node, const Rows3f& w, const i32_1d& status, Stream stream,
-           const std::optional<In<i32_1d>>& active) {
+        [](const In<Rows3d>& nodes_mm, const In<i32_1d>& pptr, const In<i32_1d>& pidx,
+           const In<i32_1d>& slot_node, const Rows3f& w, const i8_1d& status,
+           const In<i32_1d>& active, Stream stream) {
             const std::size_t n_slots = pptr.shape(0) - 1;
             require(w.shape(0) == pidx.shape(0), "hpr_weights: w must be (nnz, 3)");
             require(slot_node.shape(0) == n_slots && status.shape(0) == n_slots,
                     "hpr_weights: slot_node/status must be per slot");
-            launch_hpr_weights(nodes_m.data(), pptr.data(), pidx.data(), slot_node.data(), w.data(),
-                               status.data(), data_or_null(active),
-                               active ? extent(*active) : narrow(n_slots), stream);
+            launch_hpr_weights(rows<double3>(nodes_mm), pptr.data(), pidx.data(), slot_node.data(),
+                               w.data(), status.data(), active.data(), extent(active), stream);
         },
-        native_call, dev("nodes_m"), dev("pptr"), dev("pidx"), dev("slot_node"), dev("w"),
-        dev("status"), nb::arg("stream"), dev("active") = nb::none(),
-        "Harmonic-constrained potential-recovery weights: grad_v[s] = sum_m w[s,m] v[m], with "
-        "nodes_m in metres so that the weights carry 1/m. "
-        "status is the rung the fit took, counted down from the widest basis: 0 harmonic cubic, "
-        "1 harmonic quadratic, 2 linear, 3 no gradient determined.");
+        native_call, dev("nodes_mm"), dev("pptr"), dev("pidx"), dev("slot_node"), dev("w"),
+        dev("status"), dev("active"), nb::arg("stream"),
+        "Harmonic-constrained potential-recovery weights of the slots in active: grad_v[s] = "
+        "sum_m w[s,m] v[m], per metre. status is the rung the fit took: 0 harmonic cubic, 1 "
+        "harmonic quadratic, 2 linear, 3 no gradient determined.");
 
     m.def(
         "hpr_grad",
-        [](const In<f64_2d>& v_block, const In<Rows3f>& w, const In<i32_1d>& pptr,
-           const In<i32_1d>& pidx, const In<i32_1d>& slot_node, const In<Interleaved>& dadt_nodes,
+        [](const In<f64_2d>& v, const In<Rows3f>& w, const In<i32_1d>& pptr,
+           const In<i32_1d>& pidx, const In<i32_1d>& slot_node, const In<Interleaved>& dadt,
            const std::vector<Rows3f>& e_slots, const f32_1d& work, Stream stream,
            const std::optional<In<i32_1d>>& active) {
-            const int k = block_width(e_slots.size(), "hpr_grad: bad list sizes");
-            const int stride = extent(v_block, 1);
-            require(stride >= k, "hpr_grad: v_block has fewer columns than placements");
-            const std::size_t n_nodes = v_block.shape(0);
+            const int k = block_width(v.shape(1), "hpr_grad: bad width");
             const std::size_t n_slots = pptr.shape(0) - 1;
-            const std::size_t kd = dadt_nodes.shape(1);
             require(w.shape(0) == pidx.shape(0), "hpr_grad: w must be (nnz, 3)");
             require(slot_node.shape(0) == n_slots, "hpr_grad: slot_node must be per slot");
-            require(dadt_nodes.shape(0) == n_nodes &&
-                        (kd == static_cast<std::size_t>(k) || kd == 1),
-                    "hpr_grad: dadt_nodes must be (n_nodes, k or 1, 3)");
-            require(work.shape(0) >= hpr_grad_work_size(narrow(n_nodes), k),
-                    "hpr_grad: work is smaller than hpr_grad_work_size");
-            const auto out = pointers<float*>(e_slots, k, n_slots,
-                                          "hpr_grad: e_slots must be k (n_slots, 3)");
-            launch_hpr_grad(v_block.data(), w.data(), pptr.data(), pidx.data(), slot_node.data(),
-                            dadt_nodes.data(), static_cast<std::int64_t>(3 * kd), kd == 1 ? 0 : 3,
-                            out.data(), narrow(n_slots), data_or_null(active),
-                            active ? extent(*active) : narrow(n_slots), k, stride, narrow(n_nodes),
-                            work.data(), stream);
+            require(dadt.shape(0) == v.shape(0) &&
+                        (dadt.shape(1) == v.shape(1) || dadt.shape(1) == 1),
+                    "hpr_grad: dadt must be (n_nodes, k or 1, 3)");
+            require(work.shape(0) >= 2 * v.size(), "hpr_grad: work must hold 2 n_nodes k");
+            launch_hpr_grad(v.data(), rows<float3>(w), pptr.data(), pidx.data(), slot_node.data(),
+                            rows<float3>(dadt), extent(dadt, 1),
+                            pack<float3>(e_slots, k, n_slots,
+                                         "hpr_grad: e_slots must be k (n_slots, 3)"),
+                            data_or_null(active), active ? extent(*active) : narrow(n_slots), k,
+                            extent(v), work.data(), stream);
         },
-        native_call, dev("v_block"), dev("w"), dev("pptr"), dev("pidx"), dev("slot_node"),
-        dev("dadt_nodes"), dev("e_slots"), dev("work"), nb::arg("stream"),
-        dev("active") = nb::none(),
+        native_call, dev("v"), dev("w"), dev("pptr"), dev("pidx"), dev("slot_node"), dev("dadt"),
+        dev("e_slots"), dev("work"), nb::arg("stream"), dev("active") = nb::none(),
         "Recovered E on slots from the nodal potential: E = -grad_v - dA/dt, with dA/dt taken "
-        "exactly at the node. dadt_nodes is interleaved "
-        "(n_nodes, k, 3), or (n_nodes, 1, 3) for one field every placement shares; work holds "
-        "hpr_grad_work_size float32s.");
-
-    m.def("hpr_grad_work_size", &hpr_grad_work_size, nb::arg("n_nodes"), nb::arg("k"),
-          "float32s of work hpr_grad needs.");
+        "exactly at the node. dadt is (n_nodes, k, 3), or (n_nodes, 1, 3) for one field every "
+        "placement shares. work holds 2 n_nodes k float32s.");
 
     m.def(
         "recover_nodes",
@@ -656,11 +605,11 @@ NB_MODULE(_solver_ext, m) {
             const int k = block_width(e_in.size(), "recover_nodes: bad list sizes");
             const std::size_t n_slots = ptr.shape(0) - 1;
             require(w.shape(0) == idx.shape(0), "recover_nodes: w must match idx");
-            const auto in = pointers<const float*>(e_in, k, e_in[0].shape(0),
-                                               "recover_nodes: e_in must be k (n_tet, 3)");
-            const auto out = pointers<float*>(e_slots, k, n_slots,
-                                          "recover_nodes: e_slots must be k (n_slots, 3)");
-            launch_recover_nodes(in.data(), w.data(), ptr.data(), idx.data(), out.data(),
+            launch_recover_nodes(pack<float3>(e_in, k, e_in[0].shape(0),
+                                              "recover_nodes: e_in must be k (n_tet, 3)"),
+                                 w.data(), ptr.data(), idx.data(),
+                                 pack<float3>(e_slots, k, n_slots,
+                                              "recover_nodes: e_slots must be k (n_slots, 3)"),
                                  narrow(n_slots), k, stream);
         },
         native_call, dev("e_in"), dev("w"), dev("ptr"), dev("idx"), dev("e_slots"),
@@ -677,16 +626,13 @@ NB_MODULE(_solver_ext, m) {
             const std::size_t n_tet = slot_of_corner.shape(0) / 4;
             require(slot_of_corner.shape(0) % 4 == 0,
                     "recover_elements: slot_of_corner must be (4 * n_tet,)");
-            require(reinterpret_cast<std::uintptr_t>(slot_of_corner.data()) % 16 == 0,
-                    "recover_elements: slot_of_corner must start 16-byte aligned");
             const char* bad = "recover_elements: e_out and magn_out must be k arrays of n_tet";
-            const auto in = pointers<const float*>(e_slots, k, e_slots[0].shape(0),
-                                               "recover_elements: e_slots must be k (n_slots, 3)");
-            const auto eo = optional_pack(e_out, k, n_tet, bad);
-            const auto mo = optional_pack(magn_out, k, n_tet, bad);
-            launch_recover_elements(in.data(), slot_of_corner.data(), eo.data(), mo.data(),
-                                    narrow(n_tet), data_or_null(active),
-                                    active ? extent(*active) : narrow(n_tet), k, stream);
+            launch_recover_elements(
+                pack<float3>(e_slots, k, e_slots[0].shape(0),
+                             "recover_elements: e_slots must be k (n_slots, 3)"),
+                rows<int4>(slot_of_corner), optional_pack<float3>(e_out, k, n_tet, bad),
+                optional_pack<float>(magn_out, k, n_tet, bad), data_or_null(active),
+                active ? extent(*active) : narrow(n_tet), k, stream);
         },
         native_call, dev("e_slots"), dev("slot_of_corner"), dev("e_out"), dev("magn_out"),
         nb::arg("stream"), dev("active") = nb::none(),

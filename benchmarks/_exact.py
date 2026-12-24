@@ -433,7 +433,7 @@ def solve(problem: Planar | Shell) -> Solved:
         ctx.mesh.tet_nodes.astype(np.int64),
         ctx.mesh.tet_tags,
     )
-    on_surface = cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, len(nodes))).astype(bool)
+    on_surface = cp.asnumpy(outer_boundary_nodes(ctx))
     v = p1_dirichlet(nodes, tets, tags, on_surface, problem.potential(nodes))
     e_raw = -np.einsum("ei,eik->ek", v[tets], p1_gradients(nodes, tets)[0])
     return Solved(problem, ctx, nodes, tets, tags, on_surface, v, e_raw)

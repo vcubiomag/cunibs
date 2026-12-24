@@ -25,7 +25,7 @@ from cunibs.solver import (
     SUMMARY_LAYOUT,
     accumulate_moments,
     basis_expand,
-    reconstruct_e_nodal_block,
+    reconstruct,
     rhs_assemble_parts,
 )
 from cunibs.uq.result import ConductivityUQResult, SobolMaps, check_output_names
@@ -601,9 +601,7 @@ def run_conductivity_uq(
             x_blk[:, c] = x_draw[:, 0]
 
         if not on_potential:
-            reconstruct_e_nodal_block(
-                x_blk, ctx.tet_nodes, ctx.g, dadt_shared, e_bufs, magns, stream
-            )
+            reconstruct(x_blk, ctx.tet_nodes, ctx.g, dadt_shared, e_bufs, magns, stream)
         if recovery is not None and rec is not None:
             apply_recovery_into(
                 recovery,

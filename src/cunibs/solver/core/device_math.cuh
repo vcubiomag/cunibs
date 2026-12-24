@@ -21,22 +21,10 @@
 // extents can outgrow an int, which on a head mesh happens well before the counts themselves do.
 template <typename T, typename Index = int>
 using Vec3View = cuda::std::mdspan<T, cuda::std::extents<Index, cuda::std::dynamic_extent, 3>>;
-template <typename T, typename Index = int>
-using Tet4View = cuda::std::mdspan<T, cuda::std::extents<Index, cuda::std::dynamic_extent, 4>>;
 // (n_tri, 3, 3): the three corner coordinates of each triangle of a surface.
 template <typename T, typename Index = int>
 using TriVertView =
     cuda::std::mdspan<T, cuda::std::extents<Index, cuda::std::dynamic_extent, 3, 3>>;
-// (n_tet, 4, 3): the P1 basis gradient of corner i of tetrahedron e. Also addressable per
-// corner c = 4e + i through a Vec3View, which is how the corner-centric kernels read it.
-template <typename T, typename Index = int>
-using TetGradView =
-    cuda::std::mdspan<T, cuda::std::extents<Index, cuda::std::dynamic_extent, 4, 3>>;
-// (n, K) row-major with K a compiled width. The CG and V-cycle operands are these.
-template <typename T, int K>
-using WidthView =
-    cuda::std::mdspan<T, cuda::std::extents<std::int64_t, cuda::std::dynamic_extent, K>>;
-
 // A view for a kernel that was never handed its row count: it reaches rows through an incidence
 // list that only names valid ones. The leading extent is the largest the index type can describe
 // beside the trailing extents, so every row such a list can name is in range.
@@ -47,20 +35,6 @@ __host__ __device__ constexpr View unsized(typename View::data_handle_type p) {
     Index inner = 1;
     for (cuda::std::size_t r = 1; r < Extents::rank(); ++r) inner *= Extents::static_extent(r);
     return View(p, cuda::std::numeric_limits<Index>::max() / inner);
-}
-
-// The four node ids of tetrahedron e as one 16-byte load. tet_nodes is always a contiguous
-// (n_tet, 4) allocation of its own, so every row starts 16-byte aligned.
-template <typename Index>
-__device__ __forceinline__ cuda::std::array<int, 4> load_tet_nodes(
-    Tet4View<const int, Index> tn, cuda::std::type_identity_t<Index> e) {
-    const int4 t = *reinterpret_cast<const int4*>(&tn(e, 0));
-    return {t.x, t.y, t.z, t.w};
-}
-
-// A tetrahedron's average of a nodal value, in the one order every element average uses.
-__device__ __forceinline__ float corner_mean(float a, float b, float c, float d) {
-    return 0.25f * (a + b + c + d);
 }
 
 // Three components passed around by value; the geometry kernels build and fold these, the helpers
@@ -198,22 +172,6 @@ __device__ __forceinline__ T closest_on_tri(const T* p, const T* a, const T* b, 
     return dot3(d, d);
 }
 
-// Per-placement pointers for the block stages, passed by value as a kernel argument.
-using ConstPtrPack = cuda::std::array<const float*, kMaxStageBlock>;
-using PtrPack = cuda::std::array<float*, kMaxStageBlock>;
-
-// Host side of the same: a launcher fills the first k slots from its caller's array and leaves the
-// rest null, since a kernel only ever reads the columns it was given a k for.
-template <typename T>
-cuda::std::array<T*, kMaxStageBlock> ptr_pack(T* const* src, int k) {
-    if (k < 0 || k > kMaxStageBlock) {
-        throw std::invalid_argument("a block stage takes at most kMaxStageBlock arrays");
-    }
-    cuda::std::array<T*, kMaxStageBlock> out{};
-    for (int c = 0; c < k; ++c) out[c] = src[c];
-    return out;
-}
-
 // An affine map by its rows: the point p goes to row . (p, 1) and the direction v to row . (v, 0).
 struct Affine {
     float4 row[3];
@@ -307,65 +265,6 @@ __device__ __forceinline__ cuda::std::array<float3, K> element_gradient(const do
                                   static_cast<float>(v1[c] - v0[c]) * g1));
     }
     return grad;
-}
-
-// Move the K contiguous values of one row of a (n, K) row-major operand as vector accesses.
-//
-// This is what keeps a wide block off the L1 request limit: scalar accesses ask for K separate
-// slices per thread, so a warp generates up to 32 distinct wavefronts for data occupying a
-// handful of sectors and the kernel stalls on request throughput long before DRAM. K is a power
-// of two and every operand starts at an allocation boundary, so a row's base is aligned to the
-// width being moved. The values and their order are unaffected.
-//
-// store_row deliberately takes a plain pointer: the V-cycle's smoother writes a buffer it also
-// reads at the row being written, and __restrict__ there would be a promise that call pattern
-// breaks.
-
-template <int K, typename T>
-__device__ __forceinline__ void load_row(const T* __restrict__ p, cuda::std::array<T, K>& v) {
-    constexpr bool kFp32 = cuda::std::is_same_v<T, float>;
-    if constexpr (kFp32 && K % 4 == 0) {
-#pragma unroll
-        for (int b = 0; b < K / 4; ++b) {
-            const float4 t = *reinterpret_cast<const float4*>(p + b * 4);
-            v[b * 4 + 0] = t.x;
-            v[b * 4 + 1] = t.y;
-            v[b * 4 + 2] = t.z;
-            v[b * 4 + 3] = t.w;
-        }
-    } else if constexpr (K % 2 == 0) {
-        using Pair = cuda::std::conditional_t<kFp32, float2, double2>;
-#pragma unroll
-        for (int b = 0; b < K / 2; ++b) {
-            const Pair t = *reinterpret_cast<const Pair*>(p + b * 2);
-            v[b * 2 + 0] = t.x;
-            v[b * 2 + 1] = t.y;
-        }
-    } else {
-#pragma unroll
-        for (int c = 0; c < K; ++c) v[c] = __ldg(p + c);
-    }
-}
-
-template <int K, typename T>
-__device__ __forceinline__ void store_row(T* p, const cuda::std::array<T, K>& v) {
-    constexpr bool kFp32 = cuda::std::is_same_v<T, float>;
-    if constexpr (kFp32 && K % 4 == 0) {
-#pragma unroll
-        for (int b = 0; b < K / 4; ++b) {
-            *reinterpret_cast<float4*>(p + b * 4) =
-                make_float4(v[b * 4 + 0], v[b * 4 + 1], v[b * 4 + 2], v[b * 4 + 3]);
-        }
-    } else if constexpr (K % 2 == 0) {
-        using Pair = cuda::std::conditional_t<kFp32, float2, double2>;
-#pragma unroll
-        for (int b = 0; b < K / 2; ++b) {
-            *reinterpret_cast<Pair*>(p + b * 2) = Pair{v[b * 2 + 0], v[b * 2 + 1]};
-        }
-    } else {
-#pragma unroll
-        for (int c = 0; c < K; ++c) p[c] = v[c];
-    }
 }
 
 // A fixed-order tree over one value per thread, returned to every thread of the block. Every

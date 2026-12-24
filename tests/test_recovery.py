@@ -60,9 +60,9 @@ def test_outer_boundary_matches_a_face_count(cp, refined_cube_mesh, boundary_fac
     """The boundary set is a set, so it must be exact rather than merely well-ordered."""
     from cunibs.fem import build_context, outer_boundary_nodes
 
-    mesh = build_context(refined_cube_mesh).mesh
-    tets = cp.asarray(mesh.tet_nodes)
-    got = cp.asnumpy(outer_boundary_nodes(tets, mesh.n_nodes)).astype(bool)
+    ctx = build_context(refined_cube_mesh)
+    mesh = ctx.mesh
+    got = cp.asnumpy(outer_boundary_nodes(ctx))
     expected = np.zeros(mesh.n_nodes, dtype=bool)
     expected[np.unique(boundary_faces(mesh.tet_nodes))] = True
     np.testing.assert_array_equal(got, expected)
@@ -88,7 +88,7 @@ def test_recovery_reproduces_a_linear_field(cp, cube_op):
 
     rec = apply_recovery(op, tets.shape[0], elements=[cp.asarray(field)])
     slots, elems = rec.E_slots, rec.E
-    interior = ~cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, nodes.shape[0])).astype(bool)
+    interior = ~cp.asnumpy(outer_boundary_nodes(ctx))
     inner_tet = interior[tets].all(axis=1)
     assert interior.sum() and inner_tet.sum()
 
@@ -108,7 +108,7 @@ def test_matches_a_numpy_transcription_of_simnibs(cp, cube_op):
     field = rng.normal(size=(tets.shape[0], 3)).astype(np.float32)
 
     slots = apply_recovery(op, tets.shape[0], elements=[cp.asarray(field)]).E_slots
-    is_boundary = cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, nodes.shape[0])).astype(bool)
+    is_boundary = cp.asnumpy(outer_boundary_nodes(ctx))
     expected = _numpy_spr(nodes, tets.astype(np.int64), field.astype(np.float64), is_boundary)
     np.testing.assert_allclose(cp.asnumpy(slots[0]), expected, atol=2e-5, rtol=2e-5)
 
@@ -333,7 +333,7 @@ def _check_tissue_boundary(cp, boundary_faces, ctx):
     tets, tags, n_nodes = ctx.mesh.tet_nodes, ctx.mesh.tet_tags, ctx.n_nodes
     assert np.unique(tags).size > 1, "fixture must carry more than one tag"
     slot_node = ensure_recovery(ctx, "spr_tissue").slot_node
-    got = cp.asnumpy(tissue_boundary_nodes(ctx.tet_nodes, n_nodes, slot_node)).astype(bool)
+    got = cp.asnumpy(tissue_boundary_nodes(ctx, slot_node))
 
     for tag in np.unique(tags):
         sub = tets[tags == tag]
@@ -396,11 +396,11 @@ def test_spr_tissue_matches_a_numpy_transcription_of_simnibs(
 def test_no_patch_is_rejected_by_a_guard_on_a_head(cp, patch_subject, mode):
     """Every fallback must be the boundary rule, which is the rule SimNIBS shares.
 
-    The kernel also rejects a patch on three tests SimNIBS has no counterpart for: fewer than four
-    incident tetrahedra, a non-positive Cholesky pivot, and a Lebesgue constant above 8. A slot
-    rejected that way is one where cuNIBS reports an average and SimNIBS a fit. Each rejection
-    lands in n_fallback alongside the boundary slots, so subtracting the boundary count isolates
-    them. Real anatomy is where thin structures actually occur.
+    The kernel also rejects a patch whose weights miss the fit's moments or have a Lebesgue
+    constant above 8, tests SimNIBS has no counterpart for. A slot rejected that way is one where
+    cuNIBS reports an average and SimNIBS a fit. Each rejection lands in n_fallback alongside the
+    boundary slots, so subtracting the boundary count isolates them. Real anatomy is where thin
+    structures actually occur.
     """
     from cunibs.fem import (
         TISSUE_SLOT_MODES,
@@ -412,9 +412,9 @@ def test_no_patch_is_rejected_by_a_guard_on_a_head(cp, patch_subject, mode):
     ctx = patch_subject.context
     op = ensure_recovery(ctx, mode)
     mask = (
-        tissue_boundary_nodes(ctx.tet_nodes, ctx.n_nodes, op.slot_node)
+        tissue_boundary_nodes(ctx, op.slot_node)
         if mode in TISSUE_SLOT_MODES
-        else outer_boundary_nodes(ctx.tet_nodes, ctx.n_nodes)
+        else outer_boundary_nodes(ctx)
     )
     assert op.n_fallback == int(cp.asnumpy(mask[op.slot_node]).sum())
 
@@ -555,19 +555,14 @@ def test_harmonic_patch_ladder_covers_every_slot(cp, harmonic_op):
 
 @pytest.mark.parametrize("shared", [False, True])
 def test_harmonic_block_matches_one_column_at_a_time(cp, harmonic_op, shared):
-    """Each column reads its own potential and dA/dt, or the one field every column shares.
-
-    The potential block may be wider than the placements, as a padded solve's is, so the extra
-    column is NaN to show it is never read.
-    """
+    """Each column reads its own potential and dA/dt, or the one field every column shares."""
     from cunibs.fem.recovery import RecoveredField, apply_recovery_into
 
     ctx, op = harmonic_op
     n_nodes, n_tet = ctx.mesh.n_nodes, ctx.mesh.tet_nodes.shape[0]
     k = 3
     rng = np.random.default_rng(14)
-    v = rng.standard_normal((n_nodes, k + 1))
-    v[:, k] = np.nan
+    v = rng.standard_normal((n_nodes, k))
     dadt = rng.standard_normal((n_nodes, 1 if shared else k, 3)).astype(np.float32)
 
     out = RecoveredField.allocate(op, n_tet, k)
@@ -676,15 +671,11 @@ def test_a_coplanar_patch_determines_no_gradient(cp):
     # Poisoned rather than zeroed, so the assertion sees the kernel's writes and not the
     # allocation's.
     w = cp.full((6, 3), cp.nan, dtype=cp.float32)
-    status = cp.empty(1, dtype=cp.int32)
+    status = cp.empty(1, dtype=cp.int8)
+    slot = cp.zeros(1, dtype=cp.int32)
+    stream = cp.cuda.get_current_stream().ptr
     hpr_weights(
-        nodes,
-        pptr,
-        pidx,
-        slot_node=cp.zeros(1, dtype=cp.int32),
-        w=w,
-        status=status,
-        stream=cp.cuda.get_current_stream().ptr,
+        nodes, pptr, pidx, slot_node=slot, w=w, status=status, active=slot, stream=stream
     )
 
     assert int(status[0]) == 3
@@ -794,7 +785,7 @@ def test_harmonic_beats_spr_across_a_conductivity_jump(cp, two_region_mesh, two_
     # average and a rule they share would dominate a comparison about the rules they do not.
     # Interface slots stay in: spr_tissue averages there too, but over one tissue alone, and how
     # that one-sided average compares to a global fit and a harmonic one is the question.
-    on_surface = cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, nodes.shape[0])).astype(bool)
+    on_surface = cp.asnumpy(outer_boundary_nodes(ctx))
     interior = ~on_surface[slot_node]
     at_interface = interior & np.isclose(nodes[slot_node][:, 2], z0)
     assert interior.sum() > 100

@@ -48,7 +48,7 @@ def run(ctx: _run.Context) -> dict:
     tags = np.asarray(mesh.tet_tags)
     tri, _, doubled, _ = pial(nodes, tets, tags)
 
-    on_outer = cp.asnumpy(outer_boundary_nodes(subject.context.tet_nodes, mesh.n_nodes)) > 0
+    on_outer = cp.asnumpy(outer_boundary_nodes(subject.context))
     surface_nodes = np.unique(tri)
     total = np.zeros_like(nodes)
     np.add.at(total, tri.ravel(), np.repeat(doubled, 3, axis=0))

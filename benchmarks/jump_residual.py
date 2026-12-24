@@ -223,7 +223,7 @@ def _surface(subject) -> np.ndarray:
     from cunibs.fem import outer_boundary_nodes
 
     ctx = subject.context
-    return cp.asnumpy(outer_boundary_nodes(ctx.tet_nodes, ctx.n_nodes)).astype(bool)
+    return cp.asnumpy(outer_boundary_nodes(ctx))
 
 
 def _cohort(cases: list[dict]) -> dict:

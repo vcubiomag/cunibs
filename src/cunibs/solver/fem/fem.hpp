@@ -53,38 +53,29 @@ constexpr int kMinPatchNodes = 16;
 void launch_patch_nodes(const int* ring_ptr, const int* ring_idx, int* out_ptr, int* out,
                         int n_slots, cudaStream_t stream);
 
-// E and |E| of k placements from their potentials and nodal dA/dt, averaged onto each element in
-// the kernel. g must be P1 basis gradients, whose four corners sum to zero: the kernel
-// differences the potential against corner 0 and never reads g[e, 0]. v_block is row-major
-// (n_nodes, k) float64, and dadt_nodes is interleaved (n_nodes, k, 3), or one (n_nodes, 3) field
-// every placement shares when `shared`. A null e_out[c] or magn_out[c] is not written.
-void launch_reconstruct_nodal_block(const double* v_block, const int* tet_nodes, const float* g,
-                                    const float* dadt_nodes, bool shared, float* const* e_out,
-                                    float* const* magn_out, int n_tet, int k,
-                                    cudaStream_t stream);
+// E and |E| on the elements for k placements, from their potentials v (n_nodes, k) and nodal dA/dt
+// (n_nodes, n_dadt), of which an element takes its nodes' mean. n_dadt is k, or 1 for one field
+// that every placement shares. A null column of e_out or magn_out is not written.
+void launch_reconstruct(const double* v, const int4* tet_nodes, const float3* g,
+                        const float3* dadt, int n_dadt, const Pack<float3>& e_out,
+                        const Pack<float>& magn_out, int n_tet, int k, cudaStream_t stream);
 
 // A "slot" is what a patch is fitted around: a node in the global mode, a (node, tissue) pair in
 // the tissue-restricted ones. The SPR entry points take a corner CSR over slots, in the same
 // c = 4e + i encoding rhs.cu uses; the harmonic ones take a CSR of patch nodes. Either way the
 // per-slot reduction order is fixed by the CSR's build.
 
-// Sets is_boundary[n] = 1 for every node of a face that only one tet owns; entries for other nodes
-// are left alone, so is_boundary arrives zeroed. ptr/idx is the node2corner map, over which
-// a face's owners are counted from the incidence list of one of its nodes.
-void launch_mark_outer_boundary(const int* tet_nodes, const int* ptr, const int* idx,
-                                int* is_boundary, int n_tet, cudaStream_t stream);
+// One scalar weight per corner, from a linear least-squares fit over each slot's patch. A slot
+// whose status is 1 on entry takes the volume-weighted average, and one whose patch determines no
+// fit is set to 1 and takes it too.
+void launch_spr_weights(const double3* barycenters_mm, const double3* nodes_mm, const float* vols,
+                        const int* ptr, const int* idx, const int* slot_node, float* w,
+                        std::int8_t* status, int n_slots, cudaStream_t stream);
 
-// One scalar weight per corner, from a linear least-squares fit over each slot's patch.
-// slot_node may be null when a slot is a node. is_boundary is indexed by node, not by slot, and
-// is read through slot_node. n_fallback counts slots that took the volume-weighted average.
-void launch_spr_weights(const double* nodes_mm, const int* tet_nodes, const float* vols,
-                        const int* ptr, const int* idx, const int* slot_node,
-                        const int* is_boundary, float* w, int* n_fallback, int n_slots,
-                        cudaStream_t stream);
-
-// e_slots[c] is (n_slots, 3); e_in[c] is (n_tet, 3). k <= kMaxStageBlock, every width compiled.
-void launch_recover_nodes(const float* const* e_in, const float* w, const int* ptr, const int* idx,
-                          float* const* e_slots, int n_slots, int k, cudaStream_t stream);
+// e_in is on the elements and e_slots on the slots.
+void launch_recover_nodes(const Pack<const float3>& e_in, const float* w, const int* ptr,
+                          const int* idx, const Pack<float3>& e_slots, int n_slots, int k,
+                          cudaStream_t stream);
 
 // Smoothed outward normals for the skin surface, one per triangle. node_ptr/node_idx is a CSR
 // over mesh nodes whose entries are triangle corner ids c = 3t + i, and whose order fixes the
@@ -94,34 +85,26 @@ void launch_skin_normals(const double* nodes_mm, const int* tris, const int* nod
                          cudaStream_t stream);
 
 // Harmonic-constrained potential recovery. pptr/pidx is a CSR of patch NODES per slot, not
-// corners, and w carries a 3-vector per entry: grad_v[s] = sum_m w[s,m] * v[m]. nodes_m is in
-// metres, unlike every other nodal input here: w differentiates, so it carries a length unit, and
-// E has to come out in V/m.
+// corners, and w carries a 3-vector per entry, per metre: grad_v[s] = sum_m w[s,m] * v[m].
 //
-// The fit takes the widest basis its patch can carry and drops a rung where it cannot. status[s]
-// records which one it took, counted down from the widest: 0 harmonic cubic, 1 harmonic quadratic,
-// 2 linear, 3 no gradient determined.
-// The fitted slots are active[0, n), or every slot when active is null and n is the slot count.
-void launch_hpr_weights(const double* nodes_m, const int* pptr, const int* pidx,
-                        const int* slot_node, float* w, int* status, const int* active, int n,
-                        cudaStream_t stream);
+// The slots active[0, n) are fitted, each in the widest basis its patch can carry, which status[s]
+// records: 0 harmonic cubic, 1 harmonic quadratic, 2 linear, 3 no gradient determined.
+void launch_hpr_weights(const double3* nodes_mm, const int* pptr, const int* pidx,
+                        const int* slot_node, float* w, std::int8_t* status, const int* active,
+                        int n, cudaStream_t stream);
 
-// v_block is row-major (n_nodes, stride) float64; stride is the width of v_block, which exceeds k
-// when the block was padded. Column c's dA/dt at node n starts at
-// dadt_nodes[n * dadt_row + c * dadt_column], so an interleaved (n_nodes, k, 3) block has strides
-// (3k, 3) and one field shared by every column has (3, 0). work holds hpr_grad_work_size.
-// Only the slots active[0, n) are written, or all n_slots when active is null.
-std::size_t hpr_grad_work_size(int n_nodes, int k);
-void launch_hpr_grad(const double* v_block, const float* w, const int* pptr, const int* pidx,
-                     const int* slot_node, const float* dadt_nodes, std::int64_t dadt_row,
-                     int dadt_column, float* const* e_slots, int n_slots, const int* active,
-                     int n, int k, int stride, int n_nodes, float* work, cudaStream_t stream);
+// v and dadt are as in launch_reconstruct, and work holds two floats per value of v. Only the slots
+// active[0, n) are written, or the first n when active is null.
+void launch_hpr_grad(const double* v, const float3* w, const int* pptr, const int* pidx,
+                     const int* slot_node, const float3* dadt, int n_dadt,
+                     const Pack<float3>& e_slots, const int* active, int n, int k, int n_nodes,
+                     float* work, cudaStream_t stream);
 
-// slot_of_corner is (4 * n_tet,): the slot each corner reads back from. A null e_out[c] or
-// magn_out[c] is not written.
-// Only the elements active[0, n) are written, or all n_tet when active is null.
-void launch_recover_elements(const float* const* e_slots, const int* slot_of_corner,
-                             float* const* e_out, float* const* magn_out, int n_tet,
+// slots holds the slot that each of an element's corners reads back from. A null column of e_out or
+// magn_out is not written. Only the elements active[0, n) are written, or the first n when active
+// is null.
+void launch_recover_elements(const Pack<const float3>& e_slots, const int4* slots,
+                             const Pack<float3>& e_out, const Pack<float>& magn_out,
                              const int* active, int n, int k, cudaStream_t stream);
 
 // verts is (n_tri, 3, 3), the three corner coordinates of each triangle; out_t is one distance
