@@ -101,8 +101,15 @@ conflicts = [
 ]
 
 [tool.ty.analysis]
-# Compiled, without stubs, or, for SimNIBS and its SciPy, installed in another environment.
-allowed-unresolved-imports = ["cuda.core.**", "cupy.cuda.**", "simnibs.**", "scipy.**"]
+# Compiled without stubs, or not part of the project's environment: SimNIBS with its SciPy, and
+# the documentation figures' Matplotlib.
+allowed-unresolved-imports = [
+    "cuda.core.**",
+    "cupy.cuda.**",
+    "matplotlib.**",
+    "scipy.**",
+    "simnibs.**",
+]
 
 [tool.ruff]
 line-length = 96

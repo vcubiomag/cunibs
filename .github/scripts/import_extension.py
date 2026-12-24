@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import sys
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 
@@ -11,7 +12,7 @@ solver = Path(package.origin).parent / "solver"
 # delvewheel ships msvcp140 in cunibs.libs and registers that directory from cunibs/__init__,
 # which this script does not run.
 libs = solver.parent.parent / "cunibs.libs"
-if libs.is_dir():
+if sys.platform == "win32" and libs.is_dir():
     os.add_dll_directory(str(libs))
 (path,) = [p for s in EXTENSION_SUFFIXES if (p := solver / f"_solver_ext{s}").exists()]
 spec = importlib.util.spec_from_file_location("_solver_ext", path)

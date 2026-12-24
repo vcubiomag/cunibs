@@ -28,6 +28,9 @@ Sync the environment with the `-local` extra that matches the toolkit, so CuPy u
 git clone https://github.com/vcubiomag/cunibs.git
 cd cunibs
 uv sync --extra cu13-local
+uv run ruff check
+uv run ruff format --check
+uv run ty check
 uv run pytest
 ```
 
