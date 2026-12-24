@@ -22,7 +22,7 @@ def mesh_arrays(refined_cube_subject):
     import cupy as cp
 
     ctx = refined_cube_subject.context
-    n_tet, n_nodes = int(ctx.tet_nodes.shape[0]), ctx.n_nodes
+    n_nodes = ctx.n_nodes
     rng = np.random.default_rng(0)
     return {
         "tet_nodes": cp.asnumpy(ctx.tet_nodes),
@@ -30,7 +30,7 @@ def mesh_arrays(refined_cube_subject):
         "idx": cp.asnumpy(ctx.node2corner_idx),
         "g": cp.asnumpy(ctx.g),
         "neg_vc": cp.asnumpy(ctx.neg_vc),
-        "dadt_elm": rng.standard_normal((n_tet, 3)).astype(np.float32),
+        "dadt": rng.standard_normal((n_nodes, 3)).astype(np.float32),
         "v": rng.standard_normal(n_nodes),
     }
 
@@ -50,34 +50,21 @@ def _sizes(mesh_arrays):
     return mesh_arrays["tet_nodes"].shape[0], mesh_arrays["v"].shape[0]
 
 
-def test_dadt_node_to_element_averages_the_four_corners(cp, dev, mesh_arrays, stream):
-    """dadt_elm[e] = ¼ Σᵢ dadt_nodes[tet_nodes[e,i]]."""
-    from cunibs.solver import dadt_node_to_element
-
-    n_tet, n_nodes = _sizes(mesh_arrays)
-    rng = np.random.default_rng(1)
-    dadt_nodes = rng.standard_normal((n_nodes, 3)).astype(np.float32)
-    out = cp.empty((n_tet, 3), dtype=cp.float32)
-    dadt_node_to_element(cp.asarray(dadt_nodes), dev["tet_nodes"], out, stream)
-
-    expected = dadt_nodes[mesh_arrays["tet_nodes"]].mean(axis=1)
-    np.testing.assert_allclose(cp.asnumpy(out), expected, rtol=1e-6)
-
-
 def rhs_reference(mesh_arrays, wg=None):
-    """b[node] = Σ_{corners c of node} dot(dadt_elm[c>>2], wg[c]), with wg = g·neg_vc."""
+    """b[node] = Σ_{corners c of node} dot(mean of dadt over element c>>2, wg[c]), with
+    wg = g·neg_vc."""
     tet_nodes = mesh_arrays["tet_nodes"]
     corner_g = (
         mesh_arrays["g"] * mesh_arrays["neg_vc"][:, None, None] if wg is None else wg
     ).reshape(-1, 3)
-    dadt_per_corner = np.repeat(mesh_arrays["dadt_elm"], 4, axis=0)
-    q = (dadt_per_corner.astype(np.float64) * corner_g.astype(np.float64)).sum(axis=1)
+    dadt_elm = mesh_arrays["dadt"].astype(np.float64)[tet_nodes].mean(axis=1)
+    q = (np.repeat(dadt_elm, 4, axis=0) * corner_g.astype(np.float64)).sum(axis=1)
     b = np.zeros(_sizes(mesh_arrays)[1])
     np.add.at(b, tet_nodes.ravel(), q)
     return b
 
 
-def _rhs_assemble(cp, dev, dadt_elm, stream, part=None, n_parts=1):
+def _rhs_assemble(cp, dev, stream, part=None, n_parts=1):
     """The per-element assembly the UQ draws use: one right-hand side per part of the mesh."""
     from cunibs.solver import rhs_assemble_parts
 
@@ -85,8 +72,9 @@ def _rhs_assemble(cp, dev, dadt_elm, stream, part=None, n_parts=1):
     b = cp.empty((n_parts, int(dev["v"].shape[0])), dtype=cp.float32)
     part = cp.zeros(n_tet, dtype=cp.int8) if part is None else part
     rhs_assemble_parts(
-        dadt_elm, dev["g"], dev["neg_vc"], part, dev["ptr"], dev["idx"], b, stream
-    )
+        dev["dadt"], dev["g"], dev["neg_vc"], part, dev["tet_nodes"], dev["ptr"], dev["idx"], b,
+        stream,
+    )  # fmt: skip
     return b
 
 
@@ -94,36 +82,25 @@ def test_rhs_assemble_parts_matches_numpy(cp, dev, mesh_arrays, stream):
     """Each part's right-hand side is the assembly over that part's elements alone."""
     n_tet, _ = _sizes(mesh_arrays)
     part = np.random.default_rng(2).integers(0, 3, n_tet).astype(np.int8)
-    b = cp.asnumpy(_rhs_assemble(cp, dev, dev["dadt_elm"], stream, cp.asarray(part), 3))
+    b = cp.asnumpy(_rhs_assemble(cp, dev, stream, cp.asarray(part), 3))
     wg = mesh_arrays["g"] * mesh_arrays["neg_vc"][:, None, None]
     for q in range(3):
         ref = rhs_reference(mesh_arrays, wg * (part == q)[:, None, None])
         np.testing.assert_allclose(b[q], ref, rtol=1e-4, atol=1e-5 * np.abs(ref).max())
-    whole = cp.asnumpy(_rhs_assemble(cp, dev, dev["dadt_elm"], stream))[0]
+    whole = cp.asnumpy(_rhs_assemble(cp, dev, stream))[0]
     ref = rhs_reference(mesh_arrays)
     np.testing.assert_allclose(whole, ref, rtol=1e-4, atol=1e-5 * np.abs(ref).max())
 
 
-def test_rhs_operator_matches_the_element_assembly(
-    cp, refined_cube_subject, dev, mesh_arrays, stream
-):
-    """B a must equal the per-element assembly fed the element average of the same nodal field."""
-    from cunibs.solver import dadt_node_to_element, rhs_operator_apply
+def test_rhs_operator_matches_numpy(cp, refined_cube_subject, dev, mesh_arrays, stream):
+    """B a must equal the per-element assembly of the same nodal field."""
+    from cunibs.solver import rhs_operator_apply
 
     ctx = refined_cube_subject.context
-    n_tet, n_nodes = _sizes(mesh_arrays)
-    rng = np.random.default_rng(4)
-    nodal = cp.asarray(rng.standard_normal((n_nodes, 3)).astype(np.float32))
-
-    b = cp.empty((n_nodes, 1), dtype=cp.float32)
-    rhs_operator_apply(ctx.rhs_indptr, ctx.rhs_op, nodal.reshape(n_nodes, 1, 3), b, stream)
-
-    elm = cp.empty((n_tet, 3), dtype=cp.float32)
-    dadt_node_to_element(nodal, dev["tet_nodes"], elm, stream)
-    by_element = cp.asnumpy(_rhs_assemble(cp, dev, elm, stream)[0])
-    np.testing.assert_allclose(
-        cp.asnumpy(b[:, 0]), by_element, rtol=1e-5, atol=1e-6 * np.abs(by_element).max()
-    )
+    b = cp.empty((ctx.n_nodes, 1), dtype=cp.float32)
+    rhs_operator_apply(ctx.rhs_indptr, ctx.rhs_op, dev["dadt"][:, None], b, stream)
+    ref = rhs_reference(mesh_arrays)
+    np.testing.assert_allclose(cp.asnumpy(b[:, 0]), ref, atol=1e-6 * np.abs(ref).max())
 
 
 def test_reconstruct_e_nodal_block_skips_an_output_without_moving_the_other(
@@ -267,10 +244,7 @@ def _assert_pattern_matches_numpy(cp, nodes, tets):
     return int(cp.diff(ptr).max()) * 4
 
 
-# The patch mesh's widest segment is 280 candidates, so only these fans reach the wider classes.
-# 400 is 1600 candidates, past the common pad but still sorted in shared memory. 20480 is the centre
-# of the finest analytic sphere: its 81920 candidates outgrow the shared memory of any GPU's block,
-# so it takes the global-memory class whatever the pads are.
+# The patch mesh's widest node has 70 tetrahedra. 20480 is the centre of the finest analytic sphere.
 _FAN_SIZES = [400, 20480]
 
 
@@ -281,33 +255,23 @@ def test_pattern_builds_segments_of_any_width(cp, n_fan):
     assert _assert_pattern_matches_numpy(cp, nodes, tets) == 4 * n_fan
 
 
-def test_patch_csr_builds_a_wide_segment(cp):
-    """The patch gather reaches the same sort through a different gather, so it needs its own
-    segments past the shared-memory class.
-
-    On a fan every patch is wide: the centre's first ring is the whole mesh, and every ring node's
+def test_patches_are_the_rings_or_their_unions(cp):
+    """On a fan every patch is wide: the centre's first ring is the whole mesh, and every ring node's
     ring is too small to keep and grows through the centre's and the apex's.
     """
     from cunibs.fem.assembly import build_node2corner, incident_node_csr
-    from cunibs.solver import count_patch_csr, fill_patch_csr
+    from cunibs.fem.recovery import node_patches, tissue_slots
 
     nodes, tets = _fan_mesh(5000)
     d_tets = cp.asarray(tets)
-    r1_ptr, r1_idx = incident_node_csr(d_tets, *build_node2corner(d_tets, len(nodes)))
-    # A one-tissue mesh has one slot per node, so each first-ring entry is its own node's slot.
-    neighbour = r1_idx
-    min_nodes = 16
+    # One tissue has a slot per node, numbered alike.
+    out_ptr, out_idx = node_patches(tissue_slots(d_tets, cp.ones(len(tets), dtype=cp.int32)))
 
-    stream = cp.cuda.get_current_stream().ptr
-    out_ptr = cp.empty(len(nodes) + 1, dtype=cp.int32)
-    nnz = count_patch_csr(r1_ptr, r1_idx, neighbour, min_nodes, out_ptr, stream)
-    out_idx = cp.empty(nnz, dtype=cp.int32)
-    fill_patch_csr(r1_ptr, r1_idx, neighbour, min_nodes, out_ptr, out_idx, stream)
-
-    ptr, idx = cp.asnumpy(r1_ptr), cp.asnumpy(r1_idx)
+    rings = incident_node_csr(d_tets, *build_node2corner(d_tets, len(nodes)))
+    ptr, idx = map(cp.asnumpy, rings)
     rings = [idx[ptr[s] : ptr[s + 1]] for s in range(len(nodes))]
     expected = [
-        ring if ring.size >= min_nodes else np.unique(np.concatenate([rings[n] for n in ring]))
+        ring if ring.size >= 16 else np.unique(np.concatenate([rings[n] for n in ring]))
         for ring in rings
     ]
     assert min(e.size for e in expected) > 5000
@@ -374,20 +338,6 @@ def test_skin_normals_on_an_empty_surface(cube_mesh):
         np.empty(0, dtype=np.int32),
     )
     assert build_context(skinless).skin_tri_normals.shape == (0, 3)
-
-
-def test_tet_lowest_node_matches_a_numpy_gather(cp, refined_cube_mesh):
-    """The Morton sort key: the smallest permuted node index over a tetrahedron's four nodes."""
-    from cunibs.solver import tet_lowest_node
-
-    tets = refined_cube_mesh.tet_nodes
-    inverse = np.random.default_rng(3).permutation(refined_cube_mesh.n_nodes).astype(np.int32)
-
-    lowest = cp.empty(tets.shape[0], dtype=cp.int32)
-    tet_lowest_node(
-        cp.asarray(inverse), cp.asarray(tets), lowest, cp.cuda.get_current_stream().ptr
-    )
-    np.testing.assert_array_equal(cp.asnumpy(lowest), inverse[tets].min(axis=1))
 
 
 @pytest.mark.parametrize("tolerance", [float("nan"), -1e-6])

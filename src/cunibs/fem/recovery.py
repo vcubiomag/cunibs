@@ -51,19 +51,19 @@ outside the head. It would not carry to a problem with interior current sources.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
 import cupy as cp
 
 from cunibs._memory import build_arena
-from cunibs.fem.assembly import build_node2corner, incident_node_csr
+from cunibs.fem.assembly import build_node2corner, build_rows, incident_node_csr
 from cunibs.solver import (
-    count_patch_csr,
-    fill_patch_csr,
     hpr_grad,
     hpr_grad_work_size,
     hpr_weights,
     mark_outer_boundary,
+    patch_nodes,
     recover_elements,
     recover_nodes,
     spr_weights,
@@ -225,58 +225,16 @@ def tissue_slots(tet_nodes: cp.ndarray, tet_tags: cp.ndarray) -> TissueSlots:
     )
 
 
-# Escalate to the 2-ring below this many patch nodes. A fit over a patch barely larger than its
-# basis interpolates rather than averages, so a determined but too-flat patch passes the pivot test
-# and still returns weights of order 1e10. 16 gives the quadratic rung's 9 terms that margin, and
-# leaves the great majority of a head mesh's slots on the cubic rung, which wants 20 nodes for its
-# 16 terms.
-_MIN_PATCH_NODES = 16
+def node_patches(slots: TissueSlots) -> tuple[cp.ndarray, cp.ndarray]:
+    """The slots at whose nodes each slot's potential is fitted, in increasing order, as a CSR.
 
-
-def _neighbour_slots(
-    r1_ptr: cp.ndarray,
-    r1_idx: cp.ndarray,
-    slot_key: cp.ndarray,
-    slot_tag: cp.ndarray,
-    stride: int,
-) -> cp.ndarray:
-    """For each first-ring entry, the slot of the same tissue centred on that node.
-
-    Every such slot exists: a first-ring node was reached through a tetrahedron of the slot's own
-    tissue, so it carries that tissue itself.
+    They are the corners of the slot's own tetrahedra, grown by one ring where those are few. With
+    its corners named by their slots, the mesh is cut along its tissue interfaces, so a ring stays
+    in one tissue.
     """
-    counts = cp.diff(r1_ptr)
-    owner = cp.repeat(cp.arange(int(counts.shape[0]), dtype=cp.int32), counts)
-    key = r1_idx.astype(cp.int64) * stride + slot_tag[owner].astype(cp.int64)
-    return cp.searchsorted(slot_key, key).astype(cp.int32)
-
-
-def node_patches(ctx: SolverContext, slots: TissueSlots) -> tuple[cp.ndarray, cp.ndarray]:
-    """Build the per-slot node patch the potential is fitted over.
-
-    Starts from the nodes of the slot's own tetrahedra and grows to the next ring wherever that
-    holds fewer than ``_MIN_PATCH_NODES``. Growing means taking the union of the neighbours' own
-    first rings, which reaches the same nodes as re-walking the same-tissue tetrahedra around the
-    slot without touching the mesh a second time.
-
-    Returns ``(pptr, pidx)``. The patch is emitted sorted by node within each slot, so the
-    reduction order every weight and field is built on is fixed by construction.
-    """
-    n_slots = int(slots.slot_node.shape[0])
-    if n_slots == 0:
-        return cp.zeros(1, dtype=cp.int32), cp.empty(0, dtype=cp.int32)
-
-    r1_ptr, r1_idx = incident_node_csr(ctx.tet_nodes, slots.ptr, slots.idx)
-    stride = int(slots.slot_tag.max()) + 1
-    slot_key = slots.slot_node.astype(cp.int64) * stride + slots.slot_tag.astype(cp.int64)
-    neighbour = _neighbour_slots(r1_ptr, r1_idx, slot_key, slots.slot_tag, stride)
-
-    stream = cp.cuda.get_current_stream().ptr
-    pptr = cp.empty(n_slots + 1, dtype=cp.int32)
-    nnz = count_patch_csr(r1_ptr, r1_idx, neighbour, _MIN_PATCH_NODES, pptr, stream)
-    pidx = cp.empty(nnz, dtype=cp.int32)
-    fill_patch_csr(r1_ptr, r1_idx, neighbour, _MIN_PATCH_NODES, pptr, pidx, stream)
-    return pptr, pidx
+    cut_tets = slots.slot_of_corner.reshape(-1, 4)
+    ring_ptr, ring_idx = incident_node_csr(cut_tets, slots.ptr, slots.idx)
+    return build_rows(partial(patch_nodes, ring_ptr, ring_idx), int(ring_ptr.shape[0]) - 1)
 
 
 @dataclass(frozen=True, eq=False)
@@ -377,15 +335,16 @@ def _build_harmonic_operator(
     """
     with build_arena() as arena:
         slots = tissue_slots(ctx.tet_nodes, ctx.tet_tags)
-        pptr, pidx = node_patches(ctx, slots)
+        patch_ptr, patch_slots = node_patches(slots)
         n_slots = int(slots.slot_node.shape[0])
         with arena.resident():
-            w = cp.empty((int(pidx.shape[0]), 3), dtype=cp.float32)
+            patch = slots.slot_node[patch_slots]
+            w = cp.empty((int(patch.shape[0]), 3), dtype=cp.float32)
             status = cp.full(n_slots, -1, dtype=cp.int32)
         op = RecoveryOperator(
             mode="harmonic",
-            ptr=arena.keep(pptr),
-            idx=arena.keep(pidx),
+            ptr=arena.keep(patch_ptr),
+            idx=patch,
             w=w,
             slot_of_corner=arena.keep(slots.slot_of_corner),
             slot_node=arena.keep(slots.slot_node),

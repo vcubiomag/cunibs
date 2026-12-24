@@ -46,20 +46,17 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/amg/block_cg.cu
   src/cunibs/solver/amg/coarsen.cu
   src/cunibs/solver/amg/slot_csr.cu
-  src/cunibs/solver/fem/gradient.cu
+  src/cunibs/solver/fem/assembly.cu
   src/cunibs/solver/fem/pattern.cu
   src/cunibs/solver/fem/rhs.cu
-  src/cunibs/solver/fem/stiffness.cu
   src/cunibs/solver/fem/reconstruct.cu
   src/cunibs/solver/fem/recovery.cu
-  src/cunibs/solver/fem/reorder.cu
   src/cunibs/solver/fem/raycast.cu
   src/cunibs/solver/fem/skin.cu
   src/cunibs/solver/fem/tree.cu
   src/cunibs/solver/fem/region_stats.cu
   src/cunibs/solver/fem/warm_start.cu
   src/cunibs/solver/coil/dadt.cu
-  src/cunibs/solver/coil/dadt_element.cu
   src/cunibs/solver/coil/place.cu
   src/cunibs/solver/coil/contact.cu
   src/cunibs/solver/coil/clearance.cu
@@ -85,10 +82,6 @@ if(MSVC)
   target_compile_options(_solver_ext PRIVATE
     "$<$<COMPILE_LANGUAGE:CXX>:${_msvc_flags}>"
     "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${_msvc_flags_nvcc}>")
-  # CUB instantiates its force-inlined host dispatch once per target architecture, and MSVC 14.44
-  # takes over an hour to inline pattern.cu's. CTK 12 rejects the MSVC releases that do not.
-  set_source_files_properties(src/cunibs/solver/fem/pattern.cu
-    PROPERTIES COMPILE_OPTIONS "-Xcompiler=/Ob0")
 else()
   # -Xcompiler only reaches the host half of a .cu, which is where the unused-parameter and
   # sign-compare classes live. Device-side mistakes and ignored CUDA return codes are not

@@ -25,7 +25,6 @@ from cunibs.solver import (
     SUMMARY_LAYOUT,
     accumulate_moments,
     basis_expand,
-    dadt_node_to_element,
     reconstruct_e_nodal_block,
     rhs_assemble_parts,
 )
@@ -133,18 +132,6 @@ def _share_kernel(involved: bytes, first_order: bytes, tissues: int) -> cp.Eleme
     )
 
 
-def _dadt_node_to_elm(dadt_nodes: cp.ndarray, tet_nodes: cp.ndarray) -> cp.ndarray:
-    """Average nodal dA/dt over each tetrahedron."""
-    dadt_elm = cp.empty((int(tet_nodes.shape[0]), 3), dtype=cp.float32)
-    dadt_node_to_element(
-        cp.ascontiguousarray(dadt_nodes),
-        tet_nodes,
-        dadt_elm,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return dadt_elm
-
-
 def _placement_rhs(
     ctx: SolverContext, pre: ConductivityUQPrecompute, dadt_nodes: cp.ndarray
 ) -> cp.ndarray:
@@ -156,10 +143,11 @@ def _placement_rhs(
     """
     parts = cp.empty((pre.terms.n_terms, ctx.n_nodes), dtype=cp.float32)
     rhs_assemble_parts(
-        _dadt_node_to_elm(dadt_nodes, ctx.tet_nodes),
+        dadt_nodes,
         ctx.g,
         pre.neg_vc,
         pre.tet_part,
+        ctx.tet_nodes,
         ctx.node2corner_ptr,
         ctx.node2corner_idx,
         parts,

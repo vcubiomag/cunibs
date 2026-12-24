@@ -13,9 +13,6 @@ void launch_dadt_block(const double3* pos_m, const double3* mom, const double* t
                        int n_dip, int k, const double3* nodes_mm, int n_nodes, float3* out,
                        float didt, cudaStream_t stream);
 
-void launch_dadt_element_average(const float* dadt_nodes, const int* tet_nodes, float* dadt_elm,
-                                 int n_tet, cudaStream_t stream);
-
 // handles may be null, for callers that want only the scalp projection and normal; the frame
 // then takes an arbitrary but deterministic in-plane axis. degenerate (n_pl) is set to 1 where
 // a supplied handle left the in-plane axis undefined and that same fallback was used instead;

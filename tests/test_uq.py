@@ -49,12 +49,12 @@ def test_the_affine_operator_is_the_stiffness_at_its_conductivities(
 
 def _dense_gray_matter_peak(cp, ctx, coil, placement, stiffness, sigma_by_tag):
     """The gray-matter peak ``|E|`` of a dense fp64 solve at explicit per-tag conductivities."""
-    from cunibs.fem.assembly import gradient_operator
+    from cunibs.fem.assembly import tet_geometry
     from cunibs.fem.placement import coil_dadt_at_nodes
 
     transform = placement.matrix
     dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, transform, 1e6, ctx.nodes_mm)
-    g, vols = map(cp.asnumpy, gradient_operator(ctx.nodes_mm, ctx.tet_nodes))
+    g, vols, _ = map(cp.asnumpy, tet_geometry(ctx.nodes_mm, ctx.tet_nodes))
     tets, tags = cp.asnumpy(ctx.tet_nodes), cp.asnumpy(ctx.tet_tags)
     dadt_elm = cp.asnumpy(dadt).astype(np.float64)[tets].mean(axis=1)
     sigma = np.array([sigma_by_tag[int(t)] for t in tags])

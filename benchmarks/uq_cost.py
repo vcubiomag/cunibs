@@ -32,11 +32,10 @@ def _naive_draw(subject, coil, placement, operator, tags):
     import cupy as cp
 
     # Internal: the assembly and solver setup a draw-specific operator needs.
-    from cunibs.fem.assembly import TISSUE_CONDUCTIVITY, assemble_stiffness, gradient_operator
-    from cunibs.fem.solve import build_rhs_operator, prepare_solver
+    from cunibs.fem.assembly import TISSUE_CONDUCTIVITY, fill_stiffness, stiffness_pattern
+    from cunibs.fem.solve import prepare_solver
 
     ctx = subject.context
-    g, vols = gradient_operator(ctx.nodes_mm, ctx.tet_nodes)
     nominal = np.zeros(max(TISSUE_CONDUCTIVITY) + 1)
     for tag, s in TISSUE_CONDUCTIVITY.items():
         nominal[tag] = s
@@ -44,21 +43,15 @@ def _naive_draw(subject, coil, placement, operator, tags):
     def draw(sigma):
         lut = nominal.copy()
         lut[list(tags)] = sigma
-        cond = cp.asarray(lut)[ctx.tet_tags]
-        a = assemble_stiffness(
-            g,
-            vols,
-            cond,
-            ctx.n_nodes,
-            ctx.tet_nodes,
-            (ctx.node2corner_ptr, ctx.node2corner_idx),
-        )
+        cond = cp.asarray(lut, dtype=cp.float32)[ctx.tet_tags]
+        csr = (ctx.node2corner_ptr, ctx.node2corner_idx)
+        a = stiffness_pattern(ctx.tet_nodes, ctx.n_nodes, *csr)
+        rhs_op = cp.empty((a.nnz, 4), dtype=cp.float32)
+        fill_stiffness(a, ctx.g, ctx.vols * cond, ctx.tet_nodes, *csr, rhs_op)
         rebuilt = dataclasses.replace(
             ctx,
             solver=prepare_solver(a),
-            rhs_op=build_rhs_operator(
-                a, g, -(vols * cond), ctx.tet_nodes, ctx.node2corner_ptr, ctx.node2corner_idx
-            ),
+            rhs_op=rhs_op,
             rhs_indptr=a.indptr,
         )
         _data.solve(rebuilt, coil, [placement], recovery=operator)

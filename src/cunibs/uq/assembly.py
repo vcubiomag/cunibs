@@ -19,8 +19,7 @@ from cunibs._memory import build_arena
 from cunibs.fem.assembly import (
     assemble_stiffness,
     conductivity_per_tet,
-    fill_stiffness_values,
-    gradient_operator,
+    fill_stiffness,
     stiffness_pattern,
 )
 from cunibs.fem.solve import (
@@ -103,10 +102,9 @@ class ConductivityUQPrecompute:
             cond = conductivity_per_tet(ctx.tet_tags)
             for tag, value in zip(self.perturbed_tags, np.ravel(sigma), strict=True):
                 cond[ctx.tet_tags == tag] = value
-            g, vols = gradient_operator(ctx.nodes_mm, ctx.tet_nodes)
             a = assemble_stiffness(
-                g,
-                vols,
+                ctx.g,
+                ctx.vols,
                 cond,
                 int(ctx.n_nodes),
                 ctx.tet_nodes,
@@ -121,7 +119,6 @@ def _stiffness_parts(
     """The stiffness split by tissue: its pattern, and values ``(1 + P, nnz)``, the base (the
     tissues held fixed, at nominal σ) then each perturbed tissue at unit σ."""
     tets, ptr, idx = ctx.tet_nodes, ctx.node2corner_ptr, ctx.node2corner_idx
-    g, vols = gradient_operator(ctx.nodes_mm, tets)
     pattern = stiffness_pattern(tets, int(ctx.n_nodes), ptr, idx)
 
     # Every component is assembled over the whole mesh with zero conductivity outside its own
@@ -129,9 +126,9 @@ def _stiffness_parts(
     parts = cp.empty((1 + len(perturbed_tags), pattern.nnz), dtype=cp.float32)
     fixed = conductivity_per_tet(ctx.tet_tags)
     fixed[cp.isin(ctx.tet_tags, cp.asarray(perturbed_tags))] = 0.0
-    conds = [fixed, *((ctx.tet_tags == tag).astype(cp.float64) for tag in perturbed_tags)]
+    conds = [fixed, *((ctx.tet_tags == tag).astype(cp.float32) for tag in perturbed_tags)]
     for i, cond in enumerate(conds):
-        fill_stiffness_values(pattern, g, vols, cond, tets, ptr, idx)
+        fill_stiffness(pattern, ctx.g, ctx.vols * cond, tets, ptr, idx)
         parts[i] = pattern.data
     return pattern, parts
 
@@ -153,7 +150,7 @@ def build_conductivity_uq_precompute(
         )
 
     tet_part = cp.zeros(ctx.tet_tags.shape, dtype=cp.int8)
-    cond = conductivity_per_tet(ctx.tet_tags).astype(cp.float32)
+    cond = conductivity_per_tet(ctx.tet_tags)
     for t, tag in enumerate(perturbed_tags):
         tet_part[ctx.tet_tags == tag] = t + has_base
         cond[ctx.tet_tags == tag] = 1.0

@@ -65,7 +65,6 @@ using Rows4f = Dev<float, -1, 4>;
 using Rows4i = Dev<int32_t, -1, 4>;
 using Tets = Rows4i;
 using Tris = Dev<int32_t, -1, 3>;
-using TetGradd = Dev<double, -1, 4, 3>;
 using TetGradf = Dev<float, -1, 4, 3>;
 using TriVertsd = Dev<double, -1, 3, 3>;
 using TriVerts = Dev<float, -1, 3, 3>;
@@ -375,18 +374,19 @@ NB_MODULE(_solver_ext, m) {
             "block's others.");
 
     m.def(
-        "p1_gradients",
-        [](const In<Rows3d>& nodes_mm, const In<Tets>& tet_nodes, const TetGradd& g,
-           const f64_1d& vols, Stream stream) {
+        "tet_geometry",
+        [](const In<Rows3d>& nodes_mm, const In<Tets>& tet_nodes, const TetGradf& g,
+           const f32_1d& vols, const Rows3d& centers_mm, Stream stream) {
             const std::size_t n_tet = tet_nodes.shape(0);
-            require(g.shape(0) == n_tet && vols.shape(0) == n_tet,
-                    "p1_gradients: g and vols must have one entry per tet");
-            launch_p1_gradients(nodes_mm.data(), tet_nodes.data(), g.data(), vols.data(),
-                                narrow(n_tet), stream);
+            require(g.shape(0) == n_tet && vols.shape(0) == n_tet && centers_mm.shape(0) == n_tet,
+                    "tet_geometry: g, vols and centers_mm must have one entry per tet");
+            launch_tet_geometry(rows<double3>(nodes_mm), rows<int4>(tet_nodes), rows<float3>(g),
+                                vols.data(), rows<double3>(centers_mm), narrow(n_tet), stream);
         },
-        native_call, dev("nodes_mm"), dev("tet_nodes"), dev("g"), dev("vols"), nb::arg("stream"),
-        "P1 basis-function gradients (n_tet, 4, 3) in 1/m and element volumes in m^3, from node "
-        "coordinates in millimetres; writes into caller-allocated g/vols.");
+        native_call, dev("nodes_mm"), dev("tet_nodes"), dev("g"), dev("vols"), dev("centers_mm"),
+        nb::arg("stream"),
+        "Per tetrahedron, its P1 basis functions' gradients (n_tet, 4, 3) in 1/m, volume in m^3 "
+        "and barycentre in mm, from node coordinates in mm.");
 
     m.def(
         "dadt_block",
@@ -408,23 +408,6 @@ NB_MODULE(_solver_ext, m) {
         "(m) and moments, and (k, 4, 4) coil-to-head affines in mm.");
 
     m.def(
-        "rhs_operator_fill",
-        [](const In<TetGradd>& g, const In<f64_1d>& scale, const In<Tets>& tet_nodes,
-           const In<i32_1d>& ptr, const In<i32_1d>& idx, const In<i32_1d>& indptr,
-           const In<i32_1d>& indices, const Rows4f& op, Stream stream) {
-            require(op.shape(0) == indices.shape(0) && ptr.shape(0) == indptr.shape(0) &&
-                        scale.shape(0) == g.shape(0) && tet_nodes.shape(0) == g.shape(0),
-                    "rhs_operator_fill: shape mismatch");
-            launch_rhs_operator_fill(g.data(), scale.data(), tet_nodes.data(), ptr.data(),
-                                     idx.data(), indptr.data(), indices.data(), op.data(),
-                                     extent(indptr) - 1, stream);
-        },
-        native_call, dev("g"), dev("scale"), dev("tet_nodes"), dev("ptr"), dev("idx"),
-        dev("indptr"), dev("indices"), dev("op"), nb::arg("stream"),
-        "Build the forward RHS operator over the stiffness pattern: op is (nnz, 4), each row a "
-        "packed (Bx, By, Bz, column); scale is neg_vc / 4 in float64.");
-
-    m.def(
         "rhs_operator_apply",
         [](const In<i32_1d>& indptr, const In<Rows4f>& op, const In<Interleaved>& a,
            const f32_2d& b, Stream stream) {
@@ -432,126 +415,79 @@ NB_MODULE(_solver_ext, m) {
             const int k = block_width(a.shape(1), "rhs_operator_apply: bad block size");
             require(a.shape(0) == n_nodes && b.shape(0) == n_nodes && extent(b, 1) == k,
                     "rhs_operator_apply: shape mismatch");
-            launch_rhs_operator(indptr.data(), op.data(), a.data(), b.data(), narrow(n_nodes), k,
-                                stream);
+            launch_rhs_operator(indptr.data(), rows<float4>(op), a.data(), b.data(),
+                                narrow(n_nodes), k, stream);
         },
         native_call, dev("indptr"), dev("op"), dev("a"), dev("b"), nb::arg("stream"),
         "b = B a for an interleaved (n_nodes, k, 3) nodal dA/dt; writes row-major (n_nodes, k) "
         "float32. Each column's sum order is independent of k.");
 
     m.def(
-        "dadt_node_to_element",
-        [](const In<Rows3f>& dadt_nodes, const In<Tets>& tet_nodes, const Rows3f& out,
-           Stream stream) {
-            require(out.shape(0) == tet_nodes.shape(0),
-                    "dadt_node_to_element: out must have one row per tet");
-            launch_dadt_element_average(dadt_nodes.data(), tet_nodes.data(), out.data(),
-                                        extent(tet_nodes), stream);
-        },
-        native_call, dev("dadt_nodes"), dev("tet_nodes"), dev("out"), nb::arg("stream"),
-        "Average nodal dA/dt onto tetrahedra; writes into caller-allocated out.");
-
-    m.def(
         "rhs_assemble_parts",
-        [](const In<Rows3f>& dadt_elm, const In<TetGradf>& g, const In<f32_1d>& neg_vc,
-           const In<i8_1d>& part, const In<i32_1d>& ptr, const In<i32_1d>& idx, const f32_2d& b,
-           Stream stream) {
-            require(ptr.shape(0) == b.shape(1) + 1, "rhs_assemble_parts: ptr must be n_nodes + 1");
-            require(dadt_elm.shape(0) == g.shape(0) && neg_vc.shape(0) == g.shape(0) &&
-                        part.shape(0) == g.shape(0),
-                    "rhs_assemble_parts: dadt_elm, g, neg_vc and part must be per tetrahedron");
-            launch_rhs_parts(dadt_elm.data(), g.data(), neg_vc.data(), part.data(), ptr.data(),
-                             idx.data(), b.data(), extent(b), extent(b, 1), stream);
+        [](const In<Rows3f>& dadt, const In<TetGradf>& g, const In<f32_1d>& neg_vc,
+           const In<i8_1d>& part, const In<Tets>& tet_nodes, const In<i32_1d>& ptr,
+           const In<i32_1d>& idx, const f32_2d& b, Stream stream) {
+            require(dadt.shape(0) == b.shape(1) && ptr.shape(0) == b.shape(1) + 1,
+                    "rhs_assemble_parts: dadt and b must be per node, and ptr one longer");
+            require(neg_vc.shape(0) == g.shape(0) && part.shape(0) == g.shape(0) &&
+                        tet_nodes.shape(0) == g.shape(0),
+                    "rhs_assemble_parts: g, neg_vc, part and tet_nodes must be per tetrahedron");
+            launch_rhs_parts(rows<float3>(dadt), rows<float3>(g), neg_vc.data(), part.data(),
+                             rows<int4>(tet_nodes), ptr.data(), idx.data(), b.data(), extent(b),
+                             extent(b, 1), stream);
         },
-        native_call, dev("dadt_elm"), dev("g"), dev("neg_vc"), dev("part"), dev("ptr"), dev("idx"),
-        dev("b"), nb::arg("stream"),
-        "Every part's RHS in one pass: b[q] sums, corner by corner in each node's CSR order, the "
-        "contributions of the elements with part[e] == q.");
+        native_call, dev("dadt"), dev("g"), dev("neg_vc"), dev("part"), dev("tet_nodes"),
+        dev("ptr"), dev("idx"), dev("b"), nb::arg("stream"),
+        "Every part's right-hand side for one nodal dA/dt: b[q] sums, corner by corner in each "
+        "node's CSR order, the contributions of the elements with part[e] == q.");
 
     m.def(
-        "tet_lowest_node",
-        [](const In<i32_1d>& inverse, const In<Tets>& tet_nodes, const i32_1d& lowest,
-           Stream stream) {
-            require(lowest.shape(0) == tet_nodes.shape(0),
-                    "tet_lowest_node: lowest must have one entry per tet");
-            launch_tet_lowest_node(inverse.data(), tet_nodes.data(), lowest.data(),
-                                   extent(tet_nodes), stream);
-        },
-        native_call, dev("inverse"), dev("tet_nodes"), dev("lowest"), nb::arg("stream"),
-        "Smallest permuted node index of each tetrahedron, the sort key of the Morton layout.");
-
-    m.def(
-        "count_incident_node_csr",
+        "incident_nodes",
         [](const In<Tets>& tet_nodes, const In<i32_1d>& ptr, const In<i32_1d>& idx,
-           const i32_1d& out_ptr, Stream stream) {
+           const i32_1d& out_ptr, const std::optional<i32_1d>& out, Stream stream) {
             require(ptr.shape(0) == out_ptr.shape(0),
-                    "count_incident_node_csr: ptr and out_ptr must both be n_seg + 1");
-            return count_incident_node_csr(tet_nodes.data(), ptr.data(), idx.data(), out_ptr.data(),
-                                           extent(out_ptr) - 1, stream);
+                    "incident_nodes: ptr and out_ptr must both be one longer than the rows");
+            launch_incident_nodes(rows<int4>(tet_nodes), ptr.data(), idx.data(), out_ptr.data(),
+                                  data_or_null(out), extent(out_ptr) - 1, stream);
         },
-        native_call, dev("tet_nodes"), dev("ptr"), dev("idx"), dev("out_ptr"), nb::arg("stream"),
-        "Row offsets of the distinct nodes of the tetrahedra in each segment of a corner CSR. "
-        "Fills out_ptr and returns nnz, the length to allocate the column index at. "
-        "Synchronises the stream.");
+        native_call, dev("tet_nodes"), dev("ptr"), dev("idx"), dev("out_ptr"), dev("out").none(),
+        nb::arg("stream"),
+        "The nodes of the tetrahedra in each segment of a corner CSR, increasing. With out None, "
+        "out_ptr[i + 1] takes row i's length; otherwise the rows out_ptr offsets are written.");
 
     m.def(
-        "fill_incident_node_csr",
-        [](const In<Tets>& tet_nodes, const In<i32_1d>& ptr, const In<i32_1d>& idx,
-           const In<i32_1d>& out_ptr, const i32_1d& out_idx, Stream stream) {
-            require(ptr.shape(0) == out_ptr.shape(0),
-                    "fill_incident_node_csr: ptr and out_ptr must both be n_seg + 1");
-            fill_incident_node_csr(tet_nodes.data(), ptr.data(), idx.data(), out_ptr.data(),
-                                   out_idx.data(), extent(out_ptr) - 1, stream);
+        "patch_nodes",
+        [](const In<i32_1d>& ring_ptr, const In<i32_1d>& ring_idx, const i32_1d& out_ptr,
+           const std::optional<i32_1d>& out, Stream stream) {
+            require(ring_ptr.shape(0) == out_ptr.shape(0),
+                    "patch_nodes: ring_ptr and out_ptr must both be one longer than the slots");
+            launch_patch_nodes(ring_ptr.data(), ring_idx.data(), out_ptr.data(), data_or_null(out),
+                               extent(out_ptr) - 1, stream);
         },
-        native_call, dev("tet_nodes"), dev("ptr"), dev("idx"), dev("out_ptr"), dev("out_idx"),
-        nb::arg("stream"), "Fill the column index for the rows count_incident_node_csr sized.");
+        native_call, dev("ring_ptr"), dev("ring_idx"), dev("out_ptr"), dev("out").none(),
+        nb::arg("stream"),
+        "Each slot's recovery patch over the first rings, a CSR of slots: a small ring grows to "
+        "the union of its neighbours'. Two passes, as incident_nodes.");
 
     m.def(
-        "count_patch_csr",
-        [](const In<i32_1d>& r1_ptr, const In<i32_1d>& r1_idx, const In<i32_1d>& neighbour,
-           int min_nodes, const i32_1d& out_ptr, Stream stream) {
-            require(neighbour.shape(0) == r1_idx.shape(0),
-                    "count_patch_csr: neighbour must have one entry per first-ring node");
-            require(out_ptr.shape(0) == r1_ptr.shape(0),
-                    "count_patch_csr: r1_ptr and out_ptr must both be n_slots + 1");
-            return count_patch_csr(r1_ptr.data(), r1_idx.data(), neighbour.data(), min_nodes,
-                                   out_ptr.data(), extent(r1_ptr) - 1, stream);
-        },
-        native_call, dev("r1_ptr"), dev("r1_idx"), dev("neighbour"), nb::arg("min_nodes"),
-        dev("out_ptr"), nb::arg("stream"),
-        "Row offsets of the recovery patches: a slot reaching fewer than min_nodes grows to the "
-        "union of its neighbours' rings. Same convention as count_incident_node_csr.");
-
-    m.def(
-        "fill_patch_csr",
-        [](const In<i32_1d>& r1_ptr, const In<i32_1d>& r1_idx, const In<i32_1d>& neighbour,
-           int min_nodes, const In<i32_1d>& out_ptr, const i32_1d& out_idx, Stream stream) {
-            require(neighbour.shape(0) == r1_idx.shape(0),
-                    "fill_patch_csr: neighbour must have one entry per first-ring node");
-            require(out_ptr.shape(0) == r1_ptr.shape(0),
-                    "fill_patch_csr: r1_ptr and out_ptr must both be n_slots + 1");
-            fill_patch_csr(r1_ptr.data(), r1_idx.data(), neighbour.data(), min_nodes,
-                           out_ptr.data(), out_idx.data(), extent(r1_ptr) - 1, stream);
-        },
-        native_call, dev("r1_ptr"), dev("r1_idx"), dev("neighbour"), nb::arg("min_nodes"),
-        dev("out_ptr"), dev("out_idx"), nb::arg("stream"),
-        "Fill the column index for the rows count_patch_csr sized.");
-
-    m.def(
-        "assemble_stiffness_values",
-        [](const In<TetGradd>& g, const In<f64_1d>& scale, const In<Tets>& tet_nodes,
+        "assemble_rows",
+        [](const In<TetGradf>& g, const In<f32_1d>& vc, const In<Tets>& tet_nodes,
            const In<i32_1d>& ptr, const In<i32_1d>& idx, const In<i32_1d>& indptr,
-           const In<i32_1d>& indices, const f64_1d& data, Stream stream) {
-            require(data.shape(0) == indices.shape(0) && ptr.shape(0) == indptr.shape(0) &&
-                        scale.shape(0) == g.shape(0) && tet_nodes.shape(0) == g.shape(0),
-                    "assemble_stiffness_values: shape mismatch");
-            launch_stiffness_rows(g.data(), scale.data(), tet_nodes.data(), ptr.data(), idx.data(),
-                                  indptr.data(), indices.data(), data.data(), extent(indptr) - 1,
-                                  stream);
+           const In<i32_1d>& indices, const f32_1d& values, const std::optional<Rows4f>& op,
+           Stream stream) {
+            require(values.shape(0) == indices.shape(0) && ptr.shape(0) == indptr.shape(0) &&
+                        vc.shape(0) == g.shape(0) && tet_nodes.shape(0) == g.shape(0) &&
+                        (!op || op->shape(0) == indices.shape(0)),
+                    "assemble_rows: shape mismatch");
+            launch_assemble_rows(rows<float3>(g), vc.data(), rows<int4>(tet_nodes), ptr.data(),
+                                 idx.data(), indptr.data(), indices.data(), values.data(),
+                                 rows<float4>(op), extent(indptr) - 1, stream);
         },
-        native_call, dev("g"), dev("scale"), dev("tet_nodes"), dev("ptr"), dev("idx"),
-        dev("indptr"), dev("indices"), dev("data"), nb::arg("stream"),
-        "Fill a CSR pattern's values with the stiffness matrix, one thread per row.");
+        native_call, dev("g"), dev("vc"), dev("tet_nodes"), dev("ptr"), dev("idx"), dev("indptr"),
+        dev("indices"), dev("values"), dev("op").none(), nb::arg("stream"),
+        "Fill a CSR pattern's values with the stiffness matrix for vc = volume x conductivity, and "
+        "op, if given, with the forward right-hand side's operator on nodal dA/dt, (nnz, 4) of "
+        "(Bx, By, Bz, column).");
 
     m.def(
         "reconstruct_e_nodal_block",

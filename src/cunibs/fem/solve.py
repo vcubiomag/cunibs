@@ -14,10 +14,11 @@ from cupy_backends.cuda.libs import cusparse
 
 from cunibs._memory import Arena, build_arena
 from cunibs.fem.assembly import (
-    assemble_stiffness,
     build_node2corner,
     conductivity_per_tet,
-    gradient_operator,
+    fill_stiffness,
+    stiffness_pattern,
+    tet_geometry,
 )
 from cunibs.fem.placement import coil_dadt_block, compute_coil_transform
 from cunibs.fem.recovery import (
@@ -34,9 +35,7 @@ from cunibs.solver import (
     aggregate_rows,
     reconstruct_e_nodal_block,
     rhs_operator_apply,
-    rhs_operator_fill,
     skin_normals,
-    tet_lowest_node,
 )
 
 if TYPE_CHECKING:
@@ -270,10 +269,7 @@ def spatial_order(
     """
     node_perm = morton_order(nodes_mm)
     inverse = invert_permutation(node_perm)
-    tets = cp.ascontiguousarray(tet_nodes, dtype=cp.int32)
-    lowest = cp.empty(int(tets.shape[0]), dtype=cp.int32)
-    tet_lowest_node(inverse, tets, lowest, cp.cuda.get_current_stream().ptr)
-    tet_perm = cp.argsort(lowest, kind="stable").astype(cp.int32)
+    tet_perm = cp.argsort(inverse[tet_nodes].min(axis=1), kind="stable").astype(cp.int32)
     return node_perm, inverse, tet_perm
 
 
@@ -446,36 +442,6 @@ def _assemble_rhs(ctx: SolverContext, dadt_block: cp.ndarray) -> cp.ndarray:
     return b
 
 
-def build_rhs_operator(
-    a: csp.csr_matrix,
-    g: cp.ndarray,
-    neg_vc: cp.ndarray,
-    tet_nodes: cp.ndarray,
-    ptr: cp.ndarray,
-    idx: cp.ndarray,
-) -> cp.ndarray:
-    """The forward RHS as an operator on nodal dA/dt, packed over the stiffness pattern of ``a``.
-
-    The RHS is linear in the nodal field once dA/dt reaches an element as the mean of its nodes,
-    so ``b_i = sum_j B_ij . a_j`` with ``B_ij = sum_{e owns i, j} (neg_vc_e / 4) g[e, i]``. The
-    result is ``(nnz, 4)`` float32, a nonzero's three components and then its column's bits.
-    ``g`` and ``neg_vc`` are float64 so that B is contracted before it is rounded.
-    """
-    op = cp.empty((int(a.indices.shape[0]), 4), dtype=cp.float32)
-    rhs_operator_fill(
-        cp.ascontiguousarray(g, dtype=cp.float64),
-        cp.ascontiguousarray(neg_vc * 0.25, dtype=cp.float64),
-        tet_nodes,
-        ptr,
-        idx,
-        a.indptr,
-        a.indices,
-        op,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return op
-
-
 @dataclass(eq=False)
 class SolverContext:
     """GPU state shared by all placements for one mesh."""
@@ -494,7 +460,7 @@ class SolverContext:
     solver: PotentialSolver
     node2corner_ptr: cp.ndarray
     node2corner_idx: cp.ndarray
-    # The forward RHS operator from build_rhs_operator, over the stiffness pattern's rows.
+    # The forward RHS operator from fill_stiffness, over the stiffness pattern's rows.
     rhs_indptr: cp.ndarray
     rhs_op: cp.ndarray
     # (n_tri, 3, 3) corner coordinates of the scalp triangles, and their outward normals.
@@ -568,68 +534,40 @@ def skin_triangle_normals(nodes_mm: cp.ndarray, skin_tris: cp.ndarray) -> cp.nda
     return out
 
 
-# Each tetrahedron's corner mean, gathered in one pass. Corners pair (0, 2) and (1, 3), the
-# order cupy's mean over a corner axis sums in, so this matches HeadMesh.tet_barycenters_mm.
-_barycentres = cp.ElementwiseKernel(
-    "raw float64 x, raw int32 t",
-    "float64 y",
-    """
-    const long long e = i / 3;
-    const long long c = i % 3;
-    const double p = x[3LL * t[4 * e] + c], q = x[3LL * t[4 * e + 1] + c];
-    const double r = x[3LL * t[4 * e + 2] + c], s = x[3LL * t[4 * e + 3] + c];
-    y = ((p + r) + (q + s)) / 4.0;
-    """,
-    "cunibs_barycentres",
-)
-
-
 def build_context(mesh: HeadMesh) -> SolverContext:
     """Build the GPU state shared by all placements.
 
     The mesh is first laid out along a Morton curve, and ``ctx.mesh`` is that reordering: it is
     what every array here, and every field a solve returns, is indexed by.
 
-    Assemble ``g``, volumes, and stiffness in float64. Store ``g``, volumes, and
-    ``-volume * conductivity`` in float32 for placement kernels.
-
     The context's arrays come from the caller's allocator; everything else is a temporary of the
     build's arena.
     """
     with build_arena() as arena:
         nodes_mm, tet_nodes, tet_tags, surf_tris, surf_tags = _spatially_ordered(mesh, arena)
-        with arena.resident():
-            skin_tris = cp.ascontiguousarray(surf_tris[surf_tags == SKIN_SURFACE_TAG])
         n_nodes = int(nodes_mm.shape[0])
 
-        g, vols = gradient_operator(nodes_mm, tet_nodes)
+        with arena.resident():
+            g, vols, barycenters = tet_geometry(nodes_mm, tet_nodes)
         n_invalid = int(cp.count_nonzero((vols <= 0.0) | ~cp.isfinite(vols)))
         if n_invalid:
             subject = "tetrahedron has" if n_invalid == 1 else "tetrahedra have"
             raise ValueError(f"{n_invalid} {subject} zero or non-finite volume")
-        cond = conductivity_per_tet(tet_tags)
         ptr, idx = (arena.keep(a) for a in build_node2corner(tet_nodes, n_nodes))
-        stiffness = assemble_stiffness(
-            g, vols, cond, n_nodes, tet_nodes, node2corner=(ptr, idx)
-        )
-        # The solver build below is the peak of the whole context, so everything it does not read
-        # is finished and dropped first: the RHS operator is the last reader of the float64 g.
-        rhs_op = arena.keep(
-            build_rhs_operator(stiffness, g, -(vols * cond), tet_nodes, ptr, idx)
-        )
+        stiffness = stiffness_pattern(tet_nodes, n_nodes, ptr, idx)
         rhs_indptr = arena.keep(stiffness.indptr)
+        vc = vols * conductivity_per_tet(tet_tags)
         with arena.resident():
-            g32 = g.astype(cp.float32)
-            vols32 = vols.astype(cp.float32)
-        neg_vc = arena.keep(-(vols32 * cond.astype(cp.float32)))
-        del g, vols, cond
+            neg_vc = -vc
+            rhs_op = cp.empty((stiffness.nnz, 4), dtype=cp.float32)
+        fill_stiffness(stiffness, g, vc, tet_nodes, ptr, idx, rhs_op)
+        del vc
         with arena.resident():
             solver = prepare_solver(stiffness)
         del stiffness
 
         with arena.resident():
-            barycenters = cp.empty((int(tet_nodes.shape[0]), 3), dtype=cp.float64)
-            _barycentres(nodes_mm, tet_nodes, barycenters)
+            skin_tris = cp.ascontiguousarray(surf_tris[surf_tags == SKIN_SURFACE_TAG])
             skin_verts = nodes_mm[skin_tris]
         skin_tri_normals = arena.keep(skin_triangle_normals(nodes_mm, skin_tris))
     # Device arrays throughout, so reading any of the mesh on the host is a caller's decision
@@ -640,8 +578,8 @@ def build_context(mesh: HeadMesh) -> SolverContext:
         tet_nodes,
         tet_tags,
         n_nodes,
-        g32,
-        vols32,
+        g,
+        vols,
         barycenters,
         neg_vc,
         solver,

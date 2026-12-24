@@ -6,64 +6,52 @@ struct FieldLevel;
 // Launchers for the mesh-side stages: the P1 operator, the assembled system, and the
 // post-processing that turns a solved potential back into a field.
 
-// nodes_mm is (n_nodes, 3) in millimetres; g is (n_tet, 4, 3) in 1/m and vols is (n_tet,) in m^3.
-void launch_p1_gradients(const double* nodes_mm, const int* tet_nodes, double* g, double* vols,
-                         int n_tet, cudaStream_t stream);
+// Per tetrahedron, its basis functions' gradients (n_tet, 4, 3) in 1/m, volume in m^3 and
+// barycentre in mm.
+void launch_tet_geometry(const double3* nodes_mm, const int4* tet_nodes, float3* g, float* vols,
+                         double3* centers_mm, int n_tet, cudaStream_t stream);
+
+// The stiffness matrix's values over its pattern indptr/indices, whose rows cover every (i, j) the
+// tetrahedra touch, and unless op is null the forward right-hand side's operator over the same,
+// (Bx, By, Bz, column's bits). vc[e] = vols[e] * cond[e], and ptr/idx is the node2corner map.
+void launch_assemble_rows(const float3* g, const float* vc, const int4* tet_nodes, const int* ptr,
+                          const int* idx, const int* indptr, const int* indices, float* values,
+                          float4* op, int n_rows, cudaStream_t stream);
 
 // out (k, n_roi): each draw's volume-weighted mean over ROI r, whose elements and weights are
 // [roi_ptr[r], roi_ptr[r + 1]) of elem and weight.
 void launch_roi_means(const Pack<const float>& fields, int k, const int* roi_ptr, const int* elem,
                       const float* weight, int n_roi, float* out, cudaStream_t stream);
 
-// b (n_parts, n_nodes): the RHS of each part's elements, part[e] in [0, n_parts).
+// b (n_parts, n_nodes): the RHS of each part's elements for one nodal dA/dt, part[e] being in
+// [0, n_parts).
 inline constexpr int kMaxRhsParts = 12;
-void launch_rhs_parts(const float* dadt_elm, const float* g, const float* neg_vc,
-                      const std::int8_t* part, const int* ptr, const int* idx, float* b,
-                      int n_parts, int n_nodes, cudaStream_t stream);
+void launch_rhs_parts(const float3* dadt, const float3* g, const float* neg_vc,
+                      const std::int8_t* part, const int4* tet_nodes, const int* ptr,
+                      const int* idx, float* b, int n_parts, int n_nodes, cudaStream_t stream);
 
-// The forward path's RHS as an assembled operator on the nodal dA/dt (see rhs.cu). op is
-// (nnz, 4) float32 over the stiffness pattern indptr/indices, one packed (Bx, By, Bz, column)
-// per nonzero; scale[e] = neg_vc[e] / 4 in float64. a is (n_nodes, k, 3) and b is (n_nodes, k).
-void launch_rhs_operator_fill(const double* g, const double* scale, const int* tet_nodes,
-                              const int* ptr, const int* idx, const int* indptr,
-                              const int* indices, float* op, int n_rows, cudaStream_t stream);
-void launch_rhs_operator(const int* indptr, const float* op, const float* a, float* b,
+// b = B a, (n_nodes, k), for the operator op of launch_assemble_rows and a nodal dA/dt a,
+// (n_nodes, k, 3).
+void launch_rhs_operator(const int* indptr, const float4* op, const float* a, float* b,
                          int n_nodes, int k, cudaStream_t stream);
 
-// inverse maps a mesh node to its position in the node permutation; lowest[e] is the smallest such
-// position over tetrahedron e's four nodes, which is the key its own permutation sorts by.
-void launch_tet_lowest_node(const int* inverse, const int* tet_nodes, int* lowest, int n_tet,
-                            cudaStream_t stream);
+// The CSR rows below are built in two passes. Without `out`, out_ptr[i + 1] takes row i's length,
+// and with it the rows that out_ptr then offsets are written, their nodes increasing.
 
-// Each builder comes in two halves, because how many distinct values a segment holds is not known
-// until it has been sorted. `count` fills out_ptr with the exclusive scan of the row lengths and
-// returns nnz, which is the length the caller then allocates out_idx at; `fill` writes the rows
-// out_ptr describes. A segment's candidates stay in shared memory unless it is far wider than a
-// head mesh's, which is the only case that materialises them. Both synchronise the stream: each
-// sizes its shared-memory sort from the widest segment, and `count` also reads back nnz.
+// Row i: the nodes of the tetrahedra in segment i of a corner CSR (c = 4e + i), node2corner's for
+// the stiffness pattern.
+void launch_incident_nodes(const int4* tet_nodes, const int* ptr, const int* idx, int* out_ptr,
+                           int* out, int n_rows, cudaStream_t stream);
 
-// Distinct nodes of the tetrahedra in each segment of a corner CSR (c = 4e + i), every corner of
-// a segment being one of the same node's. ptr/idx is the node2corner map for the stiffness
-// pattern, or a per-(node, tissue) corner CSR for the recovery slots.
-int count_incident_node_csr(const int* tet_nodes, const int* ptr, const int* idx, int* out_ptr,
-                            int n_seg, cudaStream_t stream);
-void fill_incident_node_csr(const int* tet_nodes, const int* ptr, const int* idx,
-                            const int* out_ptr, int* out_idx, int n_seg, cudaStream_t stream);
-
-// Recovery patches over the first-ring CSR built above. neighbour[j] is the slot of the same
-// tissue centred on r1_idx[j]. A slot reaching fewer than min_nodes grows to the union of its
-// neighbours' rings.
-int count_patch_csr(const int* r1_ptr, const int* r1_idx, const int* neighbour, int min_nodes,
-                    int* out_ptr, int n_slots, cudaStream_t stream);
-void fill_patch_csr(const int* r1_ptr, const int* r1_idx, const int* neighbour, int min_nodes,
-                    const int* out_ptr, int* out_idx, int n_slots, cudaStream_t stream);
-
-// indptr/indices must have sorted column indices per row and cover every (i, j) the tets touch;
-// nothing checks it, and a missing column corrupts a neighbouring entry.
-// data is overwritten. scale[e] = vols[e] * cond[e]. ptr/idx are the node2corner map.
-void launch_stiffness_rows(const double* g, const double* scale, const int* tet_nodes,
-                           const int* ptr, const int* idx, const int* indptr, const int* indices,
-                           double* data, int n_rows, cudaStream_t stream);
+// Row i: slot i's recovery patch, over the first rings as a CSR of slots. A slot whose ring has
+// fewer than kMinPatchNodes takes the union of its neighbours' rings.
+//
+// A fit through barely more nodes than it has terms interpolates rather than averages. 16 leaves
+// the quadratic rung's 9 terms that margin, and most of a head mesh's slots on the cubic rung,
+// which wants 20 nodes for its 16.
+constexpr int kMinPatchNodes = 16;
+void launch_patch_nodes(const int* ring_ptr, const int* ring_idx, int* out_ptr, int* out,
+                        int n_slots, cudaStream_t stream);
 
 // E and |E| of k placements from their potentials and nodal dA/dt, averaged onto each element in
 // the kernel. g must be P1 basis gradients, whose four corners sum to zero: the kernel

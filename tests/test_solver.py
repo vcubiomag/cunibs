@@ -31,15 +31,16 @@ def test_conductivity_mapping_and_unknown_tag(cp, refined_cube_mesh):
         build_context(_retagged(refined_cube_mesh, tags))
 
 
-def test_gradient_operator_reference_tet(cp):
-    from cunibs.fem.assembly import gradient_operator
+def test_tet_geometry_reference_tet(cp):
+    from cunibs.fem.assembly import tet_geometry
 
     nodes_mm = cp.asarray([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=cp.float64)
     tets = cp.asarray([[0, 1, 2, 3]], dtype=cp.int32)
-    g, vols = gradient_operator(nodes_mm, tets)
+    g, vols, barycenters = tet_geometry(nodes_mm, tets)
     # Coordinates are millimetres, the operator is in metre units: a 1 mm edge gives a basis
     # gradient of 1000 /m and the unit tet a volume of (1/6) mm^3.
     assert float(vols[0]) == pytest.approx(1e-9 / 6)
+    np.testing.assert_array_equal(cp.asnumpy(barycenters[0]), [0.25, 0.25, 0.25])
     np.testing.assert_allclose(
         cp.asnumpy(g[0]), [[-1e3, -1e3, -1e3], [1e3, 0, 0], [0, 1e3, 0], [0, 0, 1e3]], atol=1e-9
     )
@@ -67,6 +68,19 @@ def test_build_context_rejects_zero_volume_tetrahedra(nodes):
     )
     with pytest.raises(ValueError, match="1 tetrahedron has zero or non-finite volume"):
         build_context(mesh)
+
+
+def test_stiffness_matches_an_fp64_assembly(cp, patch_subject, stiffness):
+    from cunibs.fem.assembly import assemble_stiffness, conductivity_per_tet
+
+    ctx = patch_subject.context
+    sigma = conductivity_per_tet(ctx.tet_tags)
+    a = assemble_stiffness(ctx.g, ctx.vols, sigma, ctx.n_nodes, ctx.tet_nodes)
+    want = stiffness(ctx)
+    np.testing.assert_array_equal(cp.asnumpy(a.indices), cp.asnumpy(want.indices))
+    row = cp.repeat(cp.arange(ctx.n_nodes), cp.asnumpy(cp.diff(a.indptr)).tolist())
+    error = cp.abs(a.data - want.data) / want.diagonal()[row]
+    assert float(error.max()) < 1e-6
 
 
 def test_a_levels_scaling_matches_a_dense_reference(cp, cube_subject, stiffness):
@@ -144,6 +158,24 @@ def test_vcycle_solves_every_block_width_to_the_dense_answer(cp, two_region_mesh
             err = np.linalg.norm(_centered(x[:, c]) - x_ref[:, c])
             assert err <= 1e-6 * np.linalg.norm(x_ref[:, c]), f"k={k}, column {c}"
             np.testing.assert_array_equal(x[:, c], widest[:, c], err_msg=f"k={k}, column {c}")
+
+
+@pytest.mark.realmesh
+def test_a_tissue_that_barely_conducts_costs_no_iterations(cp, patch_subject):
+    """The coarse inverse is a million times larger there, and all of it is kept in fp16."""
+    from cunibs.fem.assembly import assemble_stiffness, conductivity_per_tet
+    from cunibs.fem.solve import prepare_solver, solve_potential
+
+    ctx = patch_subject.context
+    sigma = conductivity_per_tet(ctx.tet_tags)
+    weak = cp.where(ctx.tet_tags == 1, 1e-6 * sigma, sigma)
+    b = cp.asarray(np.random.default_rng(0).standard_normal((ctx.n_nodes, 1)))
+    iterations = []
+    for cond in (sigma, weak):
+        a = assemble_stiffness(ctx.g, ctx.vols, cond, ctx.n_nodes, ctx.tet_nodes)
+        _, (telemetry,) = solve_potential(prepare_solver(a), b)
+        iterations.append(telemetry.iterations)
+    assert iterations[1] <= iterations[0] + 3, iterations
 
 
 def test_solve_placement_is_linear_in_didt(cp, cube_subject, synthetic_coil):

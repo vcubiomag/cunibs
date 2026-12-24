@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from functools import partial
+from typing import TYPE_CHECKING
+
 import cupy as cp
 import cupyx.scipy.sparse as csp
 import numpy as np
 
-from cunibs.solver import (
-    assemble_stiffness_values,
-    count_incident_node_csr,
-    fill_incident_node_csr,
-    p1_gradients,
-)
+from cunibs.solver import assemble_rows, incident_nodes
+from cunibs.solver import tet_geometry as native_tet_geometry
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 TISSUE_CONDUCTIVITY: dict[int, float] = {
     1: 0.126,  # white matter
@@ -28,10 +30,10 @@ TISSUE_CONDUCTIVITY: dict[int, float] = {
 
 
 def conductivity_per_tet(tet_tags: cp.ndarray) -> cp.ndarray:
-    """Map tetrahedron tags to isotropic conductivities (S/m)."""
+    """Map tetrahedron tags to isotropic conductivities (S/m), in fp32."""
     # NaN entries detect missing tags after the table lookup.
     max_tag = max(TISSUE_CONDUCTIVITY)
-    lut = np.full(max_tag + 1, np.nan)
+    lut = np.full(max_tag + 1, np.nan, dtype=np.float32)
     lut[list(TISSUE_CONDUCTIVITY)] = list(TISSUE_CONDUCTIVITY.values())
     cond = cp.asarray(lut)[cp.clip(tet_tags, 0, max_tag)]
     unknown = cp.isnan(cond) | (tet_tags < 0) | (tet_tags > max_tag)
@@ -40,25 +42,28 @@ def conductivity_per_tet(tet_tags: cp.ndarray) -> cp.ndarray:
     return cond
 
 
-def gradient_operator(
+def tet_geometry(
     nodes_mm: cp.ndarray, tet_nodes: cp.ndarray
-) -> tuple[cp.ndarray, cp.ndarray]:
-    """Per-tetrahedron P1 basis-function gradients G (M,4,3) in 1/m and volumes (M,) in m³.
+) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+    """Per tetrahedron, the P1 basis functions' gradients G (M,4,3) in 1/m, the volume (M,) in m³
+    and the barycentre (M,3) in mm.
 
-    Node coordinates are in millimetres; the metre conversion is folded into the kernel. See
-    gradient.cu for the closed form.
+    The gradients and volumes come from fp64 geometry, rounded once to fp32, which is all that
+    anything built from them carries.
     """
     n_tet = int(tet_nodes.shape[0])
-    g = cp.empty((n_tet, 4, 3), dtype=cp.float64)
-    vols = cp.empty(n_tet, dtype=cp.float64)
-    p1_gradients(
+    g = cp.empty((n_tet, 4, 3), dtype=cp.float32)
+    vols = cp.empty(n_tet, dtype=cp.float32)
+    barycenters_mm = cp.empty((n_tet, 3), dtype=cp.float64)
+    native_tet_geometry(
         cp.ascontiguousarray(nodes_mm, dtype=cp.float64),
         as_int32_tets(tet_nodes),
         g,
         vols,
+        barycenters_mm,
         cp.cuda.get_current_stream().ptr,
     )
-    return g, vols
+    return g, vols, barycenters_mm
 
 
 def as_int32_tets(tet_nodes: cp.ndarray) -> cp.ndarray:
@@ -78,34 +83,38 @@ def assemble_stiffness(
 
     K_e[i,j] = vol_e · σ_e · (∇λ_i · ∇λ_j).
 
-    Two passes: ``stiffness_pattern`` derives row and column indices from the connectivity alone,
-    then ``fill_stiffness_values`` writes the values one thread per row over the node2corner map,
-    which is what fixes the summation order. ``node2corner`` is that map, ``build_node2corner``'s
-    result; pass it when the caller already holds one, otherwise it is built here.
+    ``node2corner`` is ``build_node2corner``'s result; pass it when the caller already holds one,
+    otherwise it is built here.
     """
     tets = as_int32_tets(tet_nodes)
     ptr, idx = node2corner if node2corner is not None else build_node2corner(tets, n_nodes)
     a = stiffness_pattern(tets, n_nodes, ptr, idx)
-    fill_stiffness_values(a, g, vols, cond, tets, ptr, idx)
+    fill_stiffness(a, g, vols * cond, tets, ptr, idx)
     return a
+
+
+def build_rows(
+    launch: Callable[[cp.ndarray, cp.ndarray | None, int], None], n_rows: int
+) -> tuple[cp.ndarray, cp.ndarray]:
+    """The CSR of a kernel that writes its rows' lengths, then the rows: ``(ptr, idx)``."""
+    stream = cp.cuda.get_current_stream().ptr
+    ptr = cp.zeros(n_rows + 1, dtype=cp.int32)
+    launch(ptr, None, stream)
+    ptr = cp.cumsum(ptr, dtype=cp.int32)
+    idx = cp.empty(int(ptr[-1]), dtype=cp.int32)
+    launch(ptr, idx, stream)
+    return ptr, idx
 
 
 def incident_node_csr(
     tet_nodes: cp.ndarray, ptr: cp.ndarray, idx: cp.ndarray
 ) -> tuple[cp.ndarray, cp.ndarray]:
-    """The distinct nodes of each segment's tetrahedra, as a CSR over the segments of ``ptr``/``idx``.
+    """The distinct nodes, increasing, of the tetrahedra in each segment of a corner CSR.
 
-    Sizing the rows takes a pass of its own, because nothing knows how many distinct columns a row
-    has until its candidates are sorted, so the column index is allocated at exactly its own
-    length. A row's candidates stay in shared memory unless its node's valence is far past a head
-    mesh's, which is the only case that materialises them.
+    ``ptr``/``idx`` is the node2corner map for the stiffness pattern, whose rows these are, or the
+    recovery slots' corner CSR.
     """
-    stream = cp.cuda.get_current_stream().ptr
-    indptr = cp.empty(int(ptr.shape[0]), dtype=cp.int32)
-    nnz = count_incident_node_csr(tet_nodes, ptr, idx, indptr, stream)
-    indices = cp.empty(nnz, dtype=cp.int32)
-    fill_incident_node_csr(tet_nodes, ptr, idx, indptr, indices, stream)
-    return indptr, indices
+    return build_rows(partial(incident_nodes, tet_nodes, ptr, idx), int(ptr.shape[0]) - 1)
 
 
 def stiffness_pattern(
@@ -114,38 +123,42 @@ def stiffness_pattern(
     """CSR sparsity pattern of the stiffness matrix, with uninitialised values.
 
     The pattern depends only on connectivity, so a caller assembling several matrices over one
-    mesh builds it once and refills ``.data`` per conductivity with ``fill_stiffness_values``.
+    mesh builds it once and refills ``.data`` per conductivity with ``fill_stiffness``.
     ``ptr``/``idx`` is the mesh's node2corner CSR.
     """
     indptr, indices = incident_node_csr(tet_nodes, ptr, idx)
     return csp.csr_matrix(
-        (cp.empty(int(indices.shape[0]), dtype=cp.float64), indices, indptr),
+        (cp.empty(int(indices.shape[0]), dtype=cp.float32), indices, indptr),
         shape=(n_nodes, n_nodes),
     )
 
 
-def fill_stiffness_values(
+def fill_stiffness(
     a: csp.csr_matrix,
     g: cp.ndarray,
-    vols: cp.ndarray,
-    cond: cp.ndarray,
+    vc: cp.ndarray,
     tet_nodes: cp.ndarray,
     ptr: cp.ndarray,
     idx: cp.ndarray,
+    rhs_op: cp.ndarray | None = None,
 ) -> None:
-    """Overwrite ``a.data`` in place with the values for conductivity ``cond``.
+    """Overwrite the values of ``a``, on ``stiffness_pattern``'s pattern, with the stiffness for
+    ``vc``, each tetrahedron's volume times conductivity.
 
-    ``a`` keeps whatever pattern it already holds; ``ptr``/``idx`` are the mesh's node2corner CSR.
+    ``rhs_op`` ``(nnz, 4)``, when given, receives the forward right-hand side as an operator on the
+    nodal dA/dt over the same pattern. ``ptr``/``idx`` are the mesh's node2corner CSR, whose order
+    is what every entry is summed in.
     """
-    assemble_stiffness_values(
-        cp.ascontiguousarray(g),
-        cp.ascontiguousarray(vols * cond),
+    assemble_rows(
+        g,
+        vc,
         tet_nodes,
         ptr,
         idx,
         a.indptr,
         a.indices,
         a.data,
+        rhs_op,
         cp.cuda.get_current_stream().ptr,
     )
 
