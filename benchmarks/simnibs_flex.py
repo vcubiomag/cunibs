@@ -134,9 +134,12 @@ def _summary(cases: list[dict]) -> dict:
             "center_distance_mm": _fields.quantiles([r["center_distance_mm"] for r in rows]),
             "axis_angle_deg": _fields.quantiles([r["axis_angle_deg"] for r in rows]),
             "gain": {k: _fields.quantiles([r["gain"][k] for r in rows]) for k in GOALS},
+            # No SimNIBS pose of the group may clear the scalp.
             "gain_at_equal_clearance": {
                 k: _fields.quantiles([e[k] for e in equal]) for k in GOALS
-            },
+            }
+            if equal
+            else None,
             "n_cunibs_higher_at_equal_clearance": {
                 k: sum(e[k] > 0.0 for e in equal) for k in GOALS
             },
