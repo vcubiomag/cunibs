@@ -556,27 +556,25 @@ NB_MODULE(_solver_ext, m) {
     m.def(
         "hpr_weights",
         [](const In<Rows3d>& nodes_mm, const In<i32_1d>& pptr, const In<i32_1d>& pidx,
-           const In<i32_1d>& slot_node, const Rows3f& w, const i8_1d& status,
-           const In<i32_1d>& active, Stream stream) {
+           const In<i32_1d>& slot_node, const Rows3f& w, const i8_1d& status, Stream stream) {
             const std::size_t n_slots = pptr.shape(0) - 1;
             require(w.shape(0) == pidx.shape(0), "hpr_weights: w must be (nnz, 3)");
             require(slot_node.shape(0) == n_slots && status.shape(0) == n_slots,
                     "hpr_weights: slot_node/status must be per slot");
             launch_hpr_weights(rows<double3>(nodes_mm), pptr.data(), pidx.data(), slot_node.data(),
-                               w.data(), status.data(), active.data(), extent(active), stream);
+                               w.data(), status.data(), narrow(n_slots), stream);
         },
         native_call, dev("nodes_mm"), dev("pptr"), dev("pidx"), dev("slot_node"), dev("w"),
-        dev("status"), dev("active"), nb::arg("stream"),
-        "Harmonic-constrained potential-recovery weights of the slots in active: grad_v[s] = "
-        "sum_m w[s,m] v[m], per metre. status is the rung the fit took: 0 harmonic cubic, 1 "
-        "harmonic quadratic, 2 linear, 3 no gradient determined.");
+        dev("status"), nb::arg("stream"),
+        "Harmonic-constrained potential-recovery weights per slot: grad_v[s] = sum_m w[s,m] v[m], "
+        "per metre. status is the rung the fit took: 0 harmonic cubic, 1 harmonic quadratic, 2 "
+        "linear, 3 no gradient determined.");
 
     m.def(
         "hpr_grad",
         [](const In<f64_2d>& v, const In<Rows3f>& w, const In<i32_1d>& pptr,
            const In<i32_1d>& pidx, const In<i32_1d>& slot_node, const In<Interleaved>& dadt,
-           const std::vector<Rows3f>& e_slots, const f32_1d& work, Stream stream,
-           const std::optional<In<i32_1d>>& active) {
+           const std::vector<Rows3f>& e_slots, const f32_1d& work, Stream stream) {
             const int k = block_width(v.shape(1), "hpr_grad: bad width");
             const std::size_t n_slots = pptr.shape(0) - 1;
             require(w.shape(0) == pidx.shape(0), "hpr_grad: w must be (nnz, 3)");
@@ -589,11 +587,10 @@ NB_MODULE(_solver_ext, m) {
                             rows<float3>(dadt), extent(dadt, 1),
                             pack<float3>(e_slots, k, n_slots,
                                          "hpr_grad: e_slots must be k (n_slots, 3)"),
-                            data_or_null(active), active ? extent(*active) : narrow(n_slots), k,
-                            extent(v), work.data(), stream);
+                            narrow(n_slots), k, extent(v), work.data(), stream);
         },
         native_call, dev("v"), dev("w"), dev("pptr"), dev("pidx"), dev("slot_node"), dev("dadt"),
-        dev("e_slots"), dev("work"), nb::arg("stream"), dev("active") = nb::none(),
+        dev("e_slots"), dev("work"), nb::arg("stream"),
         "Recovered E on slots from the nodal potential: E = -grad_v - dA/dt, with dA/dt taken "
         "exactly at the node. dadt is (n_nodes, k, 3), or (n_nodes, 1, 3) for one field every "
         "placement shares. work holds 2 n_nodes k float32s.");
@@ -619,25 +616,29 @@ NB_MODULE(_solver_ext, m) {
 
     m.def(
         "recover_elements",
-        [](const std::vector<In<Rows3f>>& e_slots, const In<i32_1d>& slot_of_corner,
-           const std::vector<Rows3f>& e_out, const std::vector<f32_1d>& magn_out, Stream stream,
-           const std::optional<In<i32_1d>>& active) {
+        [](const std::vector<In<Rows3f>>& e_slots, const In<Tets>& element_slots,
+           const std::optional<In<i32_1d>>& elements, const std::vector<Rows3f>& e_out,
+           const std::vector<f32_1d>& magn_out, Stream stream) {
             const int k = block_width(e_slots.size(), "recover_elements: bad list sizes");
-            const std::size_t n_tet = slot_of_corner.shape(0) / 4;
-            require(slot_of_corner.shape(0) % 4 == 0,
-                    "recover_elements: slot_of_corner must be (4 * n_tet,)");
+            const std::size_t n = element_slots.shape(0);
+            const std::size_t n_tet = !magn_out.empty() ? magn_out[0].shape(0)
+                                      : !e_out.empty()  ? e_out[0].shape(0)
+                                                        : n;
+            require(elements ? elements->shape(0) == n : n_tet == n,
+                    "recover_elements: element_slots must have one row per element");
             const char* bad = "recover_elements: e_out and magn_out must be k arrays of n_tet";
             launch_recover_elements(
                 pack<float3>(e_slots, k, e_slots[0].shape(0),
                              "recover_elements: e_slots must be k (n_slots, 3)"),
-                rows<int4>(slot_of_corner), optional_pack<float3>(e_out, k, n_tet, bad),
-                optional_pack<float>(magn_out, k, n_tet, bad), data_or_null(active),
-                active ? extent(*active) : narrow(n_tet), k, stream);
+                rows<int4>(element_slots), data_or_null(elements),
+                optional_pack<float3>(e_out, k, n_tet, bad),
+                optional_pack<float>(magn_out, k, n_tet, bad), narrow(n), k, stream);
         },
-        native_call, dev("e_slots"), dev("slot_of_corner"), dev("e_out"), dev("magn_out"),
-        nb::arg("stream"), dev("active") = nb::none(),
-        "Sample the recovered field back at the barycentres and take its magnitude. An empty "
-        "e_out or magn_out is not written.");
+        native_call, dev("e_slots"), dev("element_slots"), dev("elements").none(), dev("e_out"),
+        dev("magn_out"), nb::arg("stream"),
+        "Sample the recovered field back at the barycentres of elements, or of every element for "
+        "None, and take its magnitude. element_slots are the slots at each one's corners. Nothing "
+        "else is written, nor is an empty e_out or magn_out.");
 
     m.attr("SUMMARY_LAYOUT") = nb::make_tuple(kSummaryPeak, kSummaryPeakLocation,
                                               kSummaryCenterOfGravity, kSummaryMean, kSummaryStd,

@@ -80,25 +80,23 @@ void launch_recover_nodes(const Pack<const float3>& e_in, const float* w, const 
 // Harmonic-constrained potential recovery. pptr/pidx is a CSR of patch NODES per slot, not
 // corners, and w carries a 3-vector per entry, per metre: grad_v[s] = sum_m w[s,m] * v[m].
 //
-// The slots active[0, n) are fitted, each in the widest basis its patch can carry, which status[s]
-// records: 0 harmonic cubic, 1 harmonic quadratic, 2 linear, 3 no gradient determined.
+// Each slot is fitted in the widest basis its patch can carry, which status[s] records: 0 harmonic
+// cubic, 1 harmonic quadratic, 2 linear, 3 no gradient determined.
 void launch_hpr_weights(const double3* nodes_mm, const int* pptr, const int* pidx,
-                        const int* slot_node, float* w, std::int8_t* status, const int* active,
-                        int n, cudaStream_t stream);
+                        const int* slot_node, float* w, std::int8_t* status, int n_slots,
+                        cudaStream_t stream);
 
-// v and dadt are as in launch_reconstruct, and work holds two floats per value of v. Only the slots
-// active[0, n) are written, or the first n when active is null.
+// v and dadt are as in launch_reconstruct, and work holds two floats per value of v.
 void launch_hpr_grad(const double* v, const float3* w, const int* pptr, const int* pidx,
                      const int* slot_node, const float3* dadt, int n_dadt,
-                     const Pack<float3>& e_slots, const int* active, int n, int k, int n_nodes,
-                     float* work, cudaStream_t stream);
+                     const Pack<float3>& e_slots, int n_slots, int k, int n_nodes, float* work,
+                     cudaStream_t stream);
 
-// slots holds the slot that each of an element's corners reads back from. A null column of e_out or
-// magn_out is not written. Only the elements active[0, n) are written, or the first n when active
-// is null.
+// slots[t] are the slots at the corners of element elements[t], or of element t when elements is
+// null. A null column of e_out or magn_out is not written, nor is any other element.
 void launch_recover_elements(const Pack<const float3>& e_slots, const int4* slots,
-                             const Pack<float3>& e_out, const Pack<float>& magn_out,
-                             const int* active, int n, int k, cudaStream_t stream);
+                             const int* elements, const Pack<float3>& e_out,
+                             const Pack<float>& magn_out, int n, int k, cudaStream_t stream);
 
 // Queries of a surface of triangles, three corners each in tris, in fp32.
 

@@ -558,18 +558,10 @@ class Subject:
         A call that keeps no full-volume array reads only its summary region and its ROIs, so the
         recovery can skip the rest of the head.
         """
-        tet_tags = self.context.tet_tags
+        ctx = self.context
         for target in record_rois.values():
-            check_target(target, int(tet_tags.shape[0]))
-        if full_volume:
-            return None
-        tags = set()
-        gray_matter = self.context.gray_matter
-        if not gray_matter.empty:
-            tags.add(metrics.region_tag(gray_matter.region))
-        for target in record_rois.values():
-            tags.update(int(t) for t in cp.asnumpy(cp.unique(tet_tags[target.elem_idx])))
-        return frozenset(tags)
+            check_target(target, int(ctx.tet_tags.shape[0]))
+        return None if full_volume else ctx.tissues_read(record_rois.values())
 
     def _iter_reduced(
         self,
@@ -688,8 +680,6 @@ class Subject:
                             transforms[start : start + len(chunk)],
                             didt,
                             recovery=op,
-                            nodal=nodal,
-                            tissues=tissues,
                             vectors="E" in keep,
                             potential="v" in keep,
                         )
@@ -902,7 +892,6 @@ class Subject:
                     record_rois=record_rois,
                     percentiles=percentiles,
                     recovery=op,
-                    tissues=tissues,
                     width=width,
                     moments=moments,
                     sobol_maps=sobol_maps,

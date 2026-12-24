@@ -32,8 +32,8 @@ def _subject(path) -> dict:
     tags_per_node = np.bincount(cp.asnumpy(tissue.slot_node), minlength=ctx.n_nodes)
     row = {
         "nodes_three_or_more": float(np.mean(tags_per_node > 2)),
-        "spr_tissue_average": tissue.n_fallback / tissue.n_slots,
-        "harmonic_fallback": harmonic.n_fallback / harmonic.n_slots,
+        "spr_tissue_average": float(np.mean(cp.asnumpy(tissue.status) == 1)),
+        "harmonic_fallback": float(np.mean(cp.asnumpy(harmonic.status) >= 2)),
     }
     subject.free()
     return row

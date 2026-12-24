@@ -256,10 +256,9 @@ __constant__ const Rung kLadder[kRungs] = {{kTerms, 20}, {9, 9}, {kLinearTerms, 
 __global__ void __launch_bounds__(kWarp)
     hpr_weights_kernel(const double3* __restrict__ nodes_mm, const int* __restrict__ pptr,
                        const int* __restrict__ pidx, const int* __restrict__ slot_node,
-                       float* __restrict__ w, std::int8_t* __restrict__ status,
-                       const int* __restrict__ active) {
+                       float* __restrict__ w, std::int8_t* __restrict__ status) {
     __shared__ FitScratch scratch;
-    const int s = active[blockIdx.x], lane = threadIdx.x;
+    const int s = blockIdx.x, lane = threadIdx.x;
     const int begin = pptr[s], end = pptr[s + 1];
     const double3 at = nodes_mm[slot_node[s]];
     const auto offset = [&](int p) { return narrow(nodes_mm[pidx[p]] - at); };
@@ -307,11 +306,10 @@ __global__ void hpr_grad_kernel(const float* __restrict__ v, const float3* __res
                                 const int* __restrict__ pptr, const int* __restrict__ pidx,
                                 const int* __restrict__ slot_node,
                                 const float3* __restrict__ dadt, int n_dadt, Pack<float3> e_slots,
-                                const int* __restrict__ active, int n) {
+                                int n_slots) {
     const std::int64_t gt = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const int t = static_cast<int>(gt / kPatchLanes), lane = static_cast<int>(gt % kPatchLanes);
-    const bool live = t < n;
-    const int s = !live ? 0 : active ? active[t] : t;
+    const int s = static_cast<int>(gt / kPatchLanes), lane = static_cast<int>(gt % kPatchLanes);
+    const bool live = s < n_slots;
     const int node = live ? slot_node[s] : 0;
     cuda::std::array<float, 3 * K> grad{};
     if (live) {
@@ -372,13 +370,13 @@ __global__ void recover_nodes_kernel(Pack<const float3> e_in, const float* __res
 // slots, and its magnitude.
 template <int K>
 __global__ void recover_elements_kernel(Pack<const float3> e_slots,
-                                        const int4* __restrict__ slots, Pack<float3> e_out,
-                                        Pack<float> magn_out, const int* __restrict__ active,
-                                        int n) {
+                                        const int4* __restrict__ slots,
+                                        const int* __restrict__ elements, Pack<float3> e_out,
+                                        Pack<float> magn_out, int n) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
-    const int e = active ? active[t] : t;
-    const int4 s = slots[e];
+    const int e = elements ? elements[t] : t;
+    const int4 s = slots[t];
 #pragma unroll
     for (int c = 0; c < K; ++c) {
         const float3* const at = e_slots[c];
@@ -398,22 +396,22 @@ void launch_spr_weights(const double3* barycenters_mm, const double3* nodes_mm, 
 }
 
 void launch_hpr_weights(const double3* nodes_mm, const int* pptr, const int* pidx,
-                        const int* slot_node, float* w, std::int8_t* status, const int* active,
-                        int n, cudaStream_t stream) {
-    launch_threads<kWarp>(std::int64_t{n} * kWarp, hpr_weights_kernel, stream, nodes_mm, pptr,
-                          pidx, slot_node, w, status, active);
+                        const int* slot_node, float* w, std::int8_t* status, int n_slots,
+                        cudaStream_t stream) {
+    launch_threads<kWarp>(std::int64_t{n_slots} * kWarp, hpr_weights_kernel, stream, nodes_mm,
+                          pptr, pidx, slot_node, w, status);
 }
 
 void launch_hpr_grad(const double* v, const float3* w, const int* pptr, const int* pidx,
                      const int* slot_node, const float3* dadt, int n_dadt,
-                     const Pack<float3>& e_slots, const int* active, int n, int k, int n_nodes,
-                     float* work, cudaStream_t stream) {
+                     const Pack<float3>& e_slots, int n_slots, int k, int n_nodes, float* work,
+                     cudaStream_t stream) {
     const std::int64_t total = static_cast<std::int64_t>(n_nodes) * k;
     launch_threads(total, split_potential_kernel, stream, v, reinterpret_cast<float2*>(work),
                    total);
     dispatch<kStageWidths>(k, "hpr_grad: unsupported block width", [&]<int K>() {
-        launch_threads(std::int64_t{n} * kPatchLanes, hpr_grad_kernel<K>, stream, work, w, pptr,
-                       pidx, slot_node, dadt, n_dadt, e_slots, active, n);
+        launch_threads(std::int64_t{n_slots} * kPatchLanes, hpr_grad_kernel<K>, stream, work, w,
+                       pptr, pidx, slot_node, dadt, n_dadt, e_slots, n_slots);
     });
 }
 
@@ -427,10 +425,10 @@ void launch_recover_nodes(const Pack<const float3>& e_in, const float* w, const 
 }
 
 void launch_recover_elements(const Pack<const float3>& e_slots, const int4* slots,
-                             const Pack<float3>& e_out, const Pack<float>& magn_out,
-                             const int* active, int n, int k, cudaStream_t stream) {
+                             const int* elements, const Pack<float3>& e_out,
+                             const Pack<float>& magn_out, int n, int k, cudaStream_t stream) {
     dispatch<kStageWidths>(k, "recover_elements: unsupported block width", [&]<int K>() {
-        launch_threads(n, recover_elements_kernel<K>, stream, e_slots, slots, e_out, magn_out,
-                       active, n);
+        launch_threads(n, recover_elements_kernel<K>, stream, e_slots, slots, elements, e_out,
+                       magn_out, n);
     });
 }

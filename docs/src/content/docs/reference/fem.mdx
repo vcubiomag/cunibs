@@ -15,7 +15,7 @@ Use `cunibs.fem` when you need direct CuPy arrays or control over the finite-ele
 | `solve_potential(solver, b, x0=None, *, tolerance=None, max_iters=None)` | Solve up to `MAX_BLOCK` right-hand sides, `(n_nodes, k)`, from the initial guess `x0`. Returns the potentials in the same shape and one `ColumnTelemetry` per column. The potential is defined up to a constant. |
 | `ensure_sweep_basis(ctx, coil, size=128)` | Build or return the context's basis for estimating initial guesses on later forward solves. |
 
-The placement solvers return the raw field unless you provide a prebuilt recovery operator. They compute field magnitude and, by default, also return field vectors and potential. They accept `vectors=False` or `potential=False` to omit those arrays. The block solver also accepts a recovery tissue restriction. When restricting recovery, only read field values in the requested tissues.
+The placement solvers return the raw field unless you provide a prebuilt recovery operator. They compute field magnitude and, by default, also return field vectors and potential. They accept `vectors=False` or `potential=False` to omit those arrays. With a recovery operator, each result also holds `E_slots`, the field where the recovery fitted it.
 
 `ColumnTelemetry` describes the iteration count and relative residual for an individual right-hand side. If a solve misses tolerance within its iteration budget, the solver raises `SolverConvergenceError`.
 
@@ -26,8 +26,12 @@ The placement solvers return the raw field unless you provide a prebuilt recover
 
 ## Recovery operators
 
-`RECOVERY_MODES` lists the accepted `Recovery` values. `validate_recovery(recovery)` checks the mode. `TISSUE_SLOT_MODES` contains the modes with one value per node and tissue pair. `TISSUE_CONDUCTIVITY` maps volume tags to nominal conductivity in S/m.
+`RECOVERY_MODES` lists the accepted `Recovery` values. `validate_recovery(recovery)` checks the mode. `TISSUE_CONDUCTIVITY` maps volume tags to nominal conductivity in S/m.
 
-`ensure_recovery(ctx, mode, tissues=None)` builds or retrieves a `RecoveryOperator` for a recovered mode. For a raw solve, pass `recovery=None` to the low-level placement solver. `apply_recovery(op, n_tet, ...)` applies an existing operator and allocates its outputs. Pass element fields for the SPR modes, or nodal potential and coil vector-potential derivative for harmonic recovery. `outer_boundary_nodes` and `tissue_boundary_nodes` mark mesh nodes used by boundary-aware recovery.
+`ensure_recovery(ctx, mode, tissues=None)` builds or retrieves a `RecoveryOperator` for a recovered mode. With `tissues`, a harmonic operator covers only those volume tags, which takes less memory and time. Only read field values in those tissues then.
+
+`evaluate_field(ctx, potential, dadt, recovery=None)` turns a block of nodal potentials `(n_nodes, k)` and the coil's nodal vector-potential derivative `(n_nodes, k, 3)` into the reported field, a `FieldBlock` with the lists `E_slots`, `E`, and `magnE`. With `recovery=None` it returns the raw field. An operator's `slot_node` and `slot_tag` name the node and tissue of each `E_slots` row, and its `status` says how each was fitted.
+
+`outer_boundary_nodes(ctx)` marks the nodes on the outer boundary of the mesh volume.
 
 See [Field recovery](../../concepts/field-recovery/) for how the recovery modes differ.

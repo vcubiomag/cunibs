@@ -20,7 +20,8 @@ The same weight serves all three components and none of it depends on the placem
 whole operator is one float per corner laid over a corner CSR, built once per mesh and reused.
 Nodes on the boundary of the volume the patch is drawn from take a volume-weighted average
 instead, which is also a scalar per corner, so one array covers both rules. That volume is the
-whole mesh for ``"spr_global"`` and one tissue for ``"spr_tissue"``.
+whole mesh for ``"spr_global"`` and one tissue for ``"spr_tissue"``, which SimNIBS crops the mesh
+to before it recovers.
 
 The fit runs in the node-centred frame ``[1, b_e - x_n]``. That is an affine change of basis, so
 the recovered value is unchanged in exact arithmetic, but it leaves the normal matrix far better
@@ -50,7 +51,7 @@ outside the head. It would not carry to a problem with interior current sources.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cached_property, partial
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
@@ -64,13 +65,14 @@ from cunibs.solver import (
     hpr_grad,
     hpr_weights,
     patch_nodes,
+    reconstruct,
     recover_elements,
     recover_nodes,
     spr_weights,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection
 
     import numpy.typing as npt
 
@@ -103,9 +105,6 @@ type Recovery = Literal["raw", "spr_global", "spr_tissue", "harmonic"]
 
 RECOVERY_MODES: tuple[Recovery, ...] = get_args(Recovery.__value__)
 
-#: Modes whose slots are (node, tissue) pairs rather than plain nodes.
-TISSUE_SLOT_MODES: tuple[Recovery, ...] = ("spr_tissue", "harmonic")
-
 
 def validate_recovery(recovery: str) -> Recovery:
     """Check a recovery mode."""
@@ -123,43 +122,21 @@ def outer_boundary_nodes(ctx: SolverContext) -> cp.ndarray:
     surface of ``F`` triangles ``F / 2 + 2`` vertices, which are the node's neighbours. Around a
     boundary node the faces leave the sphere open, and every such surface has more.
 
-    ``mesh.skin_tris`` is not a substitute: it carries surface tag 1005 alone, while the
-    volume's boundary also includes whatever the loader's volume-tag filtering exposed.
+    The scalp's triangles are no substitute: the volume's boundary also includes whatever the
+    loader's volume-tag filtering exposed.
     """
     # A row of the stiffness pattern holds the node's neighbours and the node itself.
     neighbours = cp.diff(ctx.rhs_indptr) - 1
     return 2 * neighbours - cp.diff(ctx.node2corner_ptr) != 4
 
 
-def tissue_boundary_nodes(ctx: SolverContext, slot_node: cp.ndarray) -> cp.ndarray:
-    """Mark the nodes on the boundary of *their own tissue's* submesh, ``(n_nodes,)`` bool.
-
-    This is the set SimNIBS's tissue path sees: it crops the mesh to one tag and runs
-    ``elm_data2node_data`` there, where ``get_outside_faces`` returns the cropped volume's
-    boundary, so a tissue-interface node takes the volume-weighted average just as an
-    outer-surface node does.
-
-    One node mask serves every tag, and no per-tag face count is needed, because a node is on the
-    tag-``T`` submesh's boundary exactly when it is on the whole volume's outer boundary or it
-    touches more than one tag, whichever ``T`` is. Forwards: a face with a single tag-``T`` owner
-    either has one owner in total, or a second owner carrying another tag. Backwards: were a mixed
-    node's tag-``T`` faces all doubly owned, its tag-``T`` tetrahedra would close into a
-    neighbourhood ball around it and leave a conforming mesh nowhere to put the other tag's.
-
-    ``slot_node`` is :func:`tissue_slots`' sorted map from slot to node, so a node carrying more
-    than one tag repeats.
-    """
-    is_boundary = outer_boundary_nodes(ctx)
-    is_boundary[slot_node[1:][slot_node[1:] == slot_node[:-1]]] = True
-    return is_boundary
-
-
 class TissueSlots(NamedTuple):
-    """A corner CSR grouped by (node, tissue), plus the maps back to node and tag."""
+    """The (node, tissue) pairs of some tetrahedra, as a CSR of the corners at each."""
 
     ptr: cp.ndarray
     idx: cp.ndarray
-    slot_of_corner: cp.ndarray
+    # (n_tet, 4): the pair at each corner.
+    element_slots: cp.ndarray
     slot_node: cp.ndarray
     slot_tag: cp.ndarray
 
@@ -186,7 +163,7 @@ def tissue_slots(tet_nodes: cp.ndarray, tet_tags: cp.ndarray) -> TissueSlots:
     return TissueSlots(
         ptr=cp.append(starts, order.size).astype(cp.int32),
         idx=order.astype(cp.int32),
-        slot_of_corner=slot_of_corner,
+        element_slots=slot_of_corner.reshape(-1, 4),
         slot_node=(slot_key // stride).astype(cp.int32),
         slot_tag=(slot_key % stride).astype(cp.int32),
     )
@@ -199,76 +176,47 @@ def node_patches(slots: TissueSlots) -> tuple[cp.ndarray, cp.ndarray]:
     its corners named by their slots, the mesh is cut along its tissue interfaces, so a ring stays
     in one tissue.
     """
-    cut_tets = slots.slot_of_corner.reshape(-1, 4)
-    ring_ptr, ring_idx = incident_node_csr(cut_tets, slots.ptr, slots.idx)
+    ring_ptr, ring_idx = incident_node_csr(slots.element_slots, slots.ptr, slots.idx)
     return build_rows(partial(patch_nodes, ring_ptr, ring_idx), int(ring_ptr.shape[0]) - 1)
 
 
 @dataclass(frozen=True, eq=False)
 class RecoveryOperator:
-    """The precomputed patch weights for one mesh and one recovery mode.
+    """The patch weights of one recovery mode, over one mesh or some of its tissues.
 
-    ``ptr``/``idx`` is a CSR over slots, where a slot is whatever a patch is fitted around: a
-    node for ``"spr_global"``, a (node, tissue) pair for the tissue-restricted modes. What it
-    indexes differs by mode, and so does the shape of ``w``:
+    A slot is whatever a patch is fitted around: a node for ``"spr_global"``, a (node, tissue)
+    pair for the other modes, at ``slot_node`` and ``slot_tag``. ``ptr``/``idx`` are the slots'
+    patches as a CSR, and ``w`` weighs their entries. What an entry is differs by mode:
 
-    * SPR modes index *corners* (``c = 4e + i``, the map the RHS assembly already builds) and
-      ``w`` is one scalar per corner.
-    * ``"harmonic"`` indexes patch *nodes* and ``w`` is ``(nnz, 3)``, since it differentiates.
+    * for the SPR modes a tetrahedron's corner, ``c = 4e + i``, whose weight is a scalar;
+    * for ``"harmonic"`` a node, whose weight is a 3-vector, since the fit is differentiated.
 
-    ``slot_of_corner`` always says which slot each corner reads back from when the recovered
-    field is sampled at the barycentres.
+    ``elements`` are the tetrahedra the field is recovered in, or ``None`` for the whole mesh, and
+    ``element_slots`` the slots at their corners, whose mean is the field at the barycentre.
 
-    ``n_fallback`` counts slots that did not take the mode's own fit: for the SPR modes the
-    volume-weighted average, for ``"harmonic"`` the linear rung or nothing at all. A slot lands
-    there either because it sits on its patch volume's boundary or because the patch could not
-    support the fit. For the SPR modes the boundary term dominates and is a rule rather than a
-    failure, so subtract ``is_boundary[slot_node].sum()`` to isolate the rejections;
-    ``"harmonic"`` has no boundary rule, so every one of its fallbacks is a rejection.
-
-    A harmonic rejection means the patch could not carry either harmonic rung even after growing,
-    which on a head mesh is a tissue fragment too small to fit anything to rather than a bad patch
-    around a good one; the patch is typically the whole same-tissue connected component, so the
-    linear rung is the only thing available there.
-
-    ``n_undetermined`` counts slots where no gradient was determined at all, leaving ``-dA/dt``
-    there; that takes an all-coplanar patch, so anything but zero is worth investigating.
-
-    ``status`` is the array the two counts above are reductions of, and what makes a rejected fit
-    attributable to a place on the mesh rather than only countable. It is one int8 per slot. For the
-    SPR modes, 0 is the fit and 1 the average. For the harmonic mode it is the rung of the fit: 0
-    harmonic cubic, 1 harmonic quadratic, 2 linear, 3 undetermined, and -1 for a slot not fitted
-    yet.
-
-    A harmonic operator fits its slots per tissue, on demand: ``fitted`` holds the tissues done so
-    far and ``tags`` every tissue the mesh has. A slot's fit reads only its own patch, so fitting
-    another tissue later leaves the earlier weights exactly as they were.
+    ``status`` is how each slot was fitted. For the SPR modes 0 is the fit and 1 the
+    volume-weighted average, which a slot on the boundary of its volume takes, and one whose patch
+    cannot support a fit. For ``"harmonic"`` 0 is the harmonic cubic, 1 the harmonic quadratic, 2
+    a linear fit and 3 none, which leaves ``-dA/dt`` there. A patch too small for the harmonic
+    ones is typically all of a tissue fragment, and only one with every node in a plane determines
+    nothing, so a 3 is worth investigating.
     """
 
     mode: Recovery
+    tissues: frozenset[int] | None
+    n_tet: int
     ptr: cp.ndarray
     idx: cp.ndarray
     w: cp.ndarray
-    slot_of_corner: cp.ndarray
-    slot_node: cp.ndarray
     status: cp.ndarray
-    n_slots: int
-    n_nodes: int
-    slot_tag: cp.ndarray | None = None
-    fitted: set[int] | None = None
-    tags: frozenset[int] = frozenset()
-    # The slots and elements of each tissue set an apply was restricted to, keyed by the set.
-    active: dict[frozenset[int], tuple[cp.ndarray, cp.ndarray]] = field(
-        default_factory=dict, repr=False
-    )
+    slot_node: cp.ndarray
+    slot_tag: cp.ndarray | None
+    elements: cp.ndarray | None
+    element_slots: cp.ndarray
 
     @property
-    def n_fallback(self) -> int:
-        return int((self.status >= (2 if self.on_potential else 1)).sum())
-
-    @property
-    def n_undetermined(self) -> int:
-        return int((self.status == 3).sum())
+    def n_slots(self) -> int:
+        return int(self.slot_node.shape[0])
 
     @cached_property
     def host_slots(self) -> dict[str, npt.NDArray[np.int32]]:
@@ -276,108 +224,61 @@ class RecoveryOperator:
         maps = {"slot_node": self.slot_node, "slot_tag": self.slot_tag}
         return {name: shared_on_host(a) for name, a in maps.items() if a is not None}
 
-    def restricted_to(self, tissues: Collection[int]) -> tuple[cp.ndarray, cp.ndarray]:
-        """The slots and elements of ``tissues``, for an apply that needs only those."""
-        key = frozenset(int(t) for t in tissues)
-        cached = self.active.get(key)
-        if cached is None:
-            assert self.slot_tag is not None
-            with build_arena() as arena:
-                wanted = cp.asarray(sorted(key), dtype=self.slot_tag.dtype)
-                slots = cp.flatnonzero(cp.isin(self.slot_tag, wanted)).astype(cp.int32)
-                element_tag = self.slot_tag[self.slot_of_corner[::4]]
-                elements = cp.flatnonzero(cp.isin(element_tag, wanted)).astype(cp.int32)
-                cached = (arena.keep(slots), arena.keep(elements))
-            self.active[key] = cached
-        return cached
 
-    @property
-    def on_potential(self) -> bool:
-        """Whether the operator consumes the nodal potential rather than the per-element field."""
-        return self.mode == "harmonic"
-
-
-def _build_harmonic_operator(
-    ctx: SolverContext, tissues: Collection[int] | None
-) -> RecoveryOperator:
-    """Fit the potential over same-tissue node patches, in the harmonic-polynomial space.
-
-    Only the slots of ``tissues`` are fitted, or every slot when it is ``None``.
-    """
+def _build_harmonic(ctx: SolverContext, tissues: frozenset[int] | None) -> RecoveryOperator:
+    """Fit the potential over same-tissue node patches, in the harmonic-polynomial space."""
     with build_arena() as arena:
-        slots = tissue_slots(ctx.tet_nodes, ctx.tet_tags)
-        patch_ptr, patch_slots = node_patches(slots)
-        n_slots = int(slots.slot_node.shape[0])
+        tets, tags, elements = ctx.tet_nodes, ctx.tet_tags, None
+        if tissues is not None:
+            wanted = cp.asarray(sorted(tissues), dtype=tags.dtype)
+            elements = cp.flatnonzero(cp.isin(tags, wanted)).astype(cp.int32)
+            if elements.size == 0:
+                raise ValueError(f"The mesh holds no element of the tissues {sorted(tissues)}.")
+            tets, tags = tets[elements], tags[elements]
+        slots = tissue_slots(tets, tags)
+        ptr, patch_slots = node_patches(slots)
         with arena.resident():
-            patch = slots.slot_node[patch_slots]
-            w = cp.empty((int(patch.shape[0]), 3), dtype=cp.float32)
-            status = cp.full(n_slots, -1, dtype=cp.int8)
-        op = RecoveryOperator(
+            idx = slots.slot_node[patch_slots]
+            w = cp.empty((int(idx.shape[0]), 3), dtype=cp.float32)
+            status = cp.empty(slots.slot_node.shape, dtype=cp.int8)
+        hpr_weights(
+            ctx.nodes_mm, ptr, idx, slots.slot_node, w, status, cp.cuda.get_current_stream().ptr
+        )
+        return RecoveryOperator(
             mode="harmonic",
-            ptr=arena.keep(patch_ptr),
-            idx=patch,
+            tissues=tissues,
+            n_tet=int(ctx.tet_nodes.shape[0]),
+            ptr=arena.keep(ptr),
+            idx=idx,
             w=w,
-            slot_of_corner=arena.keep(slots.slot_of_corner),
+            status=status,
             slot_node=arena.keep(slots.slot_node),
             slot_tag=arena.keep(slots.slot_tag),
-            n_slots=n_slots,
-            n_nodes=int(ctx.n_nodes),
-            status=status,
-            fitted=set(),
-            tags=frozenset(int(t) for t in cp.asnumpy(cp.unique(slots.slot_tag))),
+            elements=None if elements is None else arena.keep(elements),
+            element_slots=arena.keep(slots.element_slots),
         )
-    fit_harmonic(ctx, op, op.tags if tissues is None else tissues)
-    return op
 
 
-def fit_harmonic(ctx: SolverContext, op: RecoveryOperator, tissues: Collection[int]) -> None:
-    """Fit the slots of whichever of ``tissues`` ``op`` has not fitted yet."""
-    assert op.fitted is not None and op.slot_tag is not None
-    missing = sorted(({int(t) for t in tissues} & op.tags) - op.fitted)
-    if not missing:
-        return
-    # The fit writes into op's own arrays, so nothing allocated here outlives it.
-    with build_arena():
-        wanted = cp.asarray(missing, dtype=op.slot_tag.dtype)
-        active = cp.flatnonzero(cp.isin(op.slot_tag, wanted)).astype(cp.int32)
-        hpr_weights(
-            ctx.nodes_mm,
-            op.ptr,
-            op.idx,
-            op.slot_node,
-            op.w,
-            op.status,
-            active,
-            cp.cuda.get_current_stream().ptr,
-        )
-    op.fitted.update(missing)
-
-
-def _build_spr_operator(ctx: SolverContext, mode: Recovery) -> RecoveryOperator:
+def _build_spr(ctx: SolverContext, mode: Recovery) -> RecoveryOperator:
     """Fit the per-element field over each slot's incident tetrahedra, linearly."""
-    n_nodes = int(ctx.n_nodes)
     with build_arena() as arena:
-        if mode in TISSUE_SLOT_MODES:
-            slots = tissue_slots(ctx.tet_nodes, ctx.tet_tags)
-            ptr, idx, slot_of_corner, slot_node, slot_tag = (arena.keep(a) for a in slots)
-            del slots
+        if mode == "spr_tissue":
+            ptr, idx, element_slots, slot_node, slot_tag = (
+                arena.keep(a) for a in tissue_slots(ctx.tet_nodes, ctx.tet_tags)
+            )
         else:
-            # A slot is a node, so the corner CSR is the one the RHS assembly already carries and
-            # a corner reads back from its own node, a view of the connectivity.
-            ptr, idx = ctx.node2corner_ptr, ctx.node2corner_idx
-            slot_of_corner = ctx.tet_nodes.reshape(-1)
+            # A slot is a node, so the corner CSR is the one the assembly carries already.
+            ptr, idx, element_slots = ctx.node2corner_ptr, ctx.node2corner_idx, ctx.tet_nodes
             with arena.resident():
-                slot_node = cp.arange(n_nodes, dtype=cp.int32)
+                slot_node = cp.arange(ctx.n_nodes, dtype=cp.int32)
             slot_tag = None
-
-        is_boundary = (
-            tissue_boundary_nodes(ctx, slot_node)
-            if mode in TISSUE_SLOT_MODES
-            else outer_boundary_nodes(ctx)
-        )
+        # A slot is on the boundary of its volume where the mesh ends at its node, or where some of
+        # the tetrahedra around that are not the slot's.
+        around = cp.diff(ctx.node2corner_ptr)
+        boundary = outer_boundary_nodes(ctx)[slot_node] | (cp.diff(ptr) != around[slot_node])
         with arena.resident():
-            w = cp.empty(int(idx.shape[0]), dtype=cp.float32)
-            status = is_boundary[slot_node].astype(cp.int8)
+            w = cp.empty(idx.shape, dtype=cp.float32)
+            status = boundary.astype(cp.int8)
         spr_weights(
             ctx.tet_barycenters_mm,
             ctx.nodes_mm,
@@ -391,206 +292,128 @@ def _build_spr_operator(ctx: SolverContext, mode: Recovery) -> RecoveryOperator:
         )
     return RecoveryOperator(
         mode=mode,
+        tissues=None,
+        n_tet=int(ctx.tet_nodes.shape[0]),
         ptr=ptr,
         idx=idx,
         w=w,
-        slot_of_corner=slot_of_corner,
-        slot_node=slot_node,
         status=status,
-        n_slots=int(slot_node.shape[0]),
-        n_nodes=n_nodes,
+        slot_node=slot_node,
         slot_tag=slot_tag,
+        elements=None,
+        element_slots=element_slots,
     )
-
-
-def build_recovery_operator(
-    ctx: SolverContext, mode: Recovery, tissues: Collection[int] | None = None
-) -> RecoveryOperator:
-    """Build the patch weights for ``mode``. Costs one pass over the mesh, once per subject.
-
-    ``tissues`` limits a harmonic operator's fit to those tissues' slots; the SPR modes always
-    fit every slot.
-    """
-    mode = validate_recovery(mode)
-    if mode == "raw":
-        raise ValueError("The raw mode has no recovery operator to build.")
-    if mode == "harmonic":
-        return _build_harmonic_operator(ctx, tissues)
-    return _build_spr_operator(ctx, mode)
 
 
 def ensure_recovery(
     ctx: SolverContext, mode: Recovery, tissues: Collection[int] | None = None
 ) -> RecoveryOperator:
-    """Return ``mode``'s operator for ``ctx``, building and caching it on first use.
+    """``mode``'s operator for ``ctx``, built on first use and kept on it.
 
-    The operator returned is fitted at least for ``tissues``, or for every tissue when it is
-    ``None``, and holds the slot and element lists an apply restricted to ``tissues`` reads, so
-    building those never lands in a later call's allocator.
+    ``tissues`` limits a harmonic operator to those tissues' tetrahedra, whose field is what the
+    whole mesh's operator gives there. It takes memory and time in proportion, and each set of
+    tissues has its own. An SPR operator always covers the mesh.
 
     Callers that hold a :class:`~cunibs.simulation.Subject` should go through it instead, so the
     build is serialised by its lock and lands outside any scratch allocator.
     """
-    cached = ctx.recovery.get(mode)
-    if cached is None:
-        cached = build_recovery_operator(ctx, mode, tissues)
-        ctx.recovery[mode] = cached
-    elif cached.fitted is not None:
-        fit_harmonic(ctx, cached, cached.tags if tissues is None else tissues)
-    if tissues is not None and cached.fitted is not None:
-        cached.restricted_to(frozenset(int(t) for t in tissues) & cached.tags)
-    return cached
+    mode = validate_recovery(mode)
+    if mode == "raw":
+        raise ValueError("The raw mode has no recovery operator to build.")
+    limit = None
+    if mode == "harmonic" and tissues is not None:
+        limit = frozenset(int(t) for t in tissues)
+    operator = ctx.recovery.get((mode, limit))
+    if operator is None:
+        operator = _build_harmonic(ctx, limit) if mode == "harmonic" else _build_spr(ctx, mode)
+        ctx.recovery[mode, limit] = operator
+    return operator
 
 
-class RecoveredField(NamedTuple):
-    """One recovered field per placement, on slots and sampled back at the barycentres.
+def check_operator(ctx: SolverContext, recovery: RecoveryOperator | None) -> None:
+    """Refuse what is not an operator, or not this mesh's: nothing on the device bounds the
+    indices it holds.
 
-    The names match what these arrays become downstream (``PlacementResult["E_slots"]`` and
-    :attr:`~cunibs.FieldResult.E_slots`, and likewise for ``E`` and ``magnE``), so nothing has
-    to be renamed as a field flows out of the solver. ``E`` is empty when the caller reads only
-    the magnitude.
+    The finite-element layer takes a built operator rather than a mode name because building one
+    costs a pass over the mesh and hundreds of megabytes of transient, so it must not happen inside
+    a caller's scratch allocator or under a lock it does not hold.
+    """
+    if isinstance(recovery, str):
+        raise TypeError(
+            f"recovery takes a prebuilt RecoveryOperator here, not the mode name {recovery!r}. "
+            f"Call cunibs.fem.ensure_recovery(ctx, {recovery!r}) and pass the result, or use "
+            f"Subject.simulate(..., recovery={recovery!r}), which builds it for you."
+        )
+    n_tet = int(ctx.tet_nodes.shape[0])
+    if recovery is not None and recovery.n_tet != n_tet:
+        raise ValueError(
+            f"recovery={recovery.mode!r} was built for a mesh with {recovery.n_tet} tetrahedra "
+            f"but this context has {n_tet}. Build the operator from the same context you are "
+            "solving on."
+        )
+
+
+class FieldBlock(NamedTuple):
+    """The fields of a block of potentials, each a list with one fp32 array per column.
+
+    ``E`` ``(n_tet, 3)`` and ``magnE`` ``(n_tet,)`` are per tetrahedron. ``E_slots``
+    ``(n_slots, 3)`` is the field where the recovery fitted it, and empty for the raw field.
     """
 
     E_slots: list[cp.ndarray]
     E: list[cp.ndarray]
     magnE: list[cp.ndarray]
 
-    @classmethod
-    def allocate(
-        cls,
-        op: RecoveryOperator,
-        n_tet: int,
-        k: int = 1,
-        *,
-        zeroed: bool = False,
-        vectors: bool = True,
-        magnE: list[cp.ndarray] | None = None,
-    ) -> RecoveredField:
-        """Buffers for ``k`` placements against ``op``.
 
-        A recovery limited to some tissues leaves the other elements unwritten; ``zeroed`` makes
-        those read as zero for a caller that reduces over every element. ``vectors=False`` leaves
-        out the per-element field, which is the largest of the three, for a caller that reads only
-        ``magnE``. ``magnE`` gives the ``k`` magnitude buffers for a caller that owns them.
-        """
-        new = cp.zeros if zeroed else cp.empty
-        return cls(
-            E_slots=[cp.empty((op.n_slots, 3), dtype=cp.float32) for _ in range(k)],
-            E=[new((n_tet, 3), dtype=cp.float32) for _ in range(k)] if vectors else [],
-            magnE=[new(n_tet, dtype=cp.float32) for _ in range(k)] if magnE is None else magnE,
-        )
-
-
-def apply_recovery_into(
-    op: RecoveryOperator,
-    out: RecoveredField,
+def evaluate_field(
+    ctx: SolverContext,
+    potential: cp.ndarray,
+    dadt: cp.ndarray,
+    recovery: RecoveryOperator | None = None,
     *,
-    elements: Sequence[cp.ndarray] | None = None,
-    potential: cp.ndarray | None = None,
-    dadt_nodes: cp.ndarray | None = None,
-    tissues: Collection[int] | None = None,
-) -> None:
-    """Recover a block of placements into caller-allocated buffers.
+    vectors: bool = True,
+    magnE: list[cp.ndarray] | None = None,
+) -> FieldBlock:
+    """``E = -grad(v) - dA/dt`` of each column of ``potential``, as ``recovery`` reports it.
 
-    The operator decides which inputs it reads, so a caller never branches on the mode. An
-    element-consuming operator needs ``elements``, the per-tetrahedron field; a
-    potential-consuming one needs ``potential``, the row-major ``(n_nodes, stride)`` float64
-    block the solve already produces, together with ``dadt_nodes``, the exact nodal dA/dt the
-    placements were built from: float32, interleaved ``(n_nodes, k, 3)``, or ``(n_nodes, 3)``
-    for one field every placement shares. Passing all three is fine.
+    ``potential`` is fp64 ``(n_nodes, k)``, ``k`` up to ``MAX_BLOCK``, and ``dadt`` the nodal dA/dt
+    it was solved from: fp32 ``(n_nodes, k, 3)``, or ``(n_nodes, 1, 3)`` for one every column
+    shares. ``recovery`` is an operator from :func:`ensure_recovery`, or ``None`` for the raw
+    field. One limited to some tissues leaves the other tetrahedra of ``E`` and ``magnE``
+    unwritten.
 
-    Both kernels read the shared operator once for the whole block, and each column's reduction
-    order is the one the width-1 path would use, so a placement's recovered field does not
-    depend on who it was batched with.
-
-    The buffer-taking form exists for the UQ loop, which reuses one set of arrays across every
-    draw rather than allocating per sample.
-
-    ``tissues`` limits a harmonic operator to those tissues' slots and elements; every other entry
-    of the outputs is left unwritten, so pass it only when nothing reads them.
+    ``vectors=False`` leaves out ``E``, the largest of the outputs. ``magnE`` gives the arrays the
+    magnitudes are written to. The block shares every read of the mesh and the operator, and a
+    column's field does not depend on the columns beside it.
     """
-    stream = cp.cuda.get_current_stream().ptr
-    slots = elements_out = None
-    if op.fitted is not None:
-        wanted = op.tags if tissues is None else frozenset(int(t) for t in tissues) & op.tags
-        if not wanted <= op.fitted:
-            raise ValueError(
-                f"recovery={op.mode!r} is fitted for tissues {sorted(op.fitted)}, not "
-                f"{sorted(wanted)}. Get the operator from ensure_recovery(ctx, mode, tissues)."
-            )
-        if tissues is not None:
-            slots, elements_out = op.restricted_to(wanted)
-    if op.on_potential:
-        if potential is None or dadt_nodes is None:
-            missing = "potential" if potential is None else "dadt_nodes"
-            raise ValueError(
-                f"recovery={op.mode!r} reads the nodal potential, so apply_recovery needs "
-                f"{missing}=. Pass the solve's v block and the nodal dA/dt it was built from."
-            )
-        dadt = dadt_nodes.reshape(dadt_nodes.shape[0], -1, 3)
-        # The patches index nodes, and nothing on the device bounds them.
-        if potential.shape[0] != op.n_nodes or dadt.shape[0] != op.n_nodes:
-            raise ValueError(
-                f"potential and dadt_nodes must have one row for each of the mesh's "
-                f"{op.n_nodes} nodes, got {potential.shape[0]} and {dadt.shape[0]}."
-            )
-        if dadt.shape[1] != 1:
-            _check_width(int(dadt.shape[1]), out, op.mode)
-        work = cp.empty(2 * op.n_nodes * len(out.E_slots), dtype=cp.float32)
-        hpr_grad(
-            potential,
-            op.w,
-            op.ptr,
-            op.idx,
-            op.slot_node,
-            dadt,
-            out.E_slots,
-            work,
-            stream,
-            slots,
-        )
-    else:
-        if elements is None:
-            raise ValueError(
-                f"recovery={op.mode!r} reads the per-element field, so apply_recovery needs "
-                "elements=."
-            )
-        _check_width(len(elements), out, op.mode)
-        n_tet = int(op.slot_of_corner.shape[0]) // 4
-        if any(e.shape[0] != n_tet for e in elements):
-            raise ValueError(
-                f"Each of elements must have one row for each of the mesh's {n_tet} "
-                f"tetrahedra, got {[int(e.shape[0]) for e in elements]}."
-            )
-        recover_nodes(list(elements), op.w, op.ptr, op.idx, out.E_slots, stream)
-    recover_elements(out.E_slots, op.slot_of_corner, out.E, out.magnE, stream, elements_out)
-
-
-def _check_width(k: int, out: RecoveredField, mode: Recovery) -> None:
-    if k != len(out.E_slots):
+    check_operator(ctx, recovery)
+    k = potential.shape[1]
+    if potential.shape[0] != ctx.n_nodes:
         raise ValueError(
-            f"recovery={mode!r} was given {k} placements but buffers for {len(out.E_slots)}. "
-            "Allocate with RecoveredField.allocate(op, n_tet, k)."
+            f"potential must have one row for each of the mesh's {ctx.n_nodes} nodes, got "
+            f"{potential.shape[0]}."
         )
+    n_tet = int(ctx.tet_nodes.shape[0])
+    stream = cp.cuda.get_current_stream().ptr
 
+    def vectors_on(n: int) -> list[cp.ndarray]:
+        return [cp.empty((n, 3), dtype=cp.float32) for _ in range(k)]
 
-def apply_recovery(
-    op: RecoveryOperator,
-    n_tet: int,
-    *,
-    elements: Sequence[cp.ndarray] | None = None,
-    potential: cp.ndarray | None = None,
-    dadt_nodes: cp.ndarray | None = None,
-) -> RecoveredField:
-    """Recover a block of placements, allocating the outputs.
+    if magnE is None:
+        magnE = [cp.empty(n_tet, dtype=cp.float32) for _ in range(k)]
+    E = vectors_on(n_tet) if vectors else []
+    if recovery is None:
+        reconstruct(potential, ctx.tet_nodes, ctx.g, dadt, E, magnE, stream)
+        return FieldBlock([], E, magnE)
 
-    The allocating form of :func:`apply_recovery_into`; see it for which inputs an operator
-    reads. A potential-consuming operator recovers one placement per column of ``potential``.
-    """
-    if op.on_potential:
-        k = 0 if potential is None else int(potential.shape[1])
+    op = recovery
+    E_slots = vectors_on(op.n_slots)
+    if op.mode == "harmonic":
+        work = cp.empty(2 * potential.size, dtype=cp.float32)
+        hpr_grad(potential, op.w, op.ptr, op.idx, op.slot_node, dadt, E_slots, work, stream)
     else:
-        k = len(elements or ())
-    out = RecoveredField.allocate(op, n_tet, k)
-    apply_recovery_into(op, out, elements=elements, potential=potential, dadt_nodes=dadt_nodes)
-    return out
+        raw = vectors_on(n_tet)
+        reconstruct(potential, ctx.tet_nodes, ctx.g, dadt, raw, [], stream)
+        recover_nodes(raw, op.w, op.ptr, op.idx, E_slots, stream)
+    recover_elements(E_slots, op.element_slots, op.elements, E, magnE, stream)
+    return FieldBlock(E_slots, E, magnE)

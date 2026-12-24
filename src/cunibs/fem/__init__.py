@@ -16,13 +16,12 @@ from cunibs.fem.potential import (
 )
 from cunibs.fem.recovery import (
     RECOVERY_MODES,
-    TISSUE_SLOT_MODES,
+    FieldBlock,
     Recovery,
     RecoveryOperator,
-    apply_recovery,
     ensure_recovery,
+    evaluate_field,
     outer_boundary_nodes,
-    tissue_boundary_nodes,
     validate_recovery,
 )
 from cunibs.fem.solve import PlacementResult, solve_placement, solve_placements_block
@@ -32,14 +31,13 @@ __all__ = [
     "MAX_BLOCK",
     "RECOVERY_MODES",
     "TISSUE_CONDUCTIVITY",
-    "TISSUE_SLOT_MODES",
     "ColumnTelemetry",
+    "FieldBlock",
     "PlacementResult",
     "Recovery",
     "RecoveryOperator",
     "SolverContext",
     "SolverConvergenceError",
-    "apply_recovery",
     "build_context",
     "coil_dadt_at_nodes",
     "coil_dadt_block",
@@ -47,10 +45,10 @@ __all__ = [
     "compute_coil_transforms",
     "ensure_recovery",
     "ensure_sweep_basis",
+    "evaluate_field",
     "outer_boundary_nodes",
     "solve_placement",
     "solve_placements_block",
     "solve_potential",
-    "tissue_boundary_nodes",
     "validate_recovery",
 ]

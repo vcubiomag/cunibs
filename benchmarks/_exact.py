@@ -407,18 +407,12 @@ class Solved:
         """``mode``'s field on the tissue slots; a node-valued rule repeats its value per tissue."""
         import cupy as cp
 
-        from cunibs.fem import apply_recovery, ensure_recovery
+        from cunibs.fem import ensure_recovery, evaluate_field
 
         op = ensure_recovery(self.ctx, mode)
-        if op.on_potential:
-            zero = cp.zeros((len(self.nodes), 3), cp.float32)
-            v = cp.asarray(self.v).reshape(-1, 1)
-            out = apply_recovery(op, len(self.tets), potential=v, dadt_nodes=zero)
-        else:
-            out = apply_recovery(
-                op, len(self.tets), elements=[cp.asarray(self.e_raw, cp.float32)]
-            )
-        slots = cp.asnumpy(out.E_slots[0]).astype(np.float64)
+        no_source = cp.zeros((len(self.nodes), 1, 3), cp.float32)
+        field = evaluate_field(self.ctx, cp.asarray(self.v)[:, None], no_source, op)
+        slots = cp.asnumpy(field.E_slots[0]).astype(np.float64)
         return slots[self.slot_node] if op.slot_tag is None else slots
 
 

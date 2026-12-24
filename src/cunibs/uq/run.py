@@ -14,26 +14,25 @@ from cunibs._common import NO_ROIS
 from cunibs.adm.target import check_target
 from cunibs.fem.placement import coil_dadt_at_nodes
 from cunibs.fem.potential import MAX_BLOCK, SolverConvergenceError, by_blocks
-from cunibs.fem.recovery import RecoveredField, RecoveryOperator, apply_recovery_into
-from cunibs.fem.solve import check_operator
+from cunibs.fem.recovery import check_operator, evaluate_field
 from cunibs.fem.sweep import project_onto
 from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
     SUMMARY_LAYOUT,
     accumulate_moments,
     basis_expand,
-    reconstruct,
     rhs_assemble_parts,
 )
 from cunibs.uq.result import ConductivityUQResult, check_output_names
 from cunibs.uq.sobol import map_expansion
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Mapping, Sequence
 
     from cunibs.adm.target import ResolvedTarget
     from cunibs.coil import Coil
     from cunibs.fem.context import SolverContext
+    from cunibs.fem.recovery import RecoveryOperator
     from cunibs.placement.pose import Placement
     from cunibs.solver import NativeVCycle
     from cunibs.uq.assembly import ConductivityUQPrecompute
@@ -350,7 +349,6 @@ def run_conductivity_uq(
     record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
     percentiles: Sequence[float] = metrics.DEFAULT_PERCENTILES,
     recovery: RecoveryOperator | None = None,
-    tissues: Collection[int] | None = None,
     width: int = MAX_BLOCK,
     moments: bool = False,
     sobol_maps: bool = False,
@@ -379,9 +377,8 @@ def run_conductivity_uq(
 
     ``recovery`` post-processes each draw's field before any statistic is taken, so the moment
     arrays and the per-draw scalars all describe the same field. It is a prebuilt operator from
-    :func:`~cunibs.fem.ensure_recovery`, or ``None`` for the raw per-tetrahedron field.
-    ``tissues`` limits it to those tissues' elements, which leaves the moment arrays defined only
-    there, and zero elsewhere.
+    :func:`~cunibs.fem.ensure_recovery`, or ``None`` for the raw per-tetrahedron field. One
+    limited to some tissues leaves the per-element arrays zero elsewhere.
 
     ``width`` is how many draws solve at once, a power of two up to ``MAX_BLOCK``. It sets the
     device memory a block takes and changes no result.
@@ -392,7 +389,7 @@ def run_conductivity_uq(
     prior the expansion is orthonormal to, and holds one float per element for every term and for
     each of ``MAP_BLOCKS`` blocks of draws on the device.
     """
-    check_operator(ctx, recovery, False, "run_conductivity_uq")
+    check_operator(ctx, recovery)
     if draws.tags != tuple(pre.perturbed_tags):
         raise ValueError(
             f"the draws vary tissues {draws.tags} but the precompute was built for "
@@ -404,6 +401,13 @@ def run_conductivity_uq(
     check_output_names(record_rois)
     for roi in record_rois.values():
         check_target(roi, int(ctx.tet_tags.shape[0]))
+    if recovery is not None and recovery.tissues is not None:
+        missing = ctx.tissues_read(record_rois.values()) - recovery.tissues
+        if missing:
+            raise ValueError(
+                f"recovery leaves out the tissues {sorted(missing)}, which the per-draw "
+                "statistics are taken over: gray matter and those of every ROI in record_rois."
+            )
     sigmas = draws.sigma
     expansion = None
     if sobol_maps:
@@ -463,55 +467,17 @@ def run_conductivity_uq(
     x0_blk = cp.empty((ctx.n_nodes, width), dtype=cp.float32)
     x_blk = cp.empty((ctx.n_nodes, width), dtype=cp.float64)
 
-    # Only magnitudes reach a statistic. With no recovery the reconstruct writes them alone; an
-    # element-consuming recovery reads the raw E and writes its own magnitudes.
-    on_potential = recovery is not None and recovery.on_potential
-    e_bufs: list[cp.ndarray] = []
-    magns: list[cp.ndarray] = []
-    rec = None
-    # The Sobol maps stage several blocks of fields, so each block's are written there. Zeroed,
-    # since a recovery limited to some tissues leaves the other elements unwritten.
+    # The Sobol maps stage several blocks of fields, so each block's are written there.
     stage = None
     if expansion is not None:
-        stage = cp.zeros((MAP_BLOCKS * width, n_tet), dtype=cp.float32)
-    if recovery is None:
-        magns = (
-            [cp.empty(n_tet, dtype=cp.float32) for _ in range(width)]
-            if stage is None
-            else list(stage[:width])
-        )
-    else:
-        if not on_potential:
-            e_bufs = [cp.empty((n_tet, 3), dtype=cp.float32) for _ in range(width)]
-        rec = RecoveredField.allocate(
-            recovery,
-            n_tet,
-            width,
-            zeroed=tissues is not None,
-            vectors=False,
-            magnE=None if stage is None else list(stage[:width]),
-        )
-    # magn_stat is what every statistic below reads: binding it once is what keeps the moments
-    # and the per-draw scalars describing the same field.
-    magn_stat = magns if rec is None else rec.magnE
+        stage = cp.empty((MAP_BLOCKS * width, n_tet), dtype=cp.float32)
 
     gm = ctx.gray_matter
     qs, anchor = metrics.probe_quantiles(percentiles)
     n_pct = len(percentiles)
-    # The moments cover the elements the recovery writes, which the statistics must be among.
-    if tissues is None:
-        mom_idx = None
-        n_mom = n_tet
-    else:
-        recovered = cp.isin(ctx.tet_tags, cp.asarray(sorted(tissues)))
-        read = [gm.index, *(roi.elem_idx for roi in record_rois.values())]
-        if not all(bool(recovered[cp.asarray(elements)].all()) for elements in read):
-            raise ValueError(
-                "tissues must include gray matter and the tissues of every ROI in record_rois, "
-                "which the per-draw statistics are taken over."
-            )
-        mom_idx = cp.flatnonzero(recovered).astype(cp.int32)
-        n_mom = int(mom_idx.shape[0])
+    # The moments cover the elements the recovery writes.
+    mom_idx = None if recovery is None else recovery.elements
+    n_mom = n_tet if mom_idx is None else int(mom_idx.shape[0])
     mean = cp.zeros(n_mom, dtype=cp.float32)
     squares = cp.zeros(n_mom, dtype=cp.float32)
     staged = 0
@@ -553,8 +519,6 @@ def run_conductivity_uq(
     for i, cols in enumerate(blocks):
         start = i * width
         block = cols[: n_draws - start]
-        if stage is not None:
-            magn_stat[:] = [stage[staged + c] for c in range(width)]
         # Each column's right-hand side and initial guess are the arithmetic a lone draw gets,
         # column by column, so neither depends on which block the draw landed in.
         basis_expand(b_terms, coef_blocks[i], b_blk, stream)
@@ -593,19 +557,9 @@ def run_conductivity_uq(
                 raise SolverConvergenceError(int(retry_iters), retry_rels[0], solver.tolerance)
             x_blk[:, c] = x_draw[:, 0]
 
-        if not on_potential:
-            reconstruct(x_blk, ctx.tet_nodes, ctx.g, dadt_shared, e_bufs, magns, stream)
-        if recovery is not None and rec is not None:
-            apply_recovery_into(
-                recovery,
-                rec,
-                elements=None if on_potential else e_bufs,
-                potential=x_blk,
-                dadt_nodes=dadt_shared if on_potential else None,
-                tissues=tissues,
-            )
-
-        fields = magn_stat[: len(block)]
+        into = None if stage is None else list(stage[staged : staged + width])
+        field = evaluate_field(ctx, x_blk, dadt_shared, recovery, vectors=False, magnE=into)
+        fields = field.magnE[: len(block)]
         accumulate_moments(fields, mom_idx, start, mean, squares, stream)
         drawn = schedule_dev[start : start + len(block)]
         if stage is not None:
@@ -633,7 +587,7 @@ def run_conductivity_uq(
             metrics.roi_means(fields, rois, roi_out[: len(block)])
             roi_s[drawn] = roi_out[: len(block)]
 
-    del b_blk, x0_blk, x_blk, e_bufs, magns, rec, magn_stat
+    del b_blk, x0_blk, x_blk, field, fields, into
     maps = {"mean_magnE": mean}
     if moments:
         maps["std_magnE"] = cp.sqrt(squares / max(n_draws - 1, 1))

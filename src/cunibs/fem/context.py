@@ -20,12 +20,15 @@ from cunibs.fem.assembly import (
 )
 from cunibs.fem.potential import PotentialSolver, prepare_solver
 from cunibs.mesh import SKIN_SURFACE_TAG, HeadMesh
-from cunibs.metrics import RegionSlice, region_slice
+from cunibs.metrics import RegionSlice, region_slice, region_tag
 from cunibs.solver import recover_nodes
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import numpy.typing as npt
 
+    from cunibs.adm.target import ResolvedTarget
     from cunibs.fem.recovery import Recovery, RecoveryOperator
     from cunibs.fem.sweep import SweepBasis
     from cunibs.simulation import Subject
@@ -58,8 +61,11 @@ class SolverContext:
     # What every field is summarised over, which a mesh without gray matter leaves empty.
     gray_matter: RegionSlice
     # Filled on first use by ensure_recovery, never by build_context, so a run that asks for no
-    # recovery pays neither the build nor the memory. Subject populates it under its own lock.
-    recovery: dict[Recovery, RecoveryOperator] = field(default_factory=dict)
+    # recovery pays neither the build nor the memory. Subject populates it under its own lock. The
+    # tissues are those the operator is limited to, or None.
+    recovery: dict[tuple[Recovery, frozenset[int] | None], RecoveryOperator] = field(
+        default_factory=dict
+    )
     # Set only by ensure_sweep_basis. While present, every placement block solve starts from its
     # Galerkin seed rather than from zero.
     sweep_basis: SweepBasis | None = None
@@ -67,6 +73,13 @@ class SolverContext:
     @property
     def n_nodes(self) -> int:
         return int(self.nodes_mm.shape[0])
+
+    def tissues_read(self, rois: Iterable[ResolvedTarget]) -> frozenset[int]:
+        """The tissues that a field's summary and its means over ``rois`` are taken in."""
+        tags = set() if self.gray_matter.empty else {region_tag(self.gray_matter.region)}
+        for roi in rois:
+            tags.update(cp.asnumpy(cp.unique(self.tet_tags[roi.elem_idx])).tolist())
+        return frozenset(tags)
 
     @cached_property
     def mesh(self) -> HeadMesh:
