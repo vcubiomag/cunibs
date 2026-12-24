@@ -71,7 +71,7 @@ CoilPose(center_mm=[-64.9 ,  14.83,  69.13], clearance_mm=4.001, tilt_deg=1.44)
 Forward estimate of the same objective: 1.349 V/m
 ```
 
-The search considers coil positions whose hotspot, the point of strongest field under the coil, lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal. `radius_mm` is 25 mm by default, and the window widens when the best pose lies on its edge. Every pose it considers rests on the scalp at `clearance_mm`, so the result never intersects the head. `best.pose` carries its clearance and tilt, and `best.E` holds the target field components at that pose. Pass `best.pose` to `simulate` for the full field. See [`Subject.target`](../../reference/optimization/#subjecttarget) for the options.
+The search considers coil positions whose hotspot, the point of strongest field under the coil, lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal. `radius_mm` is 80 mm by default. Every pose it considers rests on the scalp at `clearance_mm`, so the result never intersects the head. `best.pose` carries its clearance and tilt, and `best.E` holds the target field components at that pose. Pass `best.pose` to `simulate` for the full field. See [`Subject.target`](../../reference/optimization/#subjecttarget) for the options.
 
 ## Search a candidate grid
 

@@ -22,21 +22,21 @@ With `direction=None`, the score is the norm of the volume-weighted mean raw fie
 ```python
 def target(
     self, coil, target, *,
-    clearance_mm=4.0, radius_mm=25.0, max_tilt_deg=20.0, didt=1e6,
-    **search_options,
+    clearance_mm=4.0, radius_mm=80.0, max_tilt_deg=20.0, didt=1e6,
+    n_headings=12, population=128, seed=0,
 ) -> TargetedPlacement: ...
 ```
 
 Search for the pose resting on the scalp that maximizes the target score.
 
 - `target` takes a `Target`, a `ResolvedTarget`, or a point in mm. A point scores the field magnitude at the nearest gray matter element.
-- The search covers coil positions whose hotspot lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal. The window grows when the best pose lies on its edge, up to `max_radius_mm` (default 80).
+- The search covers coil positions whose hotspot lies within `radius_mm` of the scalp point nearest the target, every handle angle, and tilts up to `max_tilt_deg` from the scalp normal.
 - The window bounds the hotspot, not the coil's centre. The centre must have scalp under it as seen along the scalp normal at the target, so a coil whose hotspot is off-centre keeps its full window near the edge of the head. `ValueError` is raised when no pose in the window qualifies.
 - Every pose rests on the scalp with its casing `clearance_mm` away, so none intersects the head.
-- The search is CMA-ES: several runs start from evenly spaced handle headings and each scores a population of poses per generation on the GPU. A pose that only one run reached is searched for again from other headings. The runs' best poses are then scored exactly at the coil's own dipoles.
-- `search_options` go to `cunibs.placement.search.search_contact`: `max_radius_mm`, `n_headings` (default 8), and `population` (default 128).
+- The search is CMA-ES: `n_headings` runs start from evenly spaced handle headings and each scores `population` poses per generation on the GPU. The best poses they reach are then scored exactly at the coil's own dipoles.
+- `seed` selects the random draws. The same seed always returns the same pose. Run another seed to check a result.
 
-`TargetedPlacement` contains `pose`, the best `CoilPose` with its `clearance_mm` and `tilt_deg`; `objective`, the score in V/m; `E`, the target field components at that pose; `target`, the `ResolvedTarget`; `didt`; and `search`, the raw `ContactSearch` with every run's best pose and `n_agree`, how many runs reached the returned score. Pass `pose` to `Subject.simulate` for the full field.
+`TargetedPlacement` contains `pose`, the best `CoilPose` with its `clearance_mm` and `tilt_deg`; `objective`, the score in V/m; `E`, the target field components at that pose; `target`, the `ResolvedTarget`; and `didt`. `surrogate` is the approximate score that steered the search. `n_agree` counts how many of the `n_runs` runs came within 0.3% of the best. Pass `pose` to `Subject.simulate` for the full field.
 
 ## `adm.optimize`
 

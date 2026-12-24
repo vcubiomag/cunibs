@@ -27,7 +27,7 @@ from cunibs._memory import (
     unpooled,
 )
 from cunibs._morton import spatial_order
-from cunibs.adm.target import RoiSet, Target, resolve_target
+from cunibs.adm.target import ResolvedTarget, RoiSet, Target, resolve_target
 from cunibs.fem import (
     MAX_BLOCK,
     Recovery,
@@ -49,7 +49,7 @@ from cunibs.placement.pose import (
     Placement,
 )
 from cunibs.placement.rest import place_sites
-from cunibs.placement.targeted import TargetedPlacement, target_coil
+from cunibs.placement.search import search_contact
 from cunibs.results import FieldResult
 from cunibs.uq import (
     ConductivityDraws,
@@ -64,8 +64,8 @@ if TYPE_CHECKING:
     from typing import Self
 
     from cunibs._transfer import AsyncCopier
-    from cunibs.adm.target import ResolvedTarget
     from cunibs.coil import Coil
+    from cunibs.placement.search import TargetedPlacement
     from cunibs.uq import ConductivityUQPrecompute, ConductivityUQResult
 
 # The arrays a run can keep of each field, by the name a solve and a result give them.
@@ -277,10 +277,12 @@ class Subject:
         target: Target | ResolvedTarget | npt.ArrayLike,
         *,
         clearance_mm: float = DEFAULT_CLEARANCE_MM,
-        radius_mm: float = 25.0,
+        radius_mm: float = 80.0,
         max_tilt_deg: float = DEFAULT_MAX_TILT_DEG,
         didt: float = 1e6,
-        **search_options: Any,
+        n_headings: int = 12,
+        population: int = 128,
+        seed: int = 0,
     ) -> TargetedPlacement:
         """The pose resting on the scalp that induces the strongest field at ``target``.
 
@@ -288,26 +290,30 @@ class Subject:
         of the field at the nearest gray-matter element). The search ranges over coil positions
         whose hotspot lies within ``radius_mm`` of the scalp point nearest the target, every
         handle angle, and tilts within ``max_tilt_deg`` of the scalp normal, with the coil
-        resting ``clearance_mm`` from the scalp. It grows the window when the best pose sits on
-        its rim. Every pose it can return rests on the head, so none intersects it, and has
-        scalp under the coil's centre; ``ValueError`` is raised when the window holds none.
+        resting ``clearance_mm`` from the scalp. Every pose it can return rests on the head, so
+        none intersects it, and has scalp under the coil's centre; ``ValueError`` is raised when
+        the window holds none.
 
         The objective is linear in the field, so one adjoint solve scores every pose by
-        reciprocity, and the best is scored exactly. The search is several CMA-ES runs from
-        different handle headings; the result's ``search.n_agree`` counts the runs that reached
-        the returned pose's score. ``search_options`` go to
-        :func:`cunibs.placement.search.search_contact` (``max_radius_mm``, ``n_headings``,
-        ``population``). Pass the result's ``pose`` to :meth:`simulate` for the full field.
+        reciprocity, and the best is scored exactly. The search is ``n_headings`` CMA-ES runs of
+        ``population`` poses a generation, started from evenly spaced handle headings; the
+        result's ``n_agree`` counts those that reached the returned pose's score. ``seed`` picks
+        their random draws, so another seed tests a result. Pass the result's ``pose`` to
+        :meth:`simulate` for the full field.
         """
-        return target_coil(
-            self,
+        if not isinstance(target, Target | ResolvedTarget):
+            target = Target(target)
+        return search_contact(
+            self.context,
             coil,
             target,
             clearance_mm=clearance_mm,
             radius_mm=radius_mm,
             max_tilt_deg=max_tilt_deg,
             didt=didt,
-            **search_options,
+            n_headings=n_headings,
+            population=population,
+            seed=seed,
         )
 
     def _poses(self, coil: Coil, sites: Sequence[Placement | CoilPose]) -> list[CoilPose]:

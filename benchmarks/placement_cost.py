@@ -37,13 +37,14 @@ COILS = (
 )
 
 
-# A search's stages, by the function of cunibs.placement.search that runs each.
+# A search's stages, by the functions cunibs.placement.search calls for them.
 STAGES = {
-    "contact map": "build_contact_map",
-    "adjoint": "build_reciprocity",
-    "field": "graded_field",
-    "search": "evolve",
-    "certify": "_certify",
+    "build_contact_map": "contact map",
+    "build_reciprocity": "adjoint",
+    "graded_field": "field",
+    "evolve": "search",
+    "certify_frames": "certify",
+    "evaluate_frames": "certify",
 }
 
 
@@ -51,7 +52,7 @@ def _stage_times(run: Callable[[], object]) -> dict[str, float]:
     """Milliseconds each stage takes in one call of ``run``, between device synchronisations."""
     from cunibs.placement import search
 
-    took = dict.fromkeys(STAGES, 0.0)
+    took = dict.fromkeys(STAGES.values(), 0.0)
 
     def timed(stage: str, fn: Callable) -> Callable:
         def call(*args: object, **kwargs: object) -> object:
@@ -62,7 +63,7 @@ def _stage_times(run: Callable[[], object]) -> dict[str, float]:
         return call
 
     with contextlib.ExitStack() as patched:
-        for stage, name in STAGES.items():
+        for name, stage in STAGES.items():
             fn = timed(stage, getattr(search, name))
             patched.enter_context(mock.patch.object(search, name, fn))
         run()
@@ -101,7 +102,9 @@ def run(ctx: _run.Context) -> dict:
                     "coil": name,
                     "target": label,
                     "search_ms": _measure.stats(total),
-                    "stages_ms": {k: float(np.median([s[k] for s in stages])) for k in STAGES},
+                    "stages_ms": {
+                        k: float(np.median([s[k] for s in stages])) for k in stages[0]
+                    },
                 }
             )
             print(f"{name} {label}: {rows[-1]['search_ms']['median']:.1f} ms", flush=True)

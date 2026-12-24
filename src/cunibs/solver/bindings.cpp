@@ -874,10 +874,10 @@ NB_MODULE(_solver_ext, m) {
 
     m.attr("EVOLVE_RUN_WORDS") = kEvolveRunWords;
     nb::class_<EvolveSettings>(m, "EvolveSettings", "How a search's runs draw and stop.")
-        .def(nb::init<int, float, float, float, float, float, float, int, unsigned, unsigned>(),
+        .def(nb::init<int, float, float, float, float, float, float, int, unsigned>(),
              nb::kw_only(), nb::arg("population"), nb::arg("lever"), nb::arg("cap"),
-             nb::arg("window"), nb::arg("hx"), nb::arg("hy"), nb::arg("stop_width"),
-             nb::arg("max_gen"), nb::arg("seed"), nb::arg("search"));
+             nb::arg("window"), nb::arg("hx"), nb::arg("hy"), nb::arg("stop"), nb::arg("max_gen"),
+             nb::arg("seed"));
 
     m.def(
         "contact_evolve",

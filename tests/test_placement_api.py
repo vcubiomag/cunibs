@@ -360,7 +360,9 @@ def test_reference_head_places_at_its_cap(reference_mesh_path):
         ({"radius_mm": 0.0}, "radius_mm"),
         ({"radius_mm": -5.0}, "radius_mm"),
         ({"radius_mm": float("nan")}, "radius_mm"),
-        ({"max_radius_mm": 0.0}, "radius_mm"),
+        ({"radius_mm": float("inf")}, "radius_mm"),
+        ({"n_headings": 0}, "n_headings"),
+        ({"population": 1}, "population"),
         ({"max_tilt_deg": -5.0}, "max_tilt_deg"),
         ({"max_tilt_deg": 120.0}, "max_tilt_deg"),
         ({"clearance_mm": -1.0}, "clearance_mm"),
@@ -368,7 +370,6 @@ def test_reference_head_places_at_its_cap(reference_mesh_path):
     ],
 )
 def test_target_rejects_options_no_search_can_use(cube_subject, synthetic_coil, options, match):
-    """A window of no width would otherwise grow by half of nothing until memory ran out."""
     with pytest.raises(ValueError, match=match):
         cube_subject.target(synthetic_coil, [50.0, 50.0, 80.0], **options)
 
@@ -397,25 +398,3 @@ def test_target_rejects_a_coil_whose_dipoles_lie_on_its_axis(cube_subject):
 
     with pytest.raises(ValueError, match="on its axis"):
         cube_subject.target(Coil(np.zeros((1, 3)), [[0.0, 0.0, 1.0]]), [50.0, 50.0, 80.0])
-
-
-@pytest.mark.gpu
-@pytest.mark.reference
-@pytest.mark.slow
-def test_target_returns_the_search_pose(reference_mesh_path):
-    from cunibs import Coil, Subject, Target
-    from cunibs.head import project_to_scalp
-
-    coil = Coil.load("MagVenture_C-B70")
-    with Subject.from_mesh(reference_mesh_path) as subject:
-        proj, inward = project_to_scalp(subject, subject.electrodes["C3"])
-        plan = subject.target(coil, Target(proj[0] + 20.0 * inward[0], radius_mm=10.0))
-        assert plan.pose.clearance_mm >= 4.0 - 1e-3
-        assert plan.pose.tilt_deg <= 20.0 + 1e-6
-        np.testing.assert_array_equal(plan.pose.matrix, plan.search.pose)
-        assert plan.objective == plan.search.objective
-        assert plan.objective == pytest.approx(float(np.linalg.norm(plan.E)))
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            forward = subject.simulate(coil, plan.pose, recovery="raw")
-        assert forward.pose == plan.pose

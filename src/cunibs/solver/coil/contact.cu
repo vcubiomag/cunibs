@@ -269,7 +269,8 @@ __global__ void pose_functional_kernel(const float4* __restrict__ poses, int n_p
 // Philox 4x32-10 (Salmon et al. 2011): a candidate's draw is a function of its run, generation
 // and index alone, so a search repeats bit for bit whatever runs with it. CCCL's own engine is not
 // yet public in the oldest release the build accepts.
-__device__ __forceinline__ void philox(unsigned (&c)[4], unsigned k0, unsigned k1) {
+__device__ __forceinline__ void philox(unsigned (&c)[4], unsigned k0) {
+    unsigned k1 = 0;
     for (int r = 0; r < 10; ++r) {
         const unsigned long long p0 = 0xD2511F53ull * c[0], p1 = 0xCD9E8D57ull * c[2];
         const unsigned n0 = static_cast<unsigned>(p1 >> 32) ^ c[1] ^ k0;
@@ -354,7 +355,7 @@ __global__ void evolve_draw_kernel(const EvolveRun* __restrict__ runs, int n_run
     for (int j = 0; j < 3; ++j) {
         unsigned c[4] = {static_cast<unsigned>(id / s.population), static_cast<unsigned>(run.gen),
                          static_cast<unsigned>(id % s.population), static_cast<unsigned>(j)};
-        philox(c, s.seed, s.search);
+        philox(c, s.seed);
         normal_pair(c[0], c[1], z[2 * j], z[2 * j + 1]);
     }
     float x[kDim];
@@ -475,10 +476,9 @@ __global__ void evolve_update_kernel(EvolveRun* __restrict__ runs, EvolveSetting
         }
     }
     run.sigma *= expf((K.c_s / K.damping) * (norm / K.chi - 1.0f));
-    run.width = run.sigma * sqrtf(widest);
     run.gen += 1;
     // A distribution that is no longer finite has nothing left to draw.
-    run.done = !(run.width >= s.stop_width) || run.gen >= s.max_gen;
+    run.done = !(run.sigma * sqrtf(widest) >= s.stop) || run.gen >= s.max_gen;
 }
 
 }  // namespace

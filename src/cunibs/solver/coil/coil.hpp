@@ -98,9 +98,8 @@ struct CoilField {
 };
 
 // One CMA-ES run, all in mm: the coil's hotspot across the press axis, then the handle angle and
-// the two tilts times the lever. factor is the lower Cholesky factor of cov, width the largest
-// standard deviation of a coordinate. A run whose last generation read unsampled field nodes is
-// `waiting` and repeats that generation at the next call.
+// the two tilts times the lever. factor is the lower Cholesky factor of cov. A run whose last
+// generation read unsampled field nodes is `waiting` and repeats that generation at the next call.
 struct EvolveRun {
     float mean[5];
     float cov[5][5];
@@ -110,19 +109,18 @@ struct EvolveRun {
     float best_x[5];
     float best_f;
     float sigma;
-    float width;
     int gen;
     int done;
     int waiting;
 };
 // The Python side packs a run as this many 4-byte words.
-inline constexpr int kEvolveRunWords = 76;
+inline constexpr int kEvolveRunWords = 75;
 static_assert(sizeof(EvolveRun) == kEvolveRunWords * 4);
 
 // How runs search: candidates a generation, the hotspot (hx, hy) in the coil's frame, kept within
-// `window` of the press axis, the tilt kept under `cap`, and the width at which, or the generation
-// after which, a run is done. Draws depend on seed, search, the run, its generation and the
-// candidate only.
+// `window` of the press axis, and the tilt kept under `cap`. A run is done once no coordinate's
+// standard deviation is over `stop`, or after max_gen generations. Draws depend on the seed, the
+// run, its generation and the candidate only.
 struct EvolveSettings {
     int population;
     float lever;
@@ -130,10 +128,9 @@ struct EvolveSettings {
     float window;
     float hx;
     float hy;
-    float stop_width;
+    float stop;
     int max_gen;
     unsigned seed;
-    unsigned search;
 };
 
 // n_gen generations of every live run, in place.

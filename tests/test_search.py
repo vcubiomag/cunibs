@@ -7,6 +7,7 @@ reference head.
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 import pytest
@@ -87,24 +88,21 @@ class _Problem:
             self.recip, self.cmap, coil_arrays(self.coil).reach_mm, origin_mm
         )
 
-    def evolve(self, means, sigma_mm, population, search=0):
+    def evolve(self, means, sigma_mm, population, seed=0):
         """The runs' records at their end."""
         from cunibs.placement.search import evolve
 
-        runs, _ = evolve(
+        return evolve(
             self.fld,
             self.coil,
             means,
             sigma_mm,
             population=population,
             radius_mm=self.window_mm,
-            hotspot=self.hotspot,
-            lever_mm=self.lever,
             cap_rad=CAP_RAD,
             didt=1e6,
-            search=search,
+            seed=seed,
         )
-        return runs
 
     def headings(self, n):
         means = np.zeros((n, 5))
@@ -179,15 +177,15 @@ def wide(sphere, cp):
 @pytest.mark.gpu
 def test_evolution_draws_are_standard_normal_and_repeat(wide):
     """A candidate is its run's mean plus sigma times independent standard normals, the same on
-    every call and different for every run and search number.
+    every call and different for every run and seed.
 
     Where no candidate can rest all of them tie, so a run of two moves its mean to its first."""
     start, sigma = np.zeros((8192, 5)), 0.03
     start[:, 0] = 108.0
 
-    def first_candidates(search):
-        # The spread is under the width a run stops at, so each runs for one generation.
-        runs = wide.evolve(start, sigma, 2, search)
+    def first_candidates(seed):
+        # The spread is under what a run stops at, so each runs for one generation.
+        runs = wide.evolve(start, sigma, 2, seed)
         assert (runs["gen"] == 1).all() and np.isneginf(runs["best_f"]).all()
         return (runs["mean"] - start) / sigma
 
@@ -236,12 +234,12 @@ def test_evolution_passes_over_candidates_that_cannot_rest(wide):
     best = wide.evolve(wide.headings(4), 8.0, 64)["best_f"].max()
     outside = wide.headings(4)
     outside[:, 0] = 100.0
-    found = wide.evolve(outside, 15.0, 64, search=1)
+    found = wide.evolve(outside, 15.0, 64)
     assert found["best_f"].max() > best * (1.0 - 1e-3)
 
     lost = wide.headings(1)
     lost[:, 0] = 115.0
-    assert wide.evolve(lost, 0.3, 16, search=2)["best_f"][0] == -np.inf
+    assert wide.evolve(lost, 0.3, 16)["best_f"][0] == -np.inf
 
 
 class _Nodes:
@@ -310,23 +308,30 @@ def test_a_sampled_lattice_matches_direct_summation(cp, problem):
 @pytest.mark.gpu
 @pytest.mark.reference
 @pytest.mark.slow
-def test_search_returns_a_certified_deterministic_pose(reference_mesh_path, cp):
+def test_a_search_returns_a_certified_pose_and_repeats(reference_mesh_path):
     from cunibs import Coil, Subject
-    from cunibs.adm import Target, resolve_target
     from cunibs.head import project_to_scalp
-    from cunibs.placement.pose import DEFAULT_CLEARANCE_MM
-    from cunibs.placement.search import search_contact
+    from cunibs.placement.pose import DEFAULT_CLEARANCE_MM, DEFAULT_MAX_TILT_DEG
 
     coil = Coil.load("MagVenture_C-B70")
     with Subject.from_mesh(reference_mesh_path) as subject:
-        centre = cp.asnumpy(subject.context.nodes_mm).mean(0)
-        proj, inward = project_to_scalp(subject, centre + [-40, 0, 70])
-        roi = resolve_target(subject, Target(proj[0] + 20 * inward[0], radius_mm=10.0))
-        a = search_contact(subject, coil, roi)
-        b = search_contact(subject, coil, roi)
-        assert a.clearance_mm >= DEFAULT_CLEARANCE_MM - 1e-3
-        assert np.array_equal(a.pose, b.pose) and a.objective == b.objective
+        proj, inward = project_to_scalp(subject, subject.electrodes["C3"])
+        roi = subject.roi(proj[0] + 20.0 * inward[0], radius_mm=10.0)
+        found = subject.target(coil, roi)
+        assert found.pose.clearance_mm >= DEFAULT_CLEARANCE_MM - 1e-3
+        assert found.pose.tilt_deg <= DEFAULT_MAX_TILT_DEG + 1e-6
+        assert found.objective == pytest.approx(float(np.linalg.norm(found.E)))
         # The surrogate stands within a fraction of a percent of the exact functional.
-        assert abs(a.surrogate - a.objective) / a.objective < 5e-3
-        assert 1 <= a.n_agree <= len(a.generations)
-        assert a.run_objective.max() == a.objective
+        assert found.surrogate == pytest.approx(found.objective, rel=5e-3)
+        assert 1 <= found.n_agree <= found.n_runs
+
+        again, other = subject.target(coil, roi), subject.target(coil, roi, seed=1)
+        assert again.pose == found.pose and again.objective == found.objective
+        assert other.pose != found.pose
+        assert other.objective == pytest.approx(found.objective, rel=5e-3)
+
+        # A pose placed for this coil needs no check, so none warns.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            forward = subject.simulate(coil, found.pose, recovery="raw")
+        assert forward.pose == found.pose

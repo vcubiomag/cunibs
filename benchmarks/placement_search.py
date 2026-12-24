@@ -34,7 +34,7 @@ GRID_RADIUS_MM = 20.0
 GRID_SPACING_MM = 5.0
 GRID_ANGLE_DEG = 30.0
 # The best-known search: four times the headings and twice the population, eight times the poses.
-ORACLE = {"n_headings": 32, "population": 256}
+ORACLE = {"n_headings": 48, "population": 256}
 # Further default searches per case, each from its own seed.
 N_REPEATS = 4
 
@@ -51,23 +51,6 @@ def _own_dipoles(coil):
     # Not a public setting: the equivalent set a search reads, positions in metres then moments.
     object.__setattr__(full, "_equivalent", np.hstack([coil.positions_m, coil.moments]))
     return full
-
-
-def _repeats(subject, coil, roi) -> list[float]:
-    """The exact objective of the default search from each of ``N_REPEATS`` other seeds."""
-    from cunibs.placement import search
-
-    default = search._SEED
-    out = []
-    try:
-        for k in range(N_REPEATS):
-            # Not a public setting: the seed of the search's random draws.
-            search._SEED = default + 1 + k
-            found = subject.target(coil, roi, clearance_mm=_data.CLEARANCE_MM, didt=_data.DIDT)
-            out.append(float(found.objective))
-    finally:
-        search._SEED = default
-    return out
 
 
 def _grid(subject, coil, roi, clearance_mm: float) -> np.ndarray:
@@ -109,7 +92,12 @@ def _case(subject, path, coil, full, label) -> dict:
     oracle = subject.target(
         full, roi, clearance_mm=_data.CLEARANCE_MM, didt=_data.DIDT, **ORACLE
     )
-    repeats = _repeats(subject, coil, roi)
+    repeats = [
+        subject.target(
+            coil, roi, clearance_mm=_data.CLEARANCE_MM, didt=_data.DIDT, seed=1 + k
+        ).objective
+        for k in range(N_REPEATS)
+    ]
 
     grid = _grid(subject, coil, roi, _data.CLEARANCE_MM)
     recip = build_reciprocity(subject, roi)
@@ -122,17 +110,16 @@ def _case(subject, path, coil, full, label) -> dict:
     forward = _objective.forward_objective(subject, coil, np.concatenate([poses, grid]), roi)
     at_found, at_oracle, at_standard = forward[:3]
     grid_forward = forward[3:]
-    s = found.search
     arrays = {"exact": grid_exact, "forward": grid_forward, "found": float(at_found)}
     return arrays, {
         "target": label,
         "objective": found.objective,
         "forward": float(at_found),
         "choice_error": abs(found.objective - at_found) / at_found,
-        "surrogate_error": abs(s.surrogate - found.objective) / found.objective,
+        "surrogate_error": abs(found.surrogate - found.objective) / found.objective,
         "clearance_mm": float(found.pose.clearance_mm),
         "tilt_deg": float(found.pose.tilt_deg),
-        "n_agree": int(s.n_agree),
+        "n_agree": found.n_agree,
         "oracle_forward": float(at_oracle),
         # Negative when the search beat the heavier one.
         "gap_to_oracle": float((at_oracle - at_found) / at_oracle),
