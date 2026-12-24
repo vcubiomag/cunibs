@@ -722,7 +722,7 @@ class Subject:
                     return copier.copy(a, produced, held)
 
             fields = [out["magnE"] for out in outs]
-            summaries = [None] * len(chunk) if region.empty else region.summarize_block(fields)
+            summaries = [None] * len(chunk) if region.empty else region.summarize(fields)
             return [
                 FieldResult(
                     summary=summary,

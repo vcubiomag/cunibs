@@ -673,7 +673,7 @@ def run_conductivity_uq(
         mean_magnE=mean,
         std_magnE=std,
         cov_magnE=cov,
-        mean_field=None if gm.empty else gm.summarize(mean),
+        mean_field=None if gm.empty else gm.summarize([mean])[0],
         n_samples=n_draws,
         perturbed_tags=tuple(pre.perturbed_tags),
         sigma_samples=sigmas,

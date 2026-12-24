@@ -81,20 +81,24 @@ def test_summary_rejects_a_percentile_outside_its_range(percentile):
         metrics.compute_metrics(MAGNE, VOLS, BARY, TAGS, percentiles=(percentile,))
 
 
-@pytest.mark.parametrize("length", [2, 5])
-def test_summary_rejects_a_field_of_the_wrong_length(length):
-    region = metrics.region_slice(VOLS, BARY, TAGS)
-    with pytest.raises(ValueError, match="one value per element"):
-        region.summarize(np.ones(length))
-
-
 @pytest.mark.gpu
 @pytest.mark.parametrize("length", [2, 5])
 def test_device_summary_rejects_a_field_of_the_wrong_length(cp, length):
     """Too short a field reads past its array on the device, with no error and plausible values."""
     region = metrics.region_slice(cp.asarray(VOLS), cp.asarray(BARY), cp.asarray(TAGS))
     with pytest.raises(ValueError, match="one value per element"):
-        region.summarize(cp.ones(length))
+        region.summarize([cp.ones(length)])
+
+
+@pytest.mark.gpu
+def test_a_region_the_mesh_does_not_hold_has_no_summary(cp):
+    device = [cp.asarray(a) for a in (VOLS, BARY, TAGS)]
+    region = metrics.region_slice(*device, "csf")
+    assert region.empty
+    with pytest.raises(ValueError, match="holds no elements"):
+        region.summarize([cp.asarray(MAGNE)])
+    with pytest.raises(ValueError, match="holds no elements"):
+        metrics.compute_metrics(MAGNE, VOLS, BARY, TAGS, region="csf")
 
 
 def test_region_mask_covers_every_volume_label():
@@ -216,10 +220,10 @@ def test_a_block_summary_is_each_field_summarised_alone(cp):
     fields = [cp.round(cp.asarray(rng.pareto(2.0, n), dtype=cp.float32), 2) for _ in range(10)]
     region = metrics.region_slice(vols, bary, tags, "gray_matter")
 
-    block = region.summarize_block(fields)
+    block = region.summarize(fields)
     for field, batched in zip(fields, block, strict=True):
-        _same_summary(batched, region.summarize(field))
-    for again in (region.summarize_block(fields), region.summarize_block(fields[::-1])[::-1]):
+        _same_summary(batched, region.summarize([field])[0])
+    for again in (region.summarize(fields), region.summarize(fields[::-1])[::-1]):
         for a, b in zip(block, again, strict=True):
             _same_summary(a, b)
 
@@ -249,9 +253,8 @@ def test_a_device_summary_matches_the_host_path(cp, field, options):
     bary = rng.standard_normal((n, 3))
     tags = rng.choice(np.array([2, 3], np.int32), n)
     host = metrics.compute_metrics(magn, vols, bary, tags, **options)
-    dev = metrics.compute_metrics(
-        cp.asarray(magn), cp.asarray(vols), cp.asarray(bary), cp.asarray(tags), **options
-    )
+    region = metrics.region_slice(*map(cp.asarray, (vols, bary, tags)))
+    (dev,) = region.summarize([cp.asarray(magn)], **options)
     assert dev["distribution"].keys() == host["distribution"].keys()
     assert dev["focality_m3"].keys() == host["focality_m3"].keys()
     assert dev["peak_magnE"] == host["peak_magnE"]
@@ -276,11 +279,9 @@ def test_percentile_outside_its_range_is_rejected(percentile):
 @pytest.mark.parametrize("percentile", [-1.0, 101.0, float("nan")])
 def test_a_device_summary_rejects_a_percentile_outside_its_range(cp, percentile):
     """Clamped to the extreme element, it would report the peak under the name it was asked for."""
-    magn, vols = np.ones(8), np.ones(8)
-    bary, tags = np.zeros((8, 3)), np.full(8, 2, np.int32)
-    device = [cp.asarray(a) for a in (magn, vols, bary, tags)]
+    region = metrics.region_slice(cp.ones(8), cp.zeros((8, 3)), cp.full(8, 2, cp.int32))
     with pytest.raises(ValueError, match="percentile must be"):
-        metrics.compute_metrics(*device, percentiles=(percentile,))
+        region.summarize([cp.ones(8)], percentiles=(percentile,))
 
 
 def test_a_percentile_of_no_elements_is_rejected():
@@ -291,16 +292,9 @@ def test_a_percentile_of_no_elements_is_rejected():
 
 @pytest.mark.gpu
 def test_device_summary_names_its_probe_limit(cp):
-    magn, vols, bary = np.ones(8), np.ones(8), np.zeros((8, 3))
-    tags = np.full(8, 2, dtype=np.int32)
+    region = metrics.region_slice(cp.ones(8), cp.zeros((8, 3)), cp.full(8, 2, cp.int32))
     with pytest.raises(ValueError, match="at most 16 quantiles"):
-        metrics.compute_metrics(
-            cp.asarray(magn),
-            cp.asarray(vols),
-            cp.asarray(bary),
-            cp.asarray(tags),
-            percentiles=tuple(float(p) for p in range(1, 21)),
-        )
+        region.summarize([cp.ones(8)], percentiles=range(1, 21))
 
 
 @pytest.mark.parametrize("frac", [float("nan"), float("inf"), -0.5])

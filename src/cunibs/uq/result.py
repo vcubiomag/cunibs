@@ -27,8 +27,9 @@ if TYPE_CHECKING:
 
     from cunibs.fem import Recovery
     from cunibs.mesh import TissueLabel
-    from cunibs.metrics import ArrayT
     from cunibs.uq.prior import Distribution
+
+type ArrayT = cp.ndarray | np.ndarray
 
 _FORMAT_VERSION = 1
 # What a result file holds of a ConductivityUQResult beside its named samples, Sobol maps, mean
@@ -267,9 +268,10 @@ class ConductivityUQResult:
             )
         assert self.vols is not None and self.tet_tags is not None
         assert self.barycenters_mm is not None
-        return metrics.region_slice(
-            self.vols, self.barycenters_mm, self.tet_tags, region
-        ).summarize(self.mean_magnE)
+        magnE, vols, at, tags = map(
+            cp.asnumpy, (self.mean_magnE, self.vols, self.barycenters_mm, self.tet_tags)
+        )
+        return metrics.compute_metrics(magnE, vols, at, tags, region=region)
 
     def _per_draw(self, output: str) -> tuple[npt.NDArray[np.float64], str]:
         """One value per draw for ``output``, and its unit."""
