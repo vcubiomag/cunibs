@@ -25,7 +25,7 @@ import numpy as np
 from cupy.cuda import runtime, texture
 
 from cunibs._common import weak_cache
-from cunibs._morton import morton_key
+from cunibs._morton import bounding_box, morton_key
 from cunibs.fem.placement import scalp_points, unit_across
 from cunibs.solver import (
     NO_SCALP,
@@ -80,9 +80,9 @@ def scalp_of(ctx: SolverContext) -> Scalp:
         raise ValueError("The mesh has no scalp surface, so a coil has no clearance from it.")
     centre = tris.mean(axis=1)
     radius = cp.sqrt(((tris - centre[:, None]) ** 2).sum(axis=2).max(axis=1))
-    low = centre.min(axis=0)
+    low, high = bounding_box(centre)
     cell = cp.floor((centre - low) / _CELL_MM).astype(cp.int32)
-    shape = cp.asnumpy(cell.max(axis=0) + 1)
+    shape = cp.asnumpy(cp.floor((high - low) / _CELL_MM)).astype(int) + 1
     key = (cell[:, 0] * int(shape[1]) + cell[:, 1]) * int(shape[2]) + cell[:, 2]
     order = cp.argsort(key, kind="stable")
     starts = cp.searchsorted(key[order], cp.arange(int(shape.prod()) + 1, dtype=cp.int32))

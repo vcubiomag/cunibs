@@ -16,7 +16,7 @@ import cupy as cp
 import numpy as np
 
 from cunibs._common import weak_cache
-from cunibs._morton import morton_key
+from cunibs._morton import bounding_box, morton_key
 from cunibs.solver import CLUSTER_SIZE, TREE_DEPTH, TREE_EQUIVALENTS
 
 if TYPE_CHECKING:
@@ -51,7 +51,7 @@ def build_source_tree(nodes_mm: cp.ndarray) -> SourceTree:
     """The octree of ``nodes_mm``, its cells numbered level by level from the root."""
     nodes = cp.asarray(nodes_mm, dtype=cp.float64)
     n = int(nodes.shape[0])
-    lo, hi = cp.asnumpy(cp.stack([nodes.min(0), nodes.max(0)]))
+    lo, hi = map(cp.asnumpy, bounding_box(nodes))
     center = 0.5 * (lo + hi)
     # Slightly wider than the nodes, so that none lies on the far faces.
     side = float((hi - lo).max()) * (1.0 + 1e-6) + 1e-6

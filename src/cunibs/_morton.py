@@ -32,10 +32,18 @@ def morton_key[A: (cp.ndarray, np.ndarray)](q: A) -> A:
     )
 
 
+def bounding_box(points: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
+    """The lowest and the highest corner of points ``(n, 3)``."""
+    # CuPy reduces a whole contiguous array across the device, but gives each output of a
+    # reduction over the rows a single thread block.
+    axes = cp.ascontiguousarray(points.T)
+    return cp.stack([a.min() for a in axes]), cp.stack([a.max() for a in axes])
+
+
 def morton_order(points_mm: cp.ndarray) -> cp.ndarray:
     """Order rows along a 3-D Morton (Z-order) curve over the points' bounding box."""
-    lo = points_mm.min(axis=0)
-    span = cp.maximum(points_mm.max(axis=0) - lo, 1e-12)
+    lo, hi = bounding_box(points_mm)
+    span = cp.maximum(hi - lo, 1e-12)
     q = ((points_mm - lo) / span * float((1 << _MORTON_BITS) - 1)).astype(cp.uint64)
     return cp.argsort(morton_key(q), kind="stable").astype(cp.int32)
 
