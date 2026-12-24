@@ -13,6 +13,8 @@ import os
 import runpy
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -55,11 +57,14 @@ def test_a_run_is_reproducible_across_processes(reference_mesh_path, tmp_path):
     On a whole head, because at the patch's 9280 rows every stage is already bit-identical across
     processes: cuSPARSE only repartitions once rows get long.
     """
-    reference, *others = (
-        _fresh_digests(reference_mesh_path, env)
-        for env in ({}, {}, {"CUPY_CACHE_DIR": str(tmp_path / "cold")})
-    )
-    for i, other in enumerate(others, start=2):
-        assert other.keys() == reference.keys(), f"run {i} produced different stages"
-        moved = [name for name, digest in other.items() if digest != reference[name]]
-        assert not moved, f"run {i} differs from run 1 at: {', '.join(sorted(moved))}"
+    cold_cache = {"CUPY_CACHE_DIR": str(tmp_path / "cold")}
+    # The cold run compiles for most of its time, so the warm ones run beside it, one at a time
+    # since each holds about 4 GB of the device.
+    with ThreadPoolExecutor(2) as pool:
+        cold, *warm = pool.map(
+            partial(_fresh_digests, reference_mesh_path), (cold_cache, {}, {})
+        )
+    for i, run in enumerate(warm):
+        assert run.keys() == cold.keys(), f"warm run {i} produced different stages"
+        moved = [name for name, digest in run.items() if digest != cold[name]]
+        assert not moved, f"warm run {i} differs from the cold one at: {', '.join(moved)}"
