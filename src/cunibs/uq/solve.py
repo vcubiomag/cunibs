@@ -90,39 +90,6 @@ def _solve_block(
     return x, residuals, iterations
 
 
-def _cholesky_solve(
-    e: npt.NDArray[np.float64], rhs: npt.NDArray[np.float64]
-) -> npt.NDArray[np.float64]:
-    """Solve ``e[d] y[d] = rhs[d]`` for every draw ``d``, ``e`` (N, m, m) SPD.
-
-    Written as elementwise operations along the draw axis, with every sum accumulated in a fixed
-    order: a batched LAPACK or BLAS call may pick its summation order by size or alignment, and a
-    draw's guess must not depend on how many draws it was formed with.
-    """
-    n, m = rhs.shape
-    lo = np.zeros((n, m, m))
-    for j in range(m):
-        # Column j for every row i >= j at once, each entry still taking its terms in q order.
-        acc = e[:, j:, j].copy()
-        for q in range(j):
-            acc = acc - lo[:, j:, q] * lo[:, j, q, None]
-        lo[:, j, j] = np.sqrt(acc[:, 0])
-        lo[:, j + 1 :, j] = acc[:, 1:] / lo[:, j, j, None]
-    z = np.zeros((n, m))
-    for i in range(m):
-        acc = rhs[:, i].copy()
-        for q in range(i):
-            acc = acc - lo[:, i, q] * z[:, q]
-        z[:, i] = acc / lo[:, i, i]
-    y = np.zeros((n, m))
-    for i in reversed(range(m)):
-        acc = z[:, i].copy()
-        for q in range(i + 1, m):
-            acc = acc - lo[:, q, i] * y[:, q]
-        y[:, i] = acc / lo[:, i, i]
-    return y
-
-
 class ReducedBasis:
     """The initial guess of every draw's solve: a reduced-basis Galerkin solution.
 
@@ -191,8 +158,8 @@ class ReducedBasis:
         e_terms = cp.asnumpy(by_blocks(reduced, v)).reshape(len(parts), m, m)
         e_terms = 0.5 * (e_terms + e_terms.swapaxes(1, 2)).astype(np.float64)
         # An A_c-orthonormal basis, once per placement: a draw's reduced matrix is then the
-        # identity plus the draw's departure from the centre, so a plain Cholesky solves it, and
-        # directions the others already span are dropped here rather than per draw.
+        # identity plus the draw's departure from the centre, and directions the others already span
+        # are dropped here rather than per draw.
         # The columns differ in scale by orders of magnitude, so they are equilibrated first and
         # the cutoff only sees dependence, not size. A zero column, which a zero field makes of all
         # of them, has an eigenvalue of zero and is dropped with the dependent ones.
@@ -202,25 +169,24 @@ class ReducedBasis:
         w, u = np.linalg.eigh(g * d[:, None] * d[None, :])
         live = w > _BASIS_RTOL * w[-1]
         tr = d[:, None] * u[:, live] / np.sqrt(w[live])
-        self._e_terms = np.einsum("ji,tjk,kl->til", tr, e_terms, tr)
+        self._e_terms = tr.T @ e_terms @ tr
         self._b_terms = cp.asnumpy(project_onto(v, b_terms)).T @ tr
         # The guess is V (tr y): tr goes onto each draw's coordinates rather than onto V.
         self._tr = tr
 
     def coordinates(self, coefs: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
-        """Coordinates in V ``(N, m)`` of the guesses for draws with affine coefficients
-        ``coefs``, each its own draw's arithmetic whatever N is."""
-        n, m = coefs.shape[0], self._tr.shape[1]
-        e = np.zeros((n, m, m))
-        rhs = np.zeros((n, m))
-        for t in range(coefs.shape[1]):
-            e = e + coefs[:, t, None, None] * self._e_terms[t][None]
-            rhs = rhs + coefs[:, t, None] * self._b_terms[t][None]
-        y = _cholesky_solve(e, rhs)
-        out = np.zeros((n, self._tr.shape[0]))
-        for j in range(m):
-            out = out + y[:, j, None] * self._tr[None, :, j]
-        return out
+        """Coordinates in V ``(N, m)`` of the guesses for draws with affine coefficients ``coefs``.
+
+        Each draw's are its own arithmetic whatever N is: the sums over the terms are elementwise,
+        since a BLAS product may add in an order that depends on N, and a stacked solve is one
+        LAPACK call per draw.
+        """
+        m = self._tr.shape[1]
+        e, rhs = np.zeros((len(coefs), m, m)), np.zeros((len(coefs), m, 1))
+        for c, e_t, b_t in zip(coefs.T, self._e_terms, self._b_terms, strict=True):
+            e += c[:, None, None] * e_t
+            rhs += c[:, None, None] * b_t[:, None]
+        return (self._tr @ np.linalg.solve(e, rhs))[:, :, 0]
 
     def guess(self, coordinates: npt.NDArray[np.float64]) -> cp.ndarray:
         """The guesses ``(n_nodes, k)`` at ``k`` rows of :meth:`coordinates`."""
@@ -238,7 +204,7 @@ def _by_effort(draws: ConductivityDraws, *, scale_free: bool) -> npt.NDArray[np.
     log_ratio = np.log(draws.sigma / draws.center)
     if scale_free:
         log_ratio -= log_ratio.mean(axis=1, keepdims=True)
-    return np.argsort(np.sqrt((log_ratio**2).sum(axis=1)), kind="stable")
+    return np.argsort((log_ratio**2).sum(axis=1), kind="stable")
 
 
 class DrawSolver:

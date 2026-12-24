@@ -56,13 +56,10 @@ class ConductivityUQPrecompute:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def affine_coefficients(self, sigmas: npt.ArrayLike) -> npt.NDArray[np.float64]:
-        """Host ``(k, n_terms)`` coefficients of the affine operator for draws ``sigmas``."""
-        sig = np.asarray(cp.asnumpy(sigmas), dtype=np.float64).reshape(
-            -1, len(self.perturbed_tags)
-        )
-        if not self.affine_has_base:
-            return np.ascontiguousarray(sig)
-        return np.ascontiguousarray(np.hstack([np.ones((sig.shape[0], 1)), sig]))
+        """The affine operator's coefficients ``(k, n_terms)`` at the draws ``sigmas``."""
+        sig = np.asarray(sigmas, dtype=np.float64).reshape(-1, len(self.perturbed_tags))
+        base = np.ones((len(sig), int(self.affine_has_base)))
+        return np.ascontiguousarray(np.hstack([base, sig]))
 
     def apply_part(self, x: cp.ndarray, tissue: int | None) -> cp.ndarray:
         """``A_t x`` in fp32 for ``x`` ``(n_nodes, m)``, over one part of the stiffness.
