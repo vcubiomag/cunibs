@@ -4,8 +4,9 @@ The frame convention under test (``fem/placement.py``) is columns ``[x | y | z |
 ``y`` along the handle, ``z`` pointing inward (``-normal``), ``x = y × z``, and ``c`` offset
 from the projected scalp point by ``distance_mm`` along the outward normal.
 
-``solver/place.cu`` is validated against a NumPy transcription of the same Ericson
-closest-point-on-triangle ladder; the N-body against the closed-form dipole vector potential.
+The scalp projection is validated against a NumPy transcription of the same Ericson
+closest-point-on-triangle ladder in fp64; the N-body against the closed-form dipole vector
+potential.
 """
 
 from __future__ import annotations
@@ -19,9 +20,13 @@ pytestmark = pytest.mark.gpu
 
 MU0_OVER_4PI = 1e-7
 
+# The scalp is searched in fp32: what a point on it and a normal of it can be off by.
+POINT_MM = 5e-5
+NORMAL = 5e-7
+
 
 def closest_on_tri(p, a, b, c):
-    """Ericson's closest point on a triangle, the reference for ``place.cu``'s branch ladder."""
+    """Ericson's closest point on a triangle, the reference for the kernel's branch ladder."""
     ab, ac, ap = b - a, c - a, p - a
     d1, d2 = ab @ ap, ac @ ap
     if d1 <= 0.0 and d2 <= 0.0:
@@ -90,20 +95,20 @@ def test_transform_columns_follow_the_documented_convention(
     normal = cube_skin_normals[tri]
 
     x, y, z, c = tf[:3, 0], tf[:3, 1], tf[:3, 2], tf[:3, 3]
-    np.testing.assert_allclose(z, -normal, atol=1e-12)
-    np.testing.assert_allclose(c, proj + dist * normal, atol=1e-11)
+    np.testing.assert_allclose(z, -normal, atol=NORMAL)
+    np.testing.assert_allclose(c, proj + dist * normal, atol=POINT_MM)
 
     expected_y = handle - proj
     expected_y -= z * (expected_y @ z)
     expected_y /= np.linalg.norm(expected_y)
-    np.testing.assert_allclose(y, expected_y, atol=1e-12)
+    np.testing.assert_allclose(y, expected_y, atol=2 * NORMAL)
     np.testing.assert_allclose(x, np.cross(y, z), atol=1e-12)
 
 
 @pytest.mark.parametrize(
     ("centers", "handles", "dists", "match"),
     [
-        ([50.0, 50.0, 120.0], None, [4.0], "centers_mm must be"),
+        ([50.0, 50.0, 120.0, 4.0], None, [4.0], "centers_mm must be"),
         (
             [[50.0, 50.0, 120.0]] * 2,
             [[50.0, 150.0, 100.0]],
@@ -114,16 +119,16 @@ def test_transform_columns_follow_the_documented_convention(
     ],
 )
 def test_transforms_reject_mismatched_shapes(cube_subject, centers, handles, dists, match):
-    """The kernel reads one handle and distance per centre, so a short array must not reach it."""
+    """There is one handle and one distance per centre, or one distance for all of them."""
     with pytest.raises(ValueError, match=match):
         compute_coil_transforms(cube_subject.context, centers, handles, dists)
 
 
-def test_transforms_broadcast_one_distance(cp, cube_subject):
+def test_transforms_broadcast_one_distance(cube_subject):
     ctx = cube_subject.context
     centers = np.array([[50.0, 50.0, 120.0], [40.0, 60.0, 120.0]])
-    one = cp.asnumpy(compute_coil_transforms(ctx, centers, None, 4.0))
-    each = cp.asnumpy(compute_coil_transforms(ctx, centers, None, [4.0, 4.0]))
+    one = compute_coil_transforms(ctx, centers, None, 4.0)
+    each = compute_coil_transforms(ctx, centers, None, [4.0, 4.0])
     np.testing.assert_array_equal(one, each)
 
 
@@ -170,8 +175,8 @@ def test_near_degenerate_handle_is_rejected_before_it_becomes_noise(
 ):
     """The tolerance has to catch handles that are merely *nearly* along the normal.
 
-    At 1e-9 rad off the normal the in-plane component is pure rounding error, so the resulting
-    rotation is arbitrary even though nothing is exactly zero.
+    At 1e-5 rad off the normal the in-plane component is rounding error, so the resulting rotation
+    is arbitrary even though nothing is exactly zero.
     """
     ctx = cube_subject.context
     center = np.array([50.0, 50.0, 120.0])
@@ -181,18 +186,18 @@ def test_near_degenerate_handle_is_rejected_before_it_becomes_noise(
     tangent /= np.linalg.norm(tangent)
 
     with pytest.raises(ValueError, match="Degenerate coil placement"):
-        compute_coil_transform(ctx, center, proj + normal + 1e-9 * tangent, 4.0)
+        compute_coil_transform(ctx, center, proj + 10.0 * (normal + 1e-5 * tangent), 4.0)
 
     # One well clear of the threshold still resolves, and follows the tangent it was given.
-    tf = compute_coil_transform(ctx, center, proj + normal + 1e-3 * tangent, 4.0)
-    np.testing.assert_allclose(tf[:3, 1], tangent, atol=1e-6)
+    tf = compute_coil_transform(ctx, center, proj + 10.0 * (normal + 1e-2 * tangent), 4.0)
+    np.testing.assert_allclose(tf[:3, 1], tangent, atol=1e-3)
 
 
-def test_transform_without_a_handle_is_orthonormal(cp, cube_subject):
+def test_transform_without_a_handle_is_orthonormal(cube_subject):
     """The no-handle path still has to produce a usable frame, not a poisoned one."""
     ctx = cube_subject.context
     centers = np.array([[50.0, 50.0, 120.0], [30.0, 70.0, 120.0]])
-    tf = cp.asnumpy(compute_coil_transforms(ctx, centers, None, np.array([4.0, 4.0])))
+    tf = compute_coil_transforms(ctx, centers, None, np.array([4.0, 4.0]))
 
     for i in range(2):
         r = tf[i, :3, :3]
@@ -215,8 +220,8 @@ def test_transform_distance_offsets_along_the_outward_normal(
 
     proj, tri = project_to_skin(cube_mesh, center)
     normal = cube_skin_normals[tri]
-    np.testing.assert_allclose(near[:3, 3], proj, atol=1e-11)
-    np.testing.assert_allclose(far[:3, 3] - near[:3, 3], 10.0 * normal, atol=1e-11)
+    np.testing.assert_allclose(near[:3, 3], proj, atol=POINT_MM)
+    np.testing.assert_allclose(far[:3, 3] - near[:3, 3], 10.0 * normal, atol=10.0 * NORMAL)
     np.testing.assert_allclose(near[:3, :3], far[:3, :3], atol=1e-14)
 
 
@@ -237,13 +242,11 @@ def test_transform_projection_matches_numpy_closest_point(
     tf = compute_coil_transform(cube_subject.context, center, np.add(center, [0, 50, 0]), 4.0)
     expected_q, tri = project_to_skin(cube_mesh, np.asarray(center, float))
     normal = cube_skin_normals[tri]
-    np.testing.assert_allclose(tf[:3, 3] - 4.0 * normal, expected_q, atol=1e-11)
-    np.testing.assert_allclose(tf[:3, 2], -normal, atol=1e-12)
+    np.testing.assert_allclose(tf[:3, 3] - 4.0 * normal, expected_q, atol=POINT_MM)
+    np.testing.assert_allclose(tf[:3, 2], -normal, atol=NORMAL)
 
 
 def test_transforms_batched_equals_serial(cube_subject):
-    import cupy as cp
-
     ctx = cube_subject.context
     centers = np.array(
         [[50, 50, 120], [30, 70, 120], [70, 30, 120], [10, 10, 120], [90, 90, 120]]
@@ -251,7 +254,7 @@ def test_transforms_batched_equals_serial(cube_subject):
     handles = centers + np.array([0.0, 50.0, 0.0])
     dists = np.array([4.0, 1.0, 8.0, 0.0, 12.0])
 
-    batched = cp.asnumpy(compute_coil_transforms(ctx, centers, handles, dists))
+    batched = compute_coil_transforms(ctx, centers, handles, dists)
     for i in range(len(centers)):
         one = compute_coil_transform(ctx, centers[i], handles[i], float(dists[i]))
         np.testing.assert_array_equal(batched[i], one, err_msg=f"placement {i}")
@@ -268,11 +271,11 @@ def test_transform_from_inside_the_head_projects_outward(patch_subject, patch_me
     np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-12)
     proj = tf[:3, 3] + 4.0 * tf[:3, 2]  # z is the inward normal, so this undoes the offset
     expected, _ = project_to_skin(patch_mesh, inside)
-    np.testing.assert_allclose(proj, expected, atol=1e-9)
+    np.testing.assert_allclose(proj, expected, atol=POINT_MM)
 
 
 @pytest.mark.realmesh
-def test_transform_curved_scalp_offset(cp, patch_subject, patch_mesh, patch_skin_normals):
+def test_transform_curved_scalp_offset(patch_subject, patch_mesh, patch_skin_normals):
     """Across 20 real scalp sites the standoff is exactly distance_mm along that triangle's normal.
 
     Each centre is a skin triangle's centroid, so it projects onto itself and the normal is that
@@ -282,17 +285,15 @@ def test_transform_curved_scalp_offset(cp, patch_subject, patch_mesh, patch_skin
     centroids = patch_mesh.nodes_mm[patch_mesh.skin_tris].mean(axis=1)
     triangles = np.arange(len(centroids))[:: max(len(centroids) // 20, 1)][:20]
     centers = centroids[triangles]
-    tfs = cp.asnumpy(
-        compute_coil_transforms(
-            patch_subject.context,
-            centers,
-            centers + [0.0, 50.0, 0.0],
-            np.full(len(centers), 4.0),
-        )
+    tfs = compute_coil_transforms(
+        patch_subject.context,
+        centers,
+        centers + [0.0, 50.0, 0.0],
+        np.full(len(centers), 4.0),
     )
     normals = patch_skin_normals[triangles]
-    np.testing.assert_allclose(tfs[:, :3, 3], centers + 4.0 * normals, atol=1e-9)
-    np.testing.assert_allclose(tfs[:, :3, 2], -normals, atol=1e-12)
+    np.testing.assert_allclose(tfs[:, :3, 3], centers + 4.0 * normals, atol=POINT_MM)
+    np.testing.assert_allclose(tfs[:, :3, 2], -normals, atol=NORMAL)
     for tf in tfs:
         np.testing.assert_allclose(tf[:3, :3].T @ tf[:3, :3], np.eye(3), atol=1e-12)
 
@@ -316,7 +317,7 @@ def test_dadt_matches_analytic_on_real_nodes(cp, patch_subject, patch_placement,
 @pytest.mark.parametrize("on_device", [False, True])
 @pytest.mark.parametrize("bad", ["center", "handle", "distance"])
 def test_a_non_finite_placement_input_is_rejected(cp, cube_subject, bad, on_device):
-    """A NaN centre finds no closest triangle at all, so it is refused before the kernel."""
+    """A NaN centre is nearest to no triangle at all, so it is refused by name."""
     centers = np.array([[50.0, 50.0, 120.0]])
     handles = centers + np.array([0.0, 50.0, 0.0])
     dists = np.array([4.0])

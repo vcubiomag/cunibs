@@ -13,8 +13,8 @@ def interface_ctx(two_region_mesh, two_region_z0):
     """A context on the two-region cube, with its flat interface exposed as a gray-matter surface.
 
     The fixture's interface is conforming and exactly planar, so the distance from the top face
-    down to it is known to the bit: that is what makes this a ground truth rather than a
-    self-consistency check.
+    down to it is known: that is what makes this a ground truth rather than a self-consistency
+    check.
     """
     from cunibs.fem import build_context
     from cunibs.mesh import HeadMesh
@@ -45,7 +45,23 @@ def test_depth_to_surface_is_exact_on_a_flat_interface(interface_ctx, two_region
     pts = np.column_stack([xy, np.full(len(xy), 130.0)])
 
     depth = depth_to_surface_mm(interface_ctx, pts, "gray_matter")
-    np.testing.assert_allclose(depth, 100.0 - two_region_z0, atol=1e-9)
+    np.testing.assert_allclose(depth, 100.0 - two_region_z0, atol=1e-4)
+
+
+@pytest.mark.gpu
+def test_a_ray_down_a_shared_edge_or_corner_hits(cp, interface_ctx, two_region_z0):
+    """The triangles that meet there have to agree on which side of the edge the ray passes: were
+    it outside each of them, it would slip through the surface."""
+    from cunibs.head import depth_to_surface_mm, project_to_scalp
+
+    tri = cp.asnumpy(interface_ctx.nodes_mm)[interface_ctx.mesh.surface(1002)]
+    on = np.concatenate([tri, 0.5 * (tri + np.roll(tri, 1, axis=1))]).reshape(-1, 3)
+    above = np.unique(on + [0.0, 0.0, 80.0], axis=0)
+    _, inward = project_to_scalp(interface_ctx, above)
+    straight = above[np.abs(inward[:, :2]).max(axis=1) < 1e-7]
+    assert len(straight) > 20
+    depth = depth_to_surface_mm(interface_ctx, straight)
+    np.testing.assert_allclose(depth, 100.0 - two_region_z0, atol=1e-4)
 
 
 @pytest.mark.gpu
@@ -204,7 +220,7 @@ def test_scalp_grid_candidates_lie_on_the_scalp_inside_the_radius(patch_subject,
 
     projected, _ = project_to_scalp(patch_subject, grid.centers_mm)
     assert isinstance(projected, np.ndarray)
-    assert np.abs(projected - grid.centers_mm).max() < 1e-6
+    assert np.abs(projected - grid.centers_mm).max() < 5e-5
 
 
 @pytest.mark.gpu

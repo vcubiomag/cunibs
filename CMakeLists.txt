@@ -51,13 +51,11 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/fem/rhs.cu
   src/cunibs/solver/fem/reconstruct.cu
   src/cunibs/solver/fem/recovery.cu
-  src/cunibs/solver/fem/raycast.cu
-  src/cunibs/solver/fem/skin.cu
+  src/cunibs/solver/fem/surface.cu
   src/cunibs/solver/fem/tree.cu
   src/cunibs/solver/fem/region_stats.cu
   src/cunibs/solver/fem/warm_start.cu
   src/cunibs/solver/coil/dadt.cu
-  src/cunibs/solver/coil/place.cu
   src/cunibs/solver/coil/contact.cu
   src/cunibs/solver/coil/clearance.cu
 )
@@ -66,7 +64,7 @@ target_include_directories(_solver_ext PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/cu
 
 # Left on, nvcc fuses a * b + c into one FMA wherever it chooses, and the choice differs between
 # template instantiations, architectures and nvcc versions: the same source then rounds differently
-# at block width 1 and 2, or on another GPU. Kernels write every FMA they want as fma/__fma_rn.
+# at block width 1 and 2, or on another GPU. Kernels write every FMA they want as fma or fmaf.
 target_compile_options(_solver_ext PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
 # Squared distances in the dipole and tree-code pair loops are never denormal, so flushing them
 # costs nothing and spares rsqrt its denormal rescaling, four instructions per source-point pair.

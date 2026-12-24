@@ -280,7 +280,7 @@ def test_patches_are_the_rings_or_their_unions(cp):
 
 
 def _smoothed_skin_normals(nodes_mm, tris, *, rounds=2):
-    """NumPy transcription of skin.cu.
+    """The definition of ``skin_triangle_normals`` in fp64.
 
     Area-weighted face normals are summed at each node and gathered back per face, ``rounds``
     times; the node vectors are then normalised and each triangle takes its three, normalised.
@@ -311,13 +311,11 @@ def _smoothed_skin_normals(nodes_mm, tris, *, rounds=2):
 def test_skin_normals_match_a_numpy_transcription(patch_mesh, patch_skin_normals):
     """The whole smoothing chain against a transcription of it, on a real surface.
 
-    Not bitwise: the kernel sums each node's faces in node2corner order and ``bincount`` sums them
-    in triangle order, which lands a third of the components one ulp apart. The tolerance is a few
-    ulp, tight enough that a wrong corner, weighting, or round count is nowhere near it: one
-    smoothing round instead of two moves this surface by more than 1e-3.
+    The tolerance is a few fp32 ulp, tight enough that a wrong corner, weighting, or round count is
+    nowhere near it: one smoothing round instead of two moves this surface by more than 1e-3.
     """
     expected = _smoothed_skin_normals(patch_mesh.nodes_mm, patch_mesh.skin_tris)
-    np.testing.assert_allclose(patch_skin_normals, expected, rtol=1e-13, atol=1e-15)
+    np.testing.assert_allclose(patch_skin_normals, expected, atol=5e-7)
 
     one_round = _smoothed_skin_normals(patch_mesh.nodes_mm, patch_mesh.skin_tris, rounds=1)
     assert np.abs(one_round - expected).max() > 1e-3

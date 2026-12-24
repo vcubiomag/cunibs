@@ -56,7 +56,7 @@ def test_patch_skin_normals_point_outward(patch_mesh, patch_manifest, patch_skin
     normals = patch_skin_normals
     centroids = patch_mesh.nodes_mm[patch_mesh.skin_tris].mean(axis=1)
     outward = centroids - np.asarray(patch_manifest["center_mm"])
-    np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-6)
     assert np.all((outward * normals).sum(axis=1) > 0)
 
 

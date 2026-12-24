@@ -77,13 +77,6 @@ void launch_recover_nodes(const Pack<const float3>& e_in, const float* w, const 
                           const int* idx, const Pack<float3>& e_slots, int n_slots, int k,
                           cudaStream_t stream);
 
-// Smoothed outward normals for the skin surface, one per triangle. node_ptr/node_idx is a CSR
-// over mesh nodes whose entries are triangle corner ids c = 3t + i, and whose order fixes the
-// summation order every node's smoothing runs in.
-void launch_skin_normals(const double* nodes_mm, const int* tris, const int* node_ptr,
-                         const int* node_idx, double* out_tri_normals, int n_tri, int n_nodes,
-                         cudaStream_t stream);
-
 // Harmonic-constrained potential recovery. pptr/pidx is a CSR of patch NODES per slot, not
 // corners, and w carries a 3-vector per entry, per metre: grad_v[s] = sum_m w[s,m] * v[m].
 //
@@ -107,12 +100,29 @@ void launch_recover_elements(const Pack<const float3>& e_slots, const int4* slot
                              const Pack<float3>& e_out, const Pack<float>& magn_out,
                              const int* active, int n, int k, cudaStream_t stream);
 
-// verts is (n_tri, 3, 3), the three corner coordinates of each triangle; out_t is one distance
-// per ray, in the units origins and verts carry, and is +inf where the ray misses. Hits nearer
-// than min_t are skipped, so a ray leaving one surface does not hit the one it started on.
-void launch_ray_first_hit(const double* origins, const double* directions, const double* verts,
-                          double* out_t, int n_rays, int n_tri, double min_t,
-                          cudaStream_t stream);
+// Queries of a surface of triangles, three corners each in tris, in fp32.
+
+// The triangle nearest each point, the lowest index among equals, its squared distance and its
+// nearest point.
+struct NearestTriangle {
+    float d2;
+    int tri;
+    float3 at;
+};
+void launch_nearest_triangle(const float3* points, int n_points, const float3* tris, int n_tri,
+                             NearestTriangle* out, cudaStream_t stream);
+
+// How far along each ray it first meets the surface past min_t, infinity where it does not. to_ray
+// (n_rays, 3) holds the rows of the affines that take a ray's start to the origin and its direction
+// to z.
+void launch_ray_first_hit(const float4* to_ray, int n_rays, const float3* tris, int n_tri,
+                          float min_t, float* out, cudaStream_t stream);
+
+// Twice the vector area of the triangles that come within radius of each point and face along its
+// direction.
+void launch_disc_areas(const float3* points, const float3* facing, int n_points,
+                       const float3* tris, int n_tri, float radius, float3* out,
+                       cudaStream_t stream);
 
 // Statistics of k fields (n_tet,) over the region of n elements index. w are the elements' volumes
 // in fixed point, scale units per m^3 and summing to total, and bary their barycentres. out

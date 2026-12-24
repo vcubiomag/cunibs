@@ -4,42 +4,12 @@
 #include <cub/block/block_reduce.cuh>
 #include <cuda/std/array>
 #include <cuda/std/bit>
-#include <cuda/std/limits>
-#include <cuda/std/mdspan>
 #include <cuda/std/type_traits>
 
 // __device__ helpers shared across kernels. .cu only.
 
 // The K-wide accumulators these helpers move are cuda::std::array. Index them only with
 // compile-time constants from unrolled loops; a runtime index spills one to local memory.
-
-// Views over the flat arrays this directory passes between kernels. Trailing extents are static
-// because they are properties of the mesh rather than of the problem size: a tetrahedron has four
-// corners and a field vector three components.
-//
-// Index is int by default. Spell it std::int64_t wherever the row count times the trailing
-// extents can outgrow an int, which on a head mesh happens well before the counts themselves do.
-template <typename T, typename Index = int>
-using Vec3View = cuda::std::mdspan<T, cuda::std::extents<Index, cuda::std::dynamic_extent, 3>>;
-// (n_tri, 3, 3): the three corner coordinates of each triangle of a surface.
-template <typename T, typename Index = int>
-using TriVertView =
-    cuda::std::mdspan<T, cuda::std::extents<Index, cuda::std::dynamic_extent, 3, 3>>;
-// A view for a kernel that was never handed its row count: it reaches rows through an incidence
-// list that only names valid ones. The leading extent is the largest the index type can describe
-// beside the trailing extents, so every row such a list can name is in range.
-template <typename View>
-__host__ __device__ constexpr View unsized(typename View::data_handle_type p) {
-    using Index = typename View::index_type;
-    using Extents = typename View::extents_type;
-    Index inner = 1;
-    for (cuda::std::size_t r = 1; r < Extents::rank(); ++r) inner *= Extents::static_extent(r);
-    return View(p, cuda::std::numeric_limits<Index>::max() / inner);
-}
-
-// Three components passed around by value; the geometry kernels build and fold these, the helpers
-// below take plain pointers.
-using Vec3 = cuda::std::array<double, 3>;
 
 // x y + z rounded once, in either precision. The build turns contraction off, so a fused product
 // is always written out.
@@ -79,22 +49,6 @@ __device__ __forceinline__ float3 narrow(double3 a) {
     return make_float3(static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z));
 }
 
-template <typename T>
-__device__ __forceinline__ T dot3(const T* u, const T* v) {
-    return mul_add(u[2], v[2], mul_add(u[1], v[1], u[0] * v[0]));
-}
-
-// out = u x v. `out` must not alias either input: every component is written before the last is
-// read, which is why the callers that overwrite an operand stage the result first.
-//
-// Both products of a component round on their own. Fusing one into the subtraction would round
-// only the other, and then u x u would not be exactly zero nor u x v exactly -(v x u).
-__device__ __forceinline__ void cross3(const double* u, const double* v, double* out) {
-    out[0] = u[1] * v[2] - u[2] * v[1];
-    out[1] = u[2] * v[0] - u[0] * v[2];
-    out[2] = u[0] * v[1] - u[1] * v[0];
-}
-
 // The point q of triangle (a, b, c) closest to p, trying corner A, corner B, edge AB, corner C,
 // edge AC, edge BC and then the interior (Ericson 5.1.5); returns their squared distance.
 __device__ __forceinline__ float closest_point(float3 p, float3 a, float3 b, float3 c, float3& q) {
@@ -120,56 +74,6 @@ __device__ __forceinline__ float closest_point(float3 p, float3 a, float3 b, flo
         q = mul_add(vb * inv, ab, mul_add(vc * inv, ac, a));
     }
     return dot(p - q, p - q);
-}
-
-// Squared distance from p to the triangle (a, b, c) and the closest point q on it (Ericson 5.1.5),
-// trying vertex A, vertex B, edge AB, vertex C, edge AC, edge BC and then the interior.
-template <typename T>
-__device__ __forceinline__ T closest_on_tri(const T* p, const T* a, const T* b, const T* c,
-                                            T* q) {
-    T ab[3], ac[3], ap[3], bp[3], cp[3];
-#pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        ab[i] = b[i] - a[i];
-        ac[i] = c[i] - a[i];
-        ap[i] = p[i] - a[i];
-        bp[i] = p[i] - b[i];
-        cp[i] = p[i] - c[i];
-    }
-    const T d1 = dot3(ab, ap), d2 = dot3(ac, ap);
-    const T d3 = dot3(ab, bp), d4 = dot3(ac, bp);
-    const T d5 = dot3(ab, cp), d6 = dot3(ac, cp);
-    // Both products of each difference round on their own: fusing one would round only the other.
-    const T vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
-    const auto vertex = [&](const T* o) {
-#pragma unroll
-        for (int i = 0; i < 3; ++i) q[i] = o[i];
-    };
-    const auto edge = [&](const T* o, const T* e, T w) {
-#pragma unroll
-        for (int i = 0; i < 3; ++i) q[i] = mul_add(w, e[i], o[i]);
-    };
-    if (d1 <= T(0) && d2 <= T(0)) {
-        vertex(a);
-    } else if (d3 >= T(0) && d4 <= d3) {
-        vertex(b);
-    } else if (vc <= T(0) && d1 >= T(0) && d3 <= T(0)) {
-        edge(a, ab, d1 / (d1 - d3));
-    } else if (d6 >= T(0) && d5 <= d6) {
-        vertex(c);
-    } else if (vb <= T(0) && d2 >= T(0) && d6 <= T(0)) {
-        edge(a, ac, d2 / (d2 - d6));
-    } else if (va <= T(0) && (d4 - d3) >= T(0) && (d5 - d6) >= T(0)) {
-        const T bc[3] = {c[0] - b[0], c[1] - b[1], c[2] - b[2]};
-        edge(b, bc, (d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    } else {
-        const T denom = T(1) / (va + vb + vc);
-        const T v = vb * denom, w = vc * denom;
-#pragma unroll
-        for (int i = 0; i < 3; ++i) q[i] = mul_add(ac[i], w, mul_add(ab[i], v, a[i]));
-    }
-    const T d[3] = {p[0] - q[0], p[1] - q[1], p[2] - q[2]};
-    return dot3(d, d);
 }
 
 // An affine map by its rows: the point p goes to row . (p, 1) and the direction v to row . (v, 0).
@@ -265,17 +169,4 @@ __device__ __forceinline__ cuda::std::array<float3, K> element_gradient(const do
                                   static_cast<float>(v1[c] - v0[c]) * g1));
     }
     return grad;
-}
-
-// A fixed-order tree over one value per thread, returned to every thread of the block. Every
-// thread must reach it. A kernel that sums twice passes each call its own array, or synchronises
-// in between, since the first total is still being read when the second tree starts writing.
-__device__ __forceinline__ double block_tree_sum(double v, double (&sh)[kBlock]) {
-    sh[threadIdx.x] = v;
-    __syncthreads();
-    for (int s = kBlock / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) sh[threadIdx.x] += sh[threadIdx.x + s];
-        __syncthreads();
-    }
-    return sh[0];
 }

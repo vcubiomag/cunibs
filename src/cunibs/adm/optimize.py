@@ -147,7 +147,7 @@ def optimize_placement(
         raise ValueError("centers_mm must hold at least one scalp position.")
 
     # No handle: the angles are measured from whichever axis each centre's frame comes with.
-    base = cp.asnumpy(compute_coil_transforms(recip.ctx, centers, None, distance_mm))
+    base = compute_coil_transforms(recip.ctx, centers, None, distance_mm)
     turns = 2.0 * math.pi * np.arange(n_samples) / n_samples
     swept = cp.asarray(_turned(base[:, None], turns).reshape(-1, 4, 4))
     # Accurate enough to rank the angles.

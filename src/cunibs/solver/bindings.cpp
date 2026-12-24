@@ -48,7 +48,6 @@ struct ReadOnly<nb::ndarray<T, Rest...>> {
 template <typename A>
 using In = typename ReadOnly<A>::type;
 
-using f64_1d = Dev<double, -1>;
 using f64_2d = Dev<double, -1, -1>;
 using f16_1d = Dev<__half, -1>;
 using f16_2d = Dev<__half, -1, -1>;
@@ -64,9 +63,7 @@ using Rows3f = Dev<float, -1, 3>;
 using Rows4f = Dev<float, -1, 4>;
 using Rows4i = Dev<int32_t, -1, 4>;
 using Tets = Rows4i;
-using Tris = Dev<int32_t, -1, 3>;
 using TetGradf = Dev<float, -1, 4, 3>;
-using TriVertsd = Dev<double, -1, 3, 3>;
 using TriVerts = Dev<float, -1, 3, 3>;
 using Frames = Dev<double, -1, 4, 4>;
 // Affines by their rows.
@@ -519,39 +516,42 @@ NB_MODULE(_solver_ext, m) {
         "average, and one whose patch determines no fit is set to 1 and takes it too.");
 
     m.def(
-        "skin_normals",
-        [](const In<Rows3d>& nodes_mm, const In<Tris>& tris, const In<i32_1d>& node_ptr,
-           const In<i32_1d>& node_idx, const Rows3d& out, Stream stream) {
-            const std::size_t n_tri = tris.shape(0);
-            require(out.shape(0) == n_tri, "skin_normals: tris and out must be (n_tri, 3)");
-            require(node_idx.shape(0) == 3 * n_tri,
-                    "skin_normals: node_idx must hold every corner");
-            require(node_ptr.shape(0) == nodes_mm.shape(0) + 1,
-                    "skin_normals: node_ptr must have one entry per node and one more");
-            launch_skin_normals(nodes_mm.data(), tris.data(), node_ptr.data(), node_idx.data(),
-                                out.data(), narrow(n_tri), extent(node_ptr) - 1, stream);
+        "nearest_triangle",
+        [](const In<Rows3f>& points, const In<TriVerts>& tris, const Dev<float, -1, 5>& out,
+           Stream stream) {
+            require(out.shape(0) == points.shape(0), "nearest_triangle: out must be per point");
+            launch_nearest_triangle(rows<float3>(points), extent(points), rows<float3>(tris),
+                                    extent(tris), rows<NearestTriangle>(out), stream);
         },
-        native_call, dev("nodes_mm"), dev("tris"), dev("node_ptr"), dev("node_idx"), dev("out"),
-        nb::arg("stream"),
-        "Smoothed outward skin-triangle normals. node_ptr/node_idx is a node-to-corner CSR over "
-        "the triangles, and its order is the order every node's smoothing sums in.");
+        native_call, dev("points"), dev("tris"), dev("out"), nb::arg("stream"),
+        "The triangle nearest each point: out (P, 5) takes the squared distance, the triangle's "
+        "index as an int32's bits and the point of it that is nearest.");
 
     m.def(
         "ray_first_hit",
-        [](const In<Rows3d>& origins, const In<Rows3d>& directions, const In<TriVertsd>& verts,
-           const f64_1d& out_t, double min_t, Stream stream) {
-            const std::size_t n_rays = origins.shape(0);
-            require(directions.shape(0) == n_rays,
-                    "ray_first_hit: origins and directions must both be (n_rays, 3)");
-            require(out_t.shape(0) == n_rays, "ray_first_hit: out_t must have one entry per ray");
-            launch_ray_first_hit(origins.data(), directions.data(), verts.data(), out_t.data(),
-                                 narrow(n_rays), extent(verts), min_t, stream);
+        [](const In<Affines>& to_ray, const In<TriVerts>& tris, const f32_1d& out,
+           float min_t, Stream stream) {
+            require(out.shape(0) == to_ray.shape(0), "ray_first_hit: out must be per ray");
+            launch_ray_first_hit(rows<float4>(to_ray), extent(to_ray), rows<float3>(tris),
+                                 extent(tris), min_t, out.data(), stream);
         },
-        native_call, dev("origins"), dev("directions"), dev("verts"), dev("out_t"),
-        nb::arg("min_t"), nb::arg("stream"),
-        "Moller-Trumbore first-hit distance per ray against a triangle surface; +inf where the "
-        "ray misses. Hits nearer than min_t are skipped, so a ray leaving one surface does not "
-        "hit the one it started on.");
+        native_call, dev("to_ray"), dev("tris"), dev("out"), nb::arg("min_t"), nb::arg("stream"),
+        "How far along each ray it first meets the surface past min_t; inf where it does not. "
+        "to_ray (R, 3, 4) takes a ray's start to the origin and its direction to z.");
+
+    m.def(
+        "disc_areas",
+        [](const In<Rows3f>& points, const In<Rows3f>& facing, const In<TriVerts>& tris,
+           float radius, const Rows3f& out, Stream stream) {
+            require(facing.shape(0) == points.shape(0) && out.shape(0) == points.shape(0),
+                    "disc_areas: facing and out must be per point");
+            launch_disc_areas(rows<float3>(points), rows<float3>(facing), extent(points),
+                              rows<float3>(tris), extent(tris), radius, rows<float3>(out), stream);
+        },
+        native_call, dev("points"), dev("facing"), dev("tris"), nb::arg("radius"), dev("out"),
+        nb::arg("stream"),
+        "out (P, 3): twice the vector area of the triangles that come within radius of each point "
+        "and face along its direction.");
 
     m.def(
         "hpr_weights",
@@ -735,45 +735,6 @@ NB_MODULE(_solver_ext, m) {
         },
         native_call, dev("q"), dev("y"), dev("out"), nb::arg("stream"),
         "out = q y in fp32 for up to 8 columns; a column's result does not depend on k.");
-
-    m.def(
-        "place_transforms",
-        [](const In<Rows3d>& centers, const std::optional<In<Rows3d>>& handles,
-           const In<f64_1d>& dists, const In<TriVertsd>& verts, const In<Rows3d>& tnorm,
-           const Frames& out, const std::optional<i32_1d>& degenerate, Stream stream) {
-            const std::size_t n_pl = centers.shape(0);
-            const std::size_t n_tri = verts.shape(0);
-            require((!handles || handles->shape(0) == n_pl) && dists.shape(0) == n_pl &&
-                        out.shape(0) == n_pl && (!degenerate || degenerate->shape(0) == n_pl),
-                    "place_transforms: handles, dists, out and degenerate must be per placement");
-            require(tnorm.shape(0) == n_tri,
-                    "place_transforms: verts and tnorm must be per triangle");
-            launch_place(centers.data(), data_or_null(handles), dists.data(), verts.data(),
-                         tnorm.data(), out.data(), data_or_null(degenerate), narrow(n_pl),
-                         narrow(n_tri), stream);
-        },
-        native_call, dev("centers"), dev("handles"), dev("dists"), dev("verts"), dev("tnorm"),
-        dev("out"), dev("degenerate"), nb::arg("stream"),
-        "Batched closest-point scalp projection + coil frame; writes (P, 4, 4) row-major out "
-        "and a (P,) flag marking placements whose handle left the in-plane axis undefined, or "
-        "whose centre was not finite. Pass handles=None for the projection and normal alone, "
-        "with degenerate=None.");
-
-    m.def(
-        "disc_normals",
-        [](const In<Rows3d>& points, const In<Rows3d>& facing, const In<TriVertsd>& verts,
-           const In<Rows3d>& tnorm, double radius, const Rows3d& out, Stream stream) {
-            require(facing.shape(0) == points.shape(0) && out.shape(0) == points.shape(0),
-                    "disc_normals: facing and out must be per point");
-            require(tnorm.shape(0) == verts.shape(0),
-                    "disc_normals: verts and tnorm must be per triangle");
-            launch_disc_normals(points.data(), facing.data(), verts.data(), tnorm.data(), radius,
-                                out.data(), extent(points), extent(verts), stream);
-        },
-        native_call, dev("points"), dev("facing"), dev("verts"), dev("tnorm"), nb::arg("radius"),
-        dev("out"), nb::arg("stream"),
-        "out (P, 3): the area-weighted normals of the scalp triangles facing along each point's "
-        "direction whose closest point to it lies within radius, summed in a fixed order.");
 
     nb::class_<Scalp>(m, "Scalp", "The scalp's triangles and the grid that finds those near.")
         .def(

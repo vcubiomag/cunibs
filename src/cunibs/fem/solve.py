@@ -34,8 +34,8 @@ from cunibs.solver import (
     PcgAmgSolver,
     aggregate_rows,
     reconstruct,
+    recover_nodes,
     rhs_operator_apply,
-    skin_normals,
 )
 
 if TYPE_CHECKING:
@@ -463,12 +463,9 @@ class SolverContext:
     # The forward RHS operator from fill_stiffness, over the stiffness pattern's rows.
     rhs_indptr: cp.ndarray
     rhs_op: cp.ndarray
-    # (n_tri, 3, 3) corner coordinates of the scalp triangles, and their outward normals.
+    # (n_tri, 3, 3) corner coordinates of the scalp triangles, and their outward normals, in fp32.
     skin_verts: cp.ndarray
     skin_tri_normals: cp.ndarray
-    # The same triangles as skin_verts, as node indices rather than gathered coordinates, and on
-    # the device: mesh.skin_tris fetches to the host on first read.
-    skin_tris: cp.ndarray
     # Filled on first use by ensure_recovery, never by build_context, so a run that asks for no
     # recovery pays neither the build nor the memory. Subject populates it under its own lock.
     recovery: dict[Recovery, RecoveryOperator] = field(default_factory=dict)
@@ -511,27 +508,33 @@ def _spatially_ordered(
 
 
 def skin_triangle_normals(nodes_mm: cp.ndarray, skin_tris: cp.ndarray) -> cp.ndarray:
-    """Smoothed outward normal per skin triangle, the surface a placement projects onto.
+    """Smoothed outward unit normal ``(n_tri, 3)`` of each skin triangle, fp32.
 
-    Area-weighted face normals are spread to the triangles' nodes and gathered back twice, and the
-    result is the normalised mean of each triangle's three node normals. The spread is a reduction
-    over the triangles meeting at a node: it runs over a node-to-corner CSR built by a stable sort,
-    in that CSR's order, so it reduces in the same order on every run.
+    Twice over, each node takes the sum of its triangles' vectors, their areas and then their
+    normals, and each triangle the direction of the sum of its nodes'.
     """
     tris = cp.ascontiguousarray(skin_tris, dtype=cp.int32)
-    out = cp.empty((int(tris.shape[0]), 3), dtype=cp.float64)
     if tris.shape[0] == 0:
+        return cp.empty((0, 3), dtype=cp.float32)
+    ptr, corner = build_node2corner(tris, int(nodes_mm.shape[0]))
+    # recover_nodes names an element by any of its corners, four to an element.
+    element, ones = 4 * (corner // 3), cp.ones(corner.shape, dtype=cp.float32)
+
+    def at_nodes(v: cp.ndarray) -> cp.ndarray:
+        out = cp.empty(nodes_mm.shape, dtype=cp.float32)
+        recover_nodes([v], ones, ptr, element, [out], cp.cuda.get_current_stream().ptr)
         return out
-    ptr, idx = build_node2corner(tris, int(nodes_mm.shape[0]))
-    skin_normals(
-        cp.ascontiguousarray(nodes_mm, dtype=cp.float64),
-        tris,
-        ptr,
-        idx,
-        out,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return out
+
+    def unit(v: cp.ndarray) -> cp.ndarray:
+        # A vector that cancelled stays zero.
+        return v / cp.maximum(cp.linalg.norm(v, axis=1, keepdims=True), 1e-30)
+
+    def over_triangles(v: cp.ndarray) -> cp.ndarray:
+        return unit(v[tris].sum(axis=1))
+
+    a, b, c = (nodes_mm[tris[:, i]] for i in range(3))
+    areas = cp.ascontiguousarray(cp.cross(b - a, c - a), dtype=cp.float32)
+    return over_triangles(unit(at_nodes(over_triangles(at_nodes(areas)))))
 
 
 def build_context(mesh: HeadMesh) -> SolverContext:
@@ -566,9 +569,8 @@ def build_context(mesh: HeadMesh) -> SolverContext:
             solver = prepare_solver(stiffness)
         del stiffness
 
-        with arena.resident():
-            skin_tris = cp.ascontiguousarray(surf_tris[surf_tags == SKIN_SURFACE_TAG])
-            skin_verts = nodes_mm[skin_tris]
+        skin_tris = surf_tris[surf_tags == SKIN_SURFACE_TAG]
+        skin_verts = arena.keep(nodes_mm[skin_tris].astype(cp.float32))
         skin_tri_normals = arena.keep(skin_triangle_normals(nodes_mm, skin_tris))
     # Device arrays throughout, so reading any of the mesh on the host is a caller's decision
     # rather than a cost of building the context.
@@ -589,7 +591,6 @@ def build_context(mesh: HeadMesh) -> SolverContext:
         rhs_op,
         skin_verts,
         skin_tri_normals,
-        skin_tris,
     )
 
 

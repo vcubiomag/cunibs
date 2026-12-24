@@ -107,9 +107,7 @@ def _basis_transforms(ctx: SolverContext, size: int) -> np.ndarray:
     (cos t, sin t), so a pair of orthogonal handles at each point spans the rotations there.
     """
     count = (size + 1) // 2
-    base = cp.asnumpy(
-        compute_coil_transforms(ctx, _cap_points(ctx, count), None, _BASIS_DISTANCE_MM)
-    )
+    base = compute_coil_transforms(ctx, _cap_points(ctx, count), None, _BASIS_DISTANCE_MM)
     frames = np.repeat(base, 2, axis=0)
     # The same frame turned a quarter about its normal.
     frames[0::2, :3, 0] = -base[:, :3, 1]

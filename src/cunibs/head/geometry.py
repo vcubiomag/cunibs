@@ -1,9 +1,8 @@
 """Derived scalp geometry: how far the cortex is, and how thick the layers between are.
 
 Distances are measured against the tissue surfaces CHARM writes into the mesh (tags 1001-1010),
-so a depth is an intersection with the same geometry the solver discretises. The scalp point and
-the inward normal come from the placement kernel, so a distance is measured from exactly the point
-a coil would be placed over.
+so a depth is an intersection with the same geometry the solver discretises. It is measured from
+the scalp point a coil would be placed over, along the normal it would be placed along.
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ from typing import TYPE_CHECKING
 import cupy as cp
 import numpy as np
 
-from cunibs.fem.placement import compute_coil_transforms
+from cunibs.fem.placement import compute_coil_transforms, scalp_points
 from cunibs.fem.solve import context_of
 from cunibs.metrics import region_tag
 from cunibs.solver import ray_first_hit
@@ -30,25 +29,27 @@ if TYPE_CHECKING:
 # A surface tag is its volume tag plus a thousand; see cunibs.mesh.SURFACE_KEY_TO_LABEL.
 _SURFACE_TAG_OFFSET = 1000
 
-# Hits closer than this are the surface the ray started on, not the one it is looking for.
-_SELF_HIT_EPS_MM = 1e-6
+# Hits closer than this are the surface the ray started on, not the one it is looking for: well over
+# the rounding of a point on the scalp, and well under a tissue's thickness.
+_SELF_HIT_MM = 1e-3
 
 
-def _depth_to_tag(
-    ctx: SolverContext, origins: cp.ndarray, inward: cp.ndarray, tag: int
-) -> npt.NDArray[np.float64]:
-    """Distance from each origin along its inward normal to surface ``tag``, ``NaN`` on a miss."""
-    verts = ctx.nodes_mm[ctx.mesh.surface(tag, host=False)]
-    t = cp.empty(origins.shape[0], dtype=cp.float64)
-    ray_first_hit(
-        origins,
-        inward,
-        verts,
-        t,
-        _SELF_HIT_EPS_MM,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return cp.asnumpy(cp.where(cp.isfinite(t), t, cp.nan))
+def _rays(ctx: SolverContext, points_mm: npt.ArrayLike) -> cp.ndarray:
+    """The maps ``(P, 3, 4)`` that take the way into the head from each point's scalp projection to
+    the z axis, down its inward normal."""
+    frames = compute_coil_transforms(ctx, points_mm, None, 0.0)[:, :3]
+    turn = frames[:, :, :3].transpose(0, 2, 1)
+    maps = np.concatenate([turn, -turn @ frames[:, :, 3:]], axis=2)
+    return cp.asarray(maps, dtype=cp.float32, order="C")
+
+
+def _depth_to_tag(ctx: SolverContext, rays: cp.ndarray, tag: int) -> npt.NDArray[np.float64]:
+    """How far along each ray surface ``tag`` is, ``NaN`` on a miss."""
+    tris = ctx.nodes_mm[ctx.mesh.surface(tag, host=False)].astype(cp.float32)
+    depth = cp.empty(rays.shape[0], dtype=cp.float32)
+    ray_first_hit(rays, tris, depth, _SELF_HIT_MM, cp.cuda.get_current_stream().ptr)
+    found = cp.asnumpy(depth).astype(np.float64)
+    return np.where(np.isfinite(found), found, np.nan)
 
 
 def project_to_scalp(
@@ -57,23 +58,10 @@ def project_to_scalp(
     """Scalp projection and *inward* unit normal for each point, ``(P, 3)`` each, in mm.
 
     These are the point a coil placed at ``points_mm`` would sit over and the normal it would be
-    placed along: the placement kernel computes them, rather than a copy of its closest-point rule.
+    placed along.
     """
-    origins, inward = _project_to_scalp(context_of(subject), points_mm)
-    return cp.asnumpy(origins), cp.asnumpy(inward)
-
-
-def _project_to_scalp(
-    ctx: SolverContext, points_mm: npt.ArrayLike
-) -> tuple[cp.ndarray, cp.ndarray]:
-    """:func:`project_to_scalp` on the device, for callers that go on computing there."""
-    pts = cp.atleast_2d(cp.asarray(points_mm, dtype=cp.float64))
-    transforms = compute_coil_transforms(ctx, pts, None, 0.0)
-    # Column 2 is the coil's z axis, which the kernel sets to the inward scalp normal; the
-    # translation is the projection itself, distance being zero.
-    origins = cp.ascontiguousarray(transforms[:, :3, 3])
-    inward = cp.ascontiguousarray(transforms[:, :3, 2])
-    return origins, inward
+    at, normal = scalp_points(context_of(subject), points_mm)
+    return at, -normal
 
 
 def depth_to_surface_mm(
@@ -86,8 +74,7 @@ def depth_to_surface_mm(
     as a deep target.
     """
     ctx = context_of(subject)
-    origins, inward = _project_to_scalp(ctx, points_mm)
-    return _depth_to_tag(ctx, origins, inward, region_tag(region) + _SURFACE_TAG_OFFSET)
+    return _depth_to_tag(ctx, _rays(ctx, points_mm), region_tag(region) + _SURFACE_TAG_OFFSET)
 
 
 def tissue_depths_mm(
@@ -100,11 +87,9 @@ def tissue_depths_mm(
     separately projected points.
     """
     ctx = context_of(subject)
-    origins, inward = _project_to_scalp(ctx, points_mm)
+    rays = _rays(ctx, points_mm)
     return {
-        str(region): _depth_to_tag(
-            ctx, origins, inward, region_tag(region) + _SURFACE_TAG_OFFSET
-        )
+        str(region): _depth_to_tag(ctx, rays, region_tag(region) + _SURFACE_TAG_OFFSET)
         for region in regions
     }
 

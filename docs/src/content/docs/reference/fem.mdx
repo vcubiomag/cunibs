@@ -21,7 +21,7 @@ The placement solvers return the raw field unless you provide a prebuilt recover
 
 ## Coil transforms and source field
 
-- `compute_coil_transform(ctx, center_mm, handle_mm, distance_mm)` returns one NumPy coil-to-head affine. `compute_coil_transforms(ctx, centers_mm, handles_mm, distances_mm)` returns a CuPy array of affines with translations in mm. For the batched version, send paired arrays of shape `(P, 3)` and one offset or one per placement. With `handles_mm=None`, the in-plane axes use a deterministic default. These are rigid frames along the scalp normal with the coil origin offset from the scalp, as `cunibs.placement.scalp_normal_poses` builds, with no casing check.
+- `compute_coil_transform(ctx, center_mm, handle_mm, distance_mm)` returns one coil-to-head affine and `compute_coil_transforms(ctx, centers_mm, handles_mm, distances_mm)` one per placement, `(P, 4, 4)`, as NumPy arrays with translations in mm. For the batched version, send paired arrays of shape `(P, 3)` and one offset or one per placement. With `handles_mm=None`, the in-plane axes use a deterministic default. These are rigid frames along the scalp normal with the coil origin offset from the scalp, as `cunibs.placement.scalp_normal_poses` builds, with no casing check.
 - `coil_dadt_at_nodes` and `coil_dadt_block` evaluate the rate of change of the coil vector potential at mesh nodes, in V/m. The dipole positions are in metres and the affine translations are in mm.
 
 ## Recovery operators

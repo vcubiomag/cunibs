@@ -15,7 +15,7 @@ import cupy as cp
 import numpy as np
 
 from cunibs.fem.solve import context_of
-from cunibs.head.geometry import _project_to_scalp
+from cunibs.head.geometry import project_to_scalp
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -141,12 +141,12 @@ def scalp_grid(
         raise ValueError("radius_mm and spacing_mm must be positive.")
     ctx = context_of(subject)
 
-    origin, inward = _project_to_scalp(ctx, center_mm)
+    origin, inward = project_to_scalp(ctx, center_mm)
     if origin.shape[0] != 1:
         raise ValueError("scalp_grid takes a single centre; pass one 3-vector.")
-    p0, normal = origin[0], -inward[0]
+    p0, normal = cp.asarray(origin[0]), cp.asarray(-inward[0])
 
-    verts = ctx.skin_verts
+    verts = ctx.skin_verts.astype(cp.float64)
     near = cp.linalg.norm(verts.mean(axis=1) - p0, axis=1) <= radius_mm
     n_source = int(near.sum())
     if n_source == 0:

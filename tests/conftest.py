@@ -164,8 +164,9 @@ class _Scalp:
 
     def __init__(self, tri: np.ndarray, cp) -> None:
         n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-        self.skin_verts = cp.asarray(tri)
-        self.skin_tri_normals = cp.asarray(n / np.linalg.norm(n, axis=1, keepdims=True))
+        n /= np.linalg.norm(n, axis=1, keepdims=True)
+        self.skin_verts = cp.asarray(tri, dtype=cp.float32)
+        self.skin_tri_normals = cp.asarray(n, dtype=cp.float32)
 
 
 SPHERE_R_MM = 90.0

@@ -60,12 +60,12 @@ def test_press_frames_average_the_scalp_disc_and_ignore_their_batch(cp, sphere):
     weighted = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     for point, frame in zip(points, frames, strict=True):
         from_point = _tri_dists(point[None], tri)[0]
-        assert np.linalg.norm(point - frame.origin) == pytest.approx(from_point.min(), abs=1e-9)
+        assert np.linalg.norm(point - frame.origin) == pytest.approx(from_point.min(), abs=5e-5)
         from_origin = _tri_dists(frame.origin[None], tri)[0]
-        assert from_origin.min() < 1e-9
+        assert from_origin.min() < 5e-5
         # Every triangle of a 20 mm disc on this sphere faces the way the one under the site does.
         n0 = weighted[from_origin <= NORMAL_RADIUS_MM].sum(axis=0)
-        np.testing.assert_allclose(frame.n0, n0 / np.linalg.norm(n0), atol=1e-12)
+        np.testing.assert_allclose(frame.n0, n0 / np.linalg.norm(n0), atol=1e-6)
         assert abs(frame.n0 @ frame.t1) < 1e-12
 
     alone = press_frames(sphere, points[2])[0]

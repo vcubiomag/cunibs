@@ -13,25 +13,6 @@ void launch_dadt_block(const double3* pos_m, const double3* mom, const double* t
                        int n_dip, int k, const double3* nodes_mm, int n_nodes, float3* out,
                        float didt, cudaStream_t stream);
 
-// handles may be null, for callers that want only the scalp projection and normal; the frame
-// then takes an arbitrary but deterministic in-plane axis. degenerate (n_pl) is set to 1 where
-// a supplied handle left the in-plane axis undefined and that same fallback was used instead;
-// pass null alongside a null handles, where the flag would carry no information. The transform
-// is orthonormal either way, except that a non-finite centre gets an all-NaN transform and the
-// flag.
-// verts is (n_tri, 3, 3) and tnorm (n_tri, 3); out is (n_pl, 4, 4).
-void launch_place(const double* centers, const double* handles, const double* dists,
-                  const double* verts, const double* tnorm, double* out, int* degenerate,
-                  int n_pl, int n_tri, cudaStream_t stream);
-
-// out (n_points, 3): for each point, the sum of the area-weighted normals of the scalp triangles
-// that have a positive component along the point's `facing` direction and whose closest point to
-// it lies within `radius`. verts is (n_tri, 3, 3) and tnorm (n_tri, 3). A point's sum does not
-// depend on the others in the call.
-void launch_disc_normals(const double* points, const double* facing, const double* verts,
-                         const double* tnorm, double radius, double* out, int n_points, int n_tri,
-                         cudaStream_t stream);
-
 // The scalp's triangles, three corners each in mm in the head's frame, wound so that their normals
 // point out, and a grid of cubic cells of side `size` from `low` over them: cell c holds triangles
 // [cell_ptr[c], cell_ptr[c + 1]), each in the cell of its centroid, cells in C order. sphere is

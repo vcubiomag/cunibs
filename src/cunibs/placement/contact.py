@@ -25,8 +25,8 @@ import numpy as np
 from cupy.cuda import runtime, texture
 
 from cunibs._common import weak_cache
+from cunibs.fem.placement import scalp_points, unit_across
 from cunibs.fem.solve import morton_key
-from cunibs.head.geometry import _project_to_scalp
 from cunibs.solver import (
     NO_SCALP,
     ContactPoints,
@@ -36,7 +36,7 @@ from cunibs.solver import (
     casing_push,
     contact_map,
     contact_pose,
-    disc_normals,
+    disc_areas,
 )
 
 if TYPE_CHECKING:
@@ -74,7 +74,7 @@ def coil_reach_mm(coil: Coil) -> float:
 @weak_cache
 def scalp_of(ctx: SolverContext) -> Scalp:
     """A head's scalp triangles as the contact kernels read them."""
-    tris = cp.ascontiguousarray(ctx.skin_verts, dtype=cp.float32)
+    tris = ctx.skin_verts
     if tris.shape[0] == 0:
         raise ValueError("The mesh has no scalp surface, so a coil has no clearance from it.")
     centre = tris.mean(axis=1)
@@ -115,33 +115,26 @@ class PressFrame:
 def press_frames(ctx: SolverContext, points_mm: npt.ArrayLike) -> list[PressFrame]:
     """The map frame at the scalp point nearest each point ``(P, 3)``: its origin there, and its
     press axis the area-weighted outward normal of the scalp within :data:`NORMAL_RADIUS_MM` of
-    it, over the triangles facing the same way as the triangle under it. ``t1`` is the world axis
-    least aligned with that axis, made perpendicular, so a frame is a function of its point alone."""
-    proj, inward = _project_to_scalp(ctx, points_mm)
-    normals = cp.empty_like(proj)
-    disc_normals(
-        proj,
-        cp.negative(inward),
+    it, over the triangles facing the same way as the triangle under it."""
+    at, normal = scalp_points(ctx, points_mm)
+    areas = cp.empty((len(at), 3), dtype=cp.float32)
+    disc_areas(
+        cp.asarray(at, dtype=cp.float32),
+        cp.asarray(normal, dtype=cp.float32),
         ctx.skin_verts,
-        ctx.skin_tri_normals,
         NORMAL_RADIUS_MM,
-        normals,
+        areas,
         cp.cuda.get_current_stream().ptr,
     )
-    sums = cp.asnumpy(cp.concatenate([normals, proj], axis=1))
-    frames = []
-    for row in sums:
-        n0, origin = row[:3], row[3:]
-        length = float(np.linalg.norm(n0))
-        if not (math.isfinite(length) and length > 0.0):
-            raise ValueError(
-                f"The scalp near {np.array2string(origin, precision=2)} mm has no normal."
-            )
-        n0 = n0 / length
-        t1 = np.cross(n0, np.eye(3)[int(np.argmin(np.abs(n0)))])
-        t1 /= np.linalg.norm(t1)
-        frames.append(PressFrame(origin=origin, t1=t1, t2=np.cross(n0, t1), n0=n0))
-    return frames
+    n0 = cp.asnumpy(areas).astype(np.float64)
+    length = np.linalg.norm(n0, axis=1, keepdims=True)
+    if not length.all():
+        raise ValueError(
+            f"The scalp near {np.array2string(at[length.argmin()], precision=2)} mm has no normal."
+        )
+    n0 /= length
+    t1 = unit_across(n0)
+    return [PressFrame(*axes) for axes in zip(at, t1, np.cross(n0, t1), n0, strict=True)]
 
 
 @dataclass(frozen=True, eq=False)

@@ -314,17 +314,8 @@ def scalp_normal_poses(
     keeps the distance, so a casing can reach into the scalp; :meth:`~cunibs.Subject.simulate`
     warns when one does.
     """
-    import cupy as cp
-
     from cunibs.fem.placement import compute_coil_transforms
     from cunibs.fem.solve import context_of
 
-    frames = cp.asnumpy(
-        compute_coil_transforms(
-            context_of(subject),
-            np.asarray(centers_mm, dtype=np.float64).reshape(-1, 3),
-            np.asarray(handles_mm, dtype=np.float64).reshape(-1, 3),
-            distance_mm,
-        )
-    )
+    frames = compute_coil_transforms(context_of(subject), centers_mm, handles_mm, distance_mm)
     return [CoilPose(f) for f in frames]
