@@ -4,14 +4,10 @@
 
 #include <cuda/std/array>
 
-#include <climits>
 #include <cstdint>
-#include <stdexcept>
 
-// A slot is the unit a patch is fitted around: a node for the global mode, a (node, tissue) pair
-// for the tissue-restricted ones. Either way the patch is a segment of a CSR, of corners c = 4e + i
-// for SPR and of nodes for the harmonic mode, and a fit is linear in the values on it, so it is a
-// set of weights built once per mesh. fem/recovery.py has the derivation.
+// The fit over a slot's patch (see fem.hpp) is linear in the values on it, so it is a set of
+// weights built once per mesh. fem/recovery.py has the derivation.
 
 namespace {
 

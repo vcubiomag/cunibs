@@ -61,7 +61,7 @@ void launch_contact_pose(const float* params, int n_poses, const MapView& map,
 // One level of a graded field lattice in the map frame: node (i, j, k) at
 // (x0, y0, z0) + step (i, j, k), inv = 1 / step, nodes numbered from node_off in C order. Its
 // refinement has half the step and (2 nx - 1, 2 ny - 1, 2 nz - 1) nodes from fine_off. The
-// sampler cuts a level into blocks of LatticeBlock nodes, numbered from block_off.
+// sampler's blocks of a level (kLatticeBlock) are numbered from block_off.
 struct FieldLevel {
     float x0;
     float y0;

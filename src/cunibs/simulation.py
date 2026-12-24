@@ -846,7 +846,7 @@ class Subject:
         rather than a field. Use :meth:`simulate` for a nodal field.
         """
         # The loop lives in a separate generator so this stays a plain function: a `yield`
-        # here would defer the check below to the caller's first next(), surfacing the error
+        # here would defer the checks below to the caller's first next(), surfacing the error
         # at the consumption site instead of where the bad argument was passed.
         sites = _checked(placements, "iter_simulate_conductivity_uq", Placement, CoilPose)
         if conductivity is None:

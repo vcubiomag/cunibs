@@ -5,8 +5,6 @@
 #include <cuda/cmath>
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 // The two products of a solve's initial guess, x0 = Q (Q^T b). They stand in for a GEMM, which does
 // not promise a column the same digits in every block: here every sum takes its rows and basis

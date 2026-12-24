@@ -223,11 +223,6 @@ void dispatch_operator(int k, const SlotOperator& a, F&& f) {
     });
 }
 
-void launch_total(int k, const double* partials, int n_blocks, double divisor, double* out,
-                  cudaStream_t stream) {
-    total_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, divisor, out);
-}
-
 }  // namespace
 
 int cg_partials(int n) { return fine_blocks(n); }
@@ -238,7 +233,7 @@ void launch_cg_mean(int n, int k, const float* b, double* partials, double* mean
     dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
         sum_kernel<K><<<n_blocks, kBlock, 0, stream>>>(n, b, partials, n_blocks);
     });
-    launch_total(k, partials, n_blocks, n, mean, stream);
+    total_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, n, mean);
 }
 
 void launch_cg_residual(int n, int k, const SlotOperator& a, const float* b, const double* mean,
@@ -249,7 +244,7 @@ void launch_cg_residual(int n, int k, const SlotOperator& a, const float* b, con
         residual_kernel<K, AFFINE><<<n_blocks, kBlock, 0, stream>>>(n, a, b, mean, x, r, partials,
                                                                    n_blocks);
     });
-    launch_total(k, partials, n_blocks, 1.0, rr, stream);
+    total_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, 1.0, rr);
 }
 
 void launch_cg_apply(int n, int k, const SlotOperator& a, const float* p, float* ap,
@@ -271,7 +266,7 @@ void launch_cg_update_r(int n, int k, const float* alpha, const float* ap, float
     dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
         launch_threads(n, update_r_kernel<K>, stream, n, alpha, ap, r, partials, n_blocks);
     });
-    launch_total(k, partials, n_blocks, 1.0, rr, stream);
+    total_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, 1.0, rr);
 }
 
 void launch_cg_beta(int n, int k, const double* partials, const double* rr, const double* target,

@@ -18,11 +18,6 @@ void launch_assemble_rows(const float3* g, const float* vc, const int4* tet_node
                           const int* idx, const int* indptr, const int* indices, float* values,
                           float4* op, int n_rows, cudaStream_t stream);
 
-// out (k, n_roi): each draw's volume-weighted mean over ROI r, whose elements and weights are
-// [roi_ptr[r], roi_ptr[r + 1]) of elem and weight.
-void launch_roi_means(const Pack<const float>& fields, int k, const int* roi_ptr, const int* elem,
-                      const float* weight, int n_roi, float* out, cudaStream_t stream);
-
 // b (n_parts, n_nodes): the RHS of each part's elements for one nodal dA/dt, part[e] being in
 // [0, n_parts).
 inline constexpr int kMaxRhsParts = 12;
@@ -145,6 +140,11 @@ void launch_region_stats(const Pack<const float>& fields, int k, int n, const in
 void launch_accumulate_moments(const Pack<const float>& fields, int k, const int* index,
                                int count, float* mean, float* squares, int n,
                                cudaStream_t stream);
+
+// out (k, n_roi): each field's weighted mean over ROI r, whose elements and weights are
+// [roi_ptr[r], roi_ptr[r + 1]) of elem and weight.
+void launch_roi_means(const Pack<const float>& fields, int k, const int* roi_ptr, const int* elem,
+                      const float* weight, int n_roi, float* out, cudaStream_t stream);
 
 // y (m, k) = q^T b for q (n, m), b (n, k), all fp32, k <= kMaxStageBlock and each column's
 // arithmetic independent of k. partials (tiles, m, k) is scratch: the rows are summed in `tiles`
