@@ -217,7 +217,8 @@ int checked_count(const PosedCasing& c) {
 // Contacts no translation clears leave a t that does not.
 std::array<double, 3> shortest_push(const CasingContact* contacts, int n, double clearance) {
     constexpr int kMaxSteps = 2000;
-    constexpr double kDone = 1e-6;
+    // In mm: a tenth of the tolerance the push is certified to.
+    constexpr double kDone = 1e-4;
     std::array<double, 3> t{};
     std::vector<double> pull(n);
     for (int step = 0; step < kMaxSteps; ++step) {
