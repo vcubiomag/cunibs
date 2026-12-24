@@ -30,7 +30,7 @@ def test_a_ccd_coil_saves_to_a_file_that_loads_back(tmp_path):
     assert c.casing_m is None
     # The header is A/us; the field is A/s. The raw string survives in metadata.
     assert c.didt_max == 100.0e6
-    assert c.metadata is not None and c.metadata["dIdtmax"] == "100.0"
+    assert c.metadata["dIdtmax"] == "100.0"
     np.testing.assert_allclose(c.positions_m, [[0.0, 0.0, 0.0], [0.01, 0.0, 0.0]])
     np.testing.assert_allclose(c.moments, [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]])
     assert c.positions_m.shape == (2, 3) and c.moments.shape == (2, 3)
@@ -39,7 +39,7 @@ def test_a_ccd_coil_saves_to_a_file_that_loads_back(tmp_path):
 def test_bundled_didt_max_is_in_a_per_s():
     """dIdtmax is stored in A/us and exposed in A/s, so didt=coil.didt_max is a real pulse."""
     c = Coil.load("MagStim_D70")
-    assert c.metadata is not None and c.metadata["dIdtmax"] == "114.73"
+    assert c.metadata["dIdtmax"] == "114.73"
     assert c.didt_max == pytest.approx(114.73e6)
 
 
@@ -78,7 +78,7 @@ def test_all_bundled_coils_load(path):
     assert c.name
     # A/s, not the A/us the header carries: every bundled coil rates >= 84 A/us.
     assert c.didt_max is None or c.didt_max > 1e7
-    assert c.metadata is not None and "coilname" in c.metadata
+    assert "coilname" in c.metadata
 
 
 def test_coil_is_frozen():
@@ -202,14 +202,15 @@ def test_coil_keeps_its_own_read_only_arrays():
     coil = Coil(positions, moments, casing_m=casing)
     positions += 1.0
     casing += 1.0
-    assert not coil.positions_m.any() and not coil.casing_m.any()
+    assert coil.casing_m is not None and not coil.casing_m.any()
+    assert not coil.positions_m.any()
     for array in (coil.positions_m, coil.moments, coil.casing_m):
         with pytest.raises(ValueError, match="read-only"):
             array[0] = 5.0
 
 
 def test_coil_takes_any_array_like_as_float64():
-    c = Coil([[0, 0, 0]], np.ones((1, 3), np.float32))
+    c = Coil([[0, 0, 0]], np.ones((1, 3), np.float32))  # ty:ignore[invalid-argument-type]
     assert c.positions_m.dtype == c.moments.dtype == np.float64
     assert c.n_dipoles == 1
 

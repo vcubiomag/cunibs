@@ -19,7 +19,7 @@ import h5py
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 MESH = "mesh"
 COIL = "coil"
@@ -28,7 +28,7 @@ CONDUCTIVITY_UQ_RESULT = "conductivity UQ result"
 
 
 @contextmanager
-def create(path: str | Path, kind: str, version: int) -> Iterator[h5py.File]:
+def create(path: str | Path, kind: str, version: int) -> Generator[h5py.File]:
     """A new file of ``kind`` at ``path``, replacing any there."""
     with h5py.File(Path(path), "w") as h5f:
         h5f.attrs["kind"] = kind
@@ -37,7 +37,7 @@ def create(path: str | Path, kind: str, version: int) -> Iterator[h5py.File]:
 
 
 @contextmanager
-def read(path: str | Path, kind: str, version: int) -> Iterator[h5py.File]:
+def read(path: str | Path, kind: str, version: int) -> Generator[h5py.File]:
     """The file of ``kind`` at ``path``, open for reading.
 
     A file of another kind or version raises ``ValueError``, and so does damage inside the file,

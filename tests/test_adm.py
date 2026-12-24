@@ -202,6 +202,7 @@ def test_target_direction_is_normalized():
 
     given = np.array([0.0, 0.0, -7.5])
     t = Target([0, 0, 0], given)
+    assert t.direction is not None
     np.testing.assert_allclose(t.direction, [0.0, 0.0, -1.0])
     assert not np.shares_memory(t.direction, given)
 

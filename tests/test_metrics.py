@@ -93,7 +93,7 @@ def test_device_summary_rejects_a_field_of_the_wrong_length(cp, length):
 @pytest.mark.gpu
 def test_a_region_the_mesh_does_not_hold_has_no_summary(cp):
     device = [cp.asarray(a) for a in (VOLS, BARY, TAGS)]
-    region = metrics.region_slice(*device, "csf")
+    region = metrics.region_slice(*device, region="csf")
     assert region.empty
     with pytest.raises(ValueError, match="holds no elements"):
         region.summarize([cp.asarray(MAGNE)])

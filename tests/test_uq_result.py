@@ -25,7 +25,9 @@ def _result(sigma, outputs=None, config=None, gray_matter=True) -> ConductivityU
     tags = np.array([2, 2, 2, 3, 3, 3], dtype=np.int32)
     vols = np.full(m, 0.5)
     bary = rng.standard_normal((m, 3))
-    summary = {"gray_matter": metrics.compute_metrics(mean, vols, bary, tags)}
+    summary: dict[metrics.Region, metrics.FieldMetrics] = {
+        "gray_matter": metrics.compute_metrics(mean, vols, bary, tags)
+    }
     samples = {
         "p99.9": rng.random(n) + 1.0,
         "focality": rng.random(n) + 1.0,

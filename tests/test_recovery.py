@@ -132,9 +132,14 @@ def test_tier2_rejects_a_mode_name(refined_cube_mesh):
     from cunibs.fem import build_context, solve_placements_block
 
     ctx = build_context(refined_cube_mesh)
+    dipole = [[0.0, 0.0, 0.5]], [[0.0, 0.0, 1.0]]
     with pytest.raises(TypeError, match="ensure_recovery"):
         solve_placements_block(
-            ctx, [[0.0, 0.0, 0.5]], [[0.0, 0.0, 1.0]], np.eye(4)[None], 1e6, recovery="harmonic"
+            ctx,
+            *dipole,
+            np.eye(4)[None],
+            1e6,
+            recovery="harmonic",  # ty:ignore[invalid-argument-type]
         )
 
 
@@ -328,12 +333,14 @@ def _check_averaged_slots(cp, boundary_faces, ctx, mode):
     from cunibs.fem import ensure_recovery
 
     op = ensure_recovery(ctx, mode)
+    slot_node, slot_tag = _slots_on_host(cp, op)
     # ctx.mesh, not the fixture: build_context renumbers, and that ordering is what op indexes.
     expected = _boundary_slots(
         boundary_faces,
         ctx.mesh.tet_nodes,
         ctx.mesh.tet_tags,
-        *_slots_on_host(cp, op),
+        slot_node,
+        slot_tag,
         ctx.n_nodes,
     )
     assert expected.any() and not expected.all()
@@ -369,14 +376,15 @@ def test_spr_matches_a_numpy_transcription_of_simnibs(
     dadt = np.random.default_rng(11).normal(size=(ctx.n_nodes, 3)).astype(np.float32)
 
     got, _ = _evaluate(cp, ctx, op, dadt=dadt)
-    slots = _slots_on_host(cp, op)
+    slot_node, slot_tag = _slots_on_host(cp, op)
     expected = _numpy_spr(
         ctx.mesh.nodes_mm,
         tets,
         tags,
         -dadt[tets].mean(axis=1, dtype=np.float64),
-        *slots,
-        _boundary_slots(boundary_faces, tets, tags, *slots, ctx.n_nodes),
+        slot_node,
+        slot_tag,
+        _boundary_slots(boundary_faces, tets, tags, slot_node, slot_tag, ctx.n_nodes),
     )
     np.testing.assert_allclose(got, expected, atol=2e-5, rtol=2e-5)
 

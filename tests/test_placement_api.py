@@ -349,7 +349,7 @@ def test_reference_head_places_at_its_cap(reference_mesh_path):
             pose = subject.place(coil, Placement("C3", 45.0))
             handle = pose.rotation[:, 1]
             assert handle[0] < 0.0 and handle[1] < 0.0
-            assert pose.clearance_mm >= 4.0 - 1e-3
+            assert pose.clearance_mm is not None and pose.clearance_mm >= 4.0 - 1e-3
             assert subject.clearance(coil, pose) == pytest.approx(pose.clearance_mm, abs=1e-5)
 
 
@@ -397,4 +397,6 @@ def test_target_rejects_a_coil_whose_dipoles_lie_on_its_axis(cube_subject):
     from cunibs import Coil
 
     with pytest.raises(ValueError, match="on its axis"):
-        cube_subject.target(Coil(np.zeros((1, 3)), [[0.0, 0.0, 1.0]]), [50.0, 50.0, 80.0])
+        cube_subject.target(
+            Coil(np.zeros((1, 3)), np.array([[0.0, 0.0, 1.0]])), [50.0, 50.0, 80.0]
+        )

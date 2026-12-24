@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, NoReturn
 import cupy as cp
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Generator
 
     import cupyx.scipy.sparse as csp
 
@@ -25,7 +25,7 @@ class Arena:
         self._caller = caller
 
     @contextmanager
-    def resident(self) -> Iterator[None]:
+    def resident(self) -> Generator[None]:
         """Allocate what the build keeps directly from the caller's allocator."""
         with cp.cuda.using_allocator(self._caller):
             yield
@@ -106,7 +106,7 @@ def _stream_ordered(size: int) -> cp.cuda.MemoryPointer:
 
 
 @contextmanager
-def library_memory_errors() -> Iterator[None]:
+def library_memory_errors() -> Generator[None]:
     """Report cuBLAS or cuSOLVER running out of device memory as the MemoryError it is.
 
     Each creates a handle on a thread's first use, whose allocations can fail on a nearly full
@@ -147,7 +147,7 @@ class WidestFit:
 
 
 @contextmanager
-def build_arena() -> Iterator[Arena]:
+def build_arena() -> Generator[Arena]:
     """Run a build of long-lived device state with its temporaries outside the caller's pool.
 
     CuPy's pool serves a request by splitting the smallest free chunk that fits, and

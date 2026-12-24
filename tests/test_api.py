@@ -107,7 +107,7 @@ def test_placement_accepts_any_shape_holding_three_values():
 
 def test_placement_is_frozen_and_float64():
     p = Placement((1, 2, 3), 45)
-    assert p.center.dtype == np.float64
+    assert isinstance(p.center, np.ndarray) and p.center.dtype == np.float64
     assert p.center.flags.c_contiguous
     assert p.handle_deg == 45.0 and isinstance(p.handle_deg, float)
     assert p.clearance_mm == 4.0 and p.max_tilt_deg == 20.0
@@ -295,6 +295,7 @@ def test_placements_compare_and_hash_by_value():
 
 def test_placement_arrays_cannot_drift_from_its_hash():
     a = Placement([1.0, 2.0, 3.0], 45.0)
+    assert isinstance(a.center, np.ndarray)
     with pytest.raises(ValueError, match="read-only"):
         a.center[0] = 5.0
 

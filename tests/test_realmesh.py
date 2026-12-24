@@ -271,7 +271,7 @@ def test_free_cycles_return_their_device_memory(
         subj.simulate(d70_coil, patch_placement, 1e6)
         during = device_memory()
         subj.free()
-        if hold:
+        if held is not None:
             assert held.vols.size > 0
         del held, subj
         return during, device_memory()

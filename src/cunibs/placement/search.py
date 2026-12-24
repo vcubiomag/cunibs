@@ -183,7 +183,7 @@ def evolve(
     runs["cov"] = runs["factor"] = np.eye(5)
     runs["best_f"] = -np.inf
     runs["sigma"] = sigma_mm
-    state = cp.asarray(runs.view(np.int32).reshape(len(runs), -1))
+    state = cp.asarray(np.frombuffer(runs, dtype=np.int32).reshape(len(runs), -1))
     # Generations run in rounds without a host round trip. Between rounds the host samples the
     # field for the runs that wait at unsampled nodes, as all do at first.
     n_gen = 1

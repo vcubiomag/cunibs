@@ -42,7 +42,7 @@ class Coil:
     moments: npt.NDArray[np.float64]
     name: str = ""
     didt_max: float | None = None
-    metadata: dict[str, str | int | float] | None = None
+    metadata: dict[str, str | int | float] = field(default_factory=dict)
     casing_m: npt.NDArray[np.float64] | None = None
     # Outside the constructor, so a coil made by dataclasses.replace does not inherit it.
     _equivalent: npt.NDArray[np.float64] | None = field(default=None, init=False, repr=False)
@@ -147,7 +147,7 @@ class Coil:
         tree = {
             "name": self.name,
             "didt_max": self.didt_max,
-            "metadata": self.metadata or {},
+            "metadata": self.metadata,
             "dipoles": np.hstack([self.positions_m, self.moments]),
             "casing_m": self.casing_m,
             "equivalent": self._equivalent,

@@ -109,19 +109,16 @@ def _environment() -> dict[str, str]:
     }
 
 
-def _one_or_many[T](
-    value: T | Iterable[T], method: str, *kinds: type[T]
-) -> tuple[list[T], bool]:
-    """``value`` as a list of ``kinds``, and whether it was a single one."""
-    single = isinstance(value, kinds)
-    items = list(value) if isinstance(value, Iterable) and not single else [value]
-    for item in items:
+def _checked[T](items: Iterable[T], method: str, *kinds: type[T]) -> list[T]:
+    """``items`` as a list, each of one of ``kinds``."""
+    checked = list(items) if isinstance(items, Iterable) else [items]
+    for item in checked:
         if not isinstance(item, kinds):
             names = ", a ".join(kind.__name__ for kind in kinds)
             raise TypeError(
                 f"{method}() takes a {names} or a sequence of them, got {type(item).__name__}."
             )
-    return items, single
+    return checked
 
 
 def _landmarks(
@@ -220,7 +217,8 @@ class Subject:
         ``tilt_deg`` from the site's scalp normal. :meth:`simulate` places a :class:`Placement`
         the same way.
         """
-        sites, single = _one_or_many(site, "place", Placement)
+        single = isinstance(site, Placement)
+        sites = _checked([site] if single else site, "place", Placement)
         poses = self._place(coil, sites)
         return poses[0] if single else poses
 
@@ -247,7 +245,8 @@ class Subject:
         Use it to bring a pose from elsewhere, such as a neuronavigation recording, into
         contact. The result carries its exact clearance.
         """
-        poses, single = _one_or_many(pose, "seat", CoilPose)
+        single = isinstance(pose, CoilPose)
+        poses = _checked([pose] if single else pose, "seat", CoilPose)
         out = seat_poses(self.context, coil, poses, clearance_mm) if poses else []
         return out[0] if single else out
 
@@ -265,7 +264,8 @@ class Subject:
         the head, or the pose's z axis points out of the head instead of into it. A coil without
         a casing is measured at its dipoles.
         """
-        poses, single = _one_or_many(pose, "clearance", CoilPose)
+        single = isinstance(pose, CoilPose)
+        poses = _checked([pose] if single else pose, "clearance", CoilPose)
         if not poses:
             return np.zeros(0)
         out = pose_clearances(self.context, coil, np.stack([p.matrix for p in poses]))
@@ -711,7 +711,7 @@ class Subject:
         # The loop lives in a separate generator so this stays a plain function: a `yield`
         # here would defer the checks below to the caller's first next(), surfacing the
         # error at the consumption site instead of where the bad argument was passed.
-        sites, _ = _one_or_many(placements, "iter_simulate", Placement, CoilPose)
+        sites = _checked(placements, "iter_simulate", Placement, CoilPose)
         recovery = validate_recovery(recovery)
         check_didt(didt)
         if nodal and recovery == "raw":
@@ -775,7 +775,7 @@ class Subject:
         moments: bool,
         sobol_maps: bool,
         record_rois: Mapping[str, ResolvedTarget],
-        percentiles: tuple[float, ...],
+        percentiles: Sequence[float],
         recovery: Recovery,
     ) -> Iterator[ConductivityUQResult]:
         """One Monte Carlo per placement, whose draws solve in blocks as wide as the device has
@@ -852,9 +852,7 @@ class Subject:
         # The loop lives in a separate generator so this stays a plain function: a `yield`
         # here would defer the check below to the caller's first next(), surfacing the error
         # at the consumption site instead of where the bad argument was passed.
-        sites, _ = _one_or_many(
-            placements, "iter_simulate_conductivity_uq", Placement, CoilPose
-        )
+        sites = _checked(placements, "iter_simulate_conductivity_uq", Placement, CoilPose)
         if conductivity is None:
             conductivity = ConductivityUQConfig()
         if not isinstance(conductivity, ConductivityUQConfig | ConductivityDraws):

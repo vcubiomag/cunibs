@@ -70,6 +70,7 @@ sdist.exclude = [".github", "benchmarks", "docs", "uv.lock"]
 dev = [
     "pytest>=9.1.1",
     "ruff>=0.16.0",
+    "ty>=1.5.0",
 ]
 
 [tool.pytest.ini_options]
@@ -98,6 +99,10 @@ conflicts = [
         { extra = "cu13-local" },
     ],
 ]
+
+[tool.ty.analysis]
+# Compiled, without stubs, or, for SimNIBS and its SciPy, installed in another environment.
+allowed-unresolved-imports = ["cuda.core.**", "cupy.cuda.**", "simnibs.**", "scipy.**"]
 
 [tool.ruff]
 line-length = 96

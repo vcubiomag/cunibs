@@ -62,26 +62,26 @@ def _make_uq_result(config=None) -> ConductivityUQResult:
 def _make_result(**overrides) -> FieldResult:
     rng = np.random.default_rng(2)
     magnE, elements = rng.random(6) + 0.5, _elements()
-    kwargs = {
-        "placement": Placement([1, 2, 3], 45.0),
-        "pose": CoilPose(np.eye(4)),
-        "coil_name": "synthetic",
-        "didt": 1.5e6,
-        "recovery": "raw",
-        "summaries": _summary(magnE, elements),
-        "arrays": {
+    result = FieldResult(
+        placement=Placement([1, 2, 3], 45.0),
+        pose=CoilPose(np.eye(4)),
+        coil_name="synthetic",
+        didt=1.5e6,
+        recovery="raw",
+        summaries=_summary(magnE, elements),
+        arrays={
             **elements,
             "magnE": magnE,
             "E": rng.standard_normal((6, 3)),
             "v": rng.standard_normal(4),
         },
-        "provenance": {"software": "cuNIBS", "mesh_n_nodes": 4, "solver_tolerance": 1e-5},
-        "iterations": 9,
-        "relative_residual": 4e-6,
-        "n_nodes": 4,
-        "roi_means": {"m1": 0.5},
-    }
-    return FieldResult(**{**kwargs, **overrides})
+        provenance={"software": "cuNIBS", "mesh_n_nodes": 4, "solver_tolerance": 1e-5},
+        iterations=9,
+        relative_residual=4e-6,
+        n_nodes=4,
+        roi_means={"m1": 0.5},
+    )
+    return dataclasses.replace(result, **overrides)
 
 
 def _assert_same(got, want, name="result"):

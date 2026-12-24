@@ -318,8 +318,9 @@ def test_a_search_returns_a_certified_pose_and_repeats(reference_mesh_path):
         proj, inward = project_to_scalp(subject, subject.electrodes["C3"])
         roi = subject.roi(proj[0] + 20.0 * inward[0], radius_mm=10.0)
         found = subject.target(coil, roi)
-        assert found.pose.clearance_mm >= DEFAULT_CLEARANCE_MM - 1e-3
-        assert found.pose.tilt_deg <= DEFAULT_MAX_TILT_DEG + 1e-6
+        clearance, tilt = found.pose.clearance_mm, found.pose.tilt_deg
+        assert clearance is not None and clearance >= DEFAULT_CLEARANCE_MM - 1e-3
+        assert tilt is not None and tilt <= DEFAULT_MAX_TILT_DEG + 1e-6
         assert found.objective == pytest.approx(float(np.linalg.norm(found.E)))
         # The surrogate stands within a fraction of a percent of the exact functional.
         assert found.surrogate == pytest.approx(found.objective, rel=5e-3)

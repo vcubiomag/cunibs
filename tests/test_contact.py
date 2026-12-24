@@ -76,13 +76,9 @@ def test_press_frames_average_the_scalp_disc_and_ignore_their_batch(cp, sphere):
 def _shortest_push(n: np.ndarray, need: np.ndarray) -> np.ndarray:
     """The shortest translation with ``n @ t >= need``: at the optimum some of the rows hold with
     equality and pull it no way they should not, so trying every set of up to three finds it."""
-    best = np.zeros(3) if (need <= 0.0).all() else None
-    for k in (1, 2, 3):
-        for rows in itertools.combinations(range(len(n)), k):
-            t = np.linalg.pinv(n[list(rows)]) @ need[list(rows)]
-            if (n @ t >= need - 1e-9).all() and (best is None or t @ t < best @ best):
-                best = t
-    return best
+    tight = [list(rows) for k in range(4) for rows in itertools.combinations(range(len(n)), k)]
+    tried = [np.linalg.pinv(n[rows]) @ need[rows] for rows in tight]
+    return min((t for t in tried if (n @ t >= need - 1e-9).all()), key=np.linalg.norm)
 
 
 @pytest.mark.gpu
@@ -132,6 +128,7 @@ def test_a_flat_coil_on_a_flat_scalp_is_pushed_clear(cube_subject):
     # The coil's z axis points down at the cube's top face, its lowest face 10 um short of the
     # clearance.
     coil = Coil.load("MagStim_D70")
+    assert coil.casing_m is not None
     frame = np.diag([1.0, -1.0, -1.0, 1.0])
     lowest = float(coil.casing_m[:, :, 2].max()) * 1e3
     frame[:3, 3] = [50.0, 50.0, 100.0 + lowest + CLEARANCE_MM - 0.01]

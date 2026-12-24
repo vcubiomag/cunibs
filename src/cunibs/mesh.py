@@ -157,7 +157,7 @@ class HeadMesh:
             if len(corners) != len(tags):
                 raise ValueError(f"{len(corners)} {what} but {len(tags)} tags for them")
             # Viewed as unsigned, a negative index is a huge one.
-            if corners.size and corners.view(np.uint32).max() >= self.n_nodes:
+            if corners.size and corners.view(np.dtype(np.uint32)).max() >= self.n_nodes:
                 raise ValueError(f"{what} name a node outside the {self.n_nodes} in the mesh")
         known = np.isin(self.tet_tags, list(VOLUME_KEY_TO_LABEL))
         if not known.all():

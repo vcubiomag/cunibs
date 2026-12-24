@@ -49,8 +49,14 @@ def test_distribution_moments_are_the_closed_forms():
         (lambda: uq.Beta(0.1, math.inf), "0 < lo < hi"),
         (lambda: uq.Beta(0.1, 0.4, a=0.0), "shapes"),
         (lambda: uq.Prior({}), "at least one"),
-        (lambda: uq.Prior({"gray_matter": 0.2}), "uq.Beta or uq.Uniform"),
-        (lambda: uq.ConductivityUQConfig(n_samples=2.5), "n_samples"),
+        (
+            lambda: uq.Prior({"gray_matter": 0.2}),  # ty:ignore[invalid-argument-type]
+            "uq.Beta or uq.Uniform",
+        ),
+        (
+            lambda: uq.ConductivityUQConfig(n_samples=2.5),  # ty:ignore[invalid-argument-type]
+            "n_samples",
+        ),
         (
             lambda: uq.Prior({2: uq.Uniform(0.1, 0.2), "gray_matter": uq.Uniform(0.1, 0.2)}),
             "twice",
@@ -59,7 +65,12 @@ def test_distribution_moments_are_the_closed_forms():
         (lambda: uq.SATURNINO_2019.only("blood"), "does not hold"),
         (lambda: uq.ConductivityUQConfig(n_samples=0), "n_samples"),
         (lambda: uq.ConductivityUQConfig(seed=-1), "seed"),
-        (lambda: uq.ConductivityUQConfig({"gray_matter": uq.Uniform(0.1, 0.2)}), "uq.Prior"),
+        (
+            lambda: uq.ConductivityUQConfig(
+                {"gray_matter": uq.Uniform(0.1, 0.2)}  # ty:ignore[invalid-argument-type]
+            ),
+            "uq.Prior",
+        ),
     ],
 )
 def test_invalid_inputs_raise(make, match):
