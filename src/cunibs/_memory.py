@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, NoReturn, TypeVar
+from typing import TYPE_CHECKING, NoReturn
 
 import cupy as cp
-import cupyx.scipy.sparse as csp
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-A = TypeVar("A", cp.ndarray, csp.csr_matrix)
+    import cupyx.scipy.sparse as csp
 
 
 class Arena:
@@ -31,7 +30,7 @@ class Arena:
         with cp.cuda.using_allocator(self._caller):
             yield
 
-    def keep(self, a: A) -> A:
+    def keep[A: (cp.ndarray, csp.csr_matrix)](self, a: A) -> A:
         """A copy of ``a`` in the caller's allocator, for an array computed among temporaries."""
         with self.resident():
             return a.copy()
@@ -120,6 +119,31 @@ def library_memory_errors() -> Iterator[None]:
         if str(error) in _LIBRARY_OUT_OF_MEMORY:
             raise MemoryError(f"the device ran out of memory: {error}") from error
         raise
+
+
+class WidestFit:
+    """Runs a call's blocks as many columns wide as the device has memory for.
+
+    The width halves, for a block and those after it, whenever the device runs out. That moves no
+    result: a column's arithmetic is the same at any width and reads nothing a failed attempt left
+    behind.
+    """
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+
+    def run[T](self, block: Callable[[int], T]) -> T:
+        """``block(width)``, with its temporaries on the scratch pool."""
+        while True:
+            try:
+                with library_memory_errors(), cp.cuda.using_allocator(scratch_pool().malloc):
+                    return block(self.width)
+            except MemoryError:
+                if self.width == 1:
+                    raise
+            # Outside the handler, whose traceback keeps the failed attempt's arrays alive.
+            self.width //= 2
+            release_free_blocks()
 
 
 @contextmanager

@@ -5,11 +5,12 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterable
 from datetime import UTC, datetime
-from functools import cache
+from functools import cache, partial
 from importlib.metadata import version
+from operator import methodcaller
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import cupy as cp
 import h5py
@@ -19,17 +20,16 @@ import numpy.typing as npt
 from cunibs import metrics
 from cunibs._common import NO_ROIS, as_point, check_didt, shared_on_host
 from cunibs._memory import (
-    library_memory_errors,
+    WidestFit,
     release_free_blocks,
     release_scratch,
     scratch_pool,
     unpooled,
 )
 from cunibs._morton import spatial_order
-from cunibs.adm.target import Target, check_target, resolve_target
+from cunibs.adm.target import RoiSet, Target, resolve_target
 from cunibs.fem import (
     MAX_BLOCK,
-    PlacementResult,
     Recovery,
     RecoveryOperator,
     SolverContext,
@@ -109,43 +109,19 @@ def _environment() -> dict[str, str]:
     }
 
 
-def _roi_means(fields: Sequence[cp.ndarray], rois: metrics.RoiSet) -> list[dict[str, float]]:
-    """Each field's volume-weighted mean ``|E|`` per ROI, reduced on the device and copied back
-    together."""
-    if not rois.names:
-        return [{} for _ in fields]
-    means = cp.asnumpy(metrics.roi_means(fields, rois))
-    return [dict(zip(rois.names, row.tolist(), strict=True)) for row in means]
-
-
-def _one_or_many[T](value: T | Sequence[T], kind: type[T], method: str) -> tuple[list[T], bool]:
-    """``value`` as a list of ``kind``, and whether it was a single one."""
-    single = isinstance(value, kind)
-    items = [value] if single or not isinstance(value, Iterable) else list(value)
+def _one_or_many[T](
+    value: T | Iterable[T], method: str, *kinds: type[T]
+) -> tuple[list[T], bool]:
+    """``value`` as a list of ``kinds``, and whether it was a single one."""
+    single = isinstance(value, kinds)
+    items = list(value) if isinstance(value, Iterable) and not single else [value]
     for item in items:
-        if not isinstance(item, kind):
+        if not isinstance(item, kinds):
+            names = ", a ".join(kind.__name__ for kind in kinds)
             raise TypeError(
-                f"{method}() takes a {kind.__name__} or a sequence of them, got "
-                f"{type(item).__name__}."
+                f"{method}() takes a {names} or a sequence of them, got {type(item).__name__}."
             )
     return items, single
-
-
-def _sites(
-    placements: Sequence[Placement | CoilPose], method: str
-) -> list[Placement | CoilPose]:
-    if isinstance(placements, Placement | CoilPose):
-        raise TypeError(
-            f"{method}() takes a sequence of placements; wrap a single one in a list, or "
-            "use the matching simulate() method."
-        )
-    sites = list(placements)
-    for site in sites:
-        if not isinstance(site, Placement | CoilPose):
-            raise TypeError(
-                f"{method}() takes Placement and CoilPose items, got {type(site).__name__}."
-            )
-    return sites
 
 
 def _landmarks(
@@ -244,11 +220,13 @@ class Subject:
         ``tilt_deg`` from the site's scalp normal. :meth:`simulate` places a :class:`Placement`
         the same way.
         """
-        sites, single = _one_or_many(site, Placement, "place")
-        poses = self._place(coil, sites) if sites else []
+        sites, single = _one_or_many(site, "place", Placement)
+        poses = self._place(coil, sites)
         return poses[0] if single else poses
 
     def _place(self, coil: Coil, sites: Sequence[Placement]) -> list[CoilPose]:
+        if not sites:
+            return []
         return place_sites(self.context, coil, sites, self._electrodes, self._fiducials)
 
     @overload
@@ -269,7 +247,7 @@ class Subject:
         Use it to bring a pose from elsewhere, such as a neuronavigation recording, into
         contact. The result carries its exact clearance.
         """
-        poses, single = _one_or_many(pose, CoilPose, "seat")
+        poses, single = _one_or_many(pose, "seat", CoilPose)
         out = seat_poses(self.context, coil, poses, clearance_mm) if poses else []
         return out[0] if single else out
 
@@ -287,7 +265,7 @@ class Subject:
         the head, or the pose's z axis points out of the head instead of into it. A coil without
         a casing is measured at its dipoles.
         """
-        poses, single = _one_or_many(pose, CoilPose, "clearance")
+        poses, single = _one_or_many(pose, "clearance", CoilPose)
         if not poses:
             return np.zeros(0)
         out = pose_clearances(self.context, coil, np.stack([p.matrix for p in poses]))
@@ -340,13 +318,8 @@ class Subject:
         Callers run it on their own allocator, not the scratch pool: placement caches a coil's
         contact points and the scalp's bins on the device, which the scratch pool must not hold
         past a call."""
-        out: list[CoilPose | None] = [s if isinstance(s, CoilPose) else None for s in sites]
-        at = [i for i, s in enumerate(sites) if isinstance(s, Placement)]
-        if at:
-            placed = self._place(coil, [cast("Placement", sites[i]) for i in at])
-            for i, pose in zip(at, placed, strict=True):
-                out[i] = pose
-        poses = cast("list[CoilPose]", out)
+        placed = iter(self._place(coil, [s for s in sites if isinstance(s, Placement)]))
+        poses = [s if isinstance(s, CoilPose) else next(placed) for s in sites]
         warn_if_intersecting(self.context, coil, poses)
         return poses
 
@@ -486,10 +459,8 @@ class Subject:
         self, conductivity: ConductivityUQConfig | ConductivityDraws
     ) -> ConductivityDraws:
         """The draws a UQ run solves on this mesh, from a config or as supplied."""
-        with self._lock:
-            ctx = self.context
-            with cp.cuda.using_allocator(scratch_pool().malloc):
-                mesh_tags = cp.asnumpy(cp.unique(ctx.tet_tags)).tolist()
+        with cp.cuda.using_allocator(scratch_pool().malloc):
+            mesh_tags = cp.asnumpy(cp.unique(self.context.tet_tags)).tolist()
         if isinstance(conductivity, ConductivityUQConfig):
             return conductivity.draw(mesh_tags)
         return conductivity.on_mesh(mesh_tags)
@@ -533,34 +504,27 @@ class Subject:
         return provenance
 
     def _recovery_operator(
-        self, recovery: Recovery, tissues: Collection[int] | None = None
+        self, recovery: Recovery, record_rois: Mapping[str, ResolvedTarget], *, whole: bool
     ) -> RecoveryOperator | None:
-        """Build (and cache on the context) the patch weights for ``recovery``.
+        """``recovery``'s operator for a call that reads its field in the ``whole`` mesh, or only
+        in its summary region and ``record_rois``, which spares it the rest of the head.
 
-        Held here rather than reached from inside a solve so the build is serialised against
-        other threads sharing this subject, and so it is built as cached state, since the
-        operator outlives the chunk that first asked for it. ``tissues`` is what the call reads;
-        see :meth:`_needed_tissues`.
+        Built here rather than inside a solve so that the build is serialised against other
+        threads sharing this subject, and so that it is built as cached state, since the operator
+        outlives the call that first asked for it.
         """
-        # A call reading no tissue has no field to recover.
-        if recovery == "raw" or (tissues is not None and not tissues):
+        if recovery == "raw":
             return None
-        with self._lock:
-            ctx = self.context
-            return self._build(lambda: ensure_recovery(ctx, recovery, tissues))
-
-    def _needed_tissues(
-        self, full_volume: bool, record_rois: Mapping[str, ResolvedTarget]
-    ) -> frozenset[int] | None:
-        """The tissues a call reads the recovered field on, or ``None`` for all of them.
-
-        A call that keeps no full-volume array reads only its summary region and its ROIs, so the
-        recovery can skip the rest of the head.
-        """
         ctx = self.context
-        for target in record_rois.values():
-            check_target(target, int(ctx.tet_tags.shape[0]))
-        return None if full_volume else ctx.tissues_read(record_rois.values())
+        tissues = None
+        if not whole:
+            with cp.cuda.using_allocator(scratch_pool().malloc):
+                tissues = ctx.tissues_read(record_rois.values())
+            if not tissues:
+                # A call that reads no element has no field to recover.
+                return None
+        with self._lock:
+            return self._build(lambda: ensure_recovery(ctx, recovery, tissues))
 
     def _iter_reduced(
         self,
@@ -569,13 +533,13 @@ class Subject:
         didt: float,
         keep: Collection[_FieldArray],
         recovery: Recovery,
-        record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
+        record_rois: Mapping[str, ResolvedTarget],
     ) -> Iterator[FieldResult]:
-        """Solve ``sites`` in chunks, reducing inside a scratch pool and yielding outside it.
+        """Solve ``sites`` in blocks, each of which reads the matrix and the hierarchy once.
 
-        The reduction runs under the scratch allocator, whose blocks every chunk and
-        every later call reuse, but the yield happens after the allocator is popped: control
-        passes to caller code between chunks, and its allocations must not land in our pool.
+        A block runs on the scratch pool, whose memory every later one reuses, and its results are
+        yielded off it: control passes to caller code between blocks, whose allocations must not
+        land in our pool.
         """
         if not sites:
             return
@@ -584,55 +548,36 @@ class Subject:
         # raises and an intersecting pose warns before the first solve.
         poses = self._poses(coil, sites)
         transforms = np.stack([p.matrix for p in poses])
-        temp_pool = scratch_pool()
-        with cp.cuda.using_allocator(temp_pool.malloc):
-            dip_pos_m = cp.asarray(coil.positions_m)
-            dip_moment = cp.asarray(coil.moments)
-            tissues = self._needed_tissues(any(name != "v" for name in keep), record_rois)
-            rois = metrics.pack_rois(record_rois)
-        op = self._recovery_operator(recovery, tissues)
+        with cp.cuda.using_allocator(scratch_pool().malloc):
+            rois = RoiSet(record_rois, int(ctx.tet_nodes.shape[0]))
+            dipoles = cp.asarray(coil.positions_m), cp.asarray(coil.moments)
+        op = self._recovery_operator(recovery, record_rois, whole=any(k != "v" for k in keep))
         provenance = self._provenance(coil)
-        # The arrays every result shares. A nodal field needs the elements too, to find a region's
-        # nodes, and their connectivity where the recovery's slots are plain nodes.
+        gray_matter = ctx.gray_matter
+        # The arrays every result shares. A region's nodes are found through its elements.
         shared: dict[str, npt.NDArray[Any]] = {}
-        nodal = "E_slots" in keep
-        if nodal or "magnE" in keep:
+        if "magnE" in keep or "E_slots" in keep:
             shared |= ctx.host_elements
-        if nodal and op is not None:
+        if "E_slots" in keep and op is not None:
             shared |= op.host_slots
-            if op.slot_tag is None:
-                shared["tet_nodes"] = ctx.mesh.tet_nodes
 
-        def reduce(
-            chunk: Sequence[Placement | CoilPose],
-            chunk_poses: Sequence[CoilPose],
-            outs: Sequence[PlacementResult],
-            copier: AsyncCopier | None,
-            held: list[object],
-        ) -> list[FieldResult]:
-            """Turn one solved chunk into results, summarising on the device.
-
-            Runs inside the scratch pool, so nothing it returns may be device-backed.
-
-            With a ``copier`` the retained arrays are queued behind the chunk's GPU work rather
-            than copied now, and are complete only once ``copier.fence()`` passes. ``held`` must
-            keep what they touch alive until then.
-            """
-            if copier is None:
-                to_host = cp.asnumpy
-            else:
-                produced = cp.cuda.Event(disable_timing=True)
-                produced.record()
-
-                def to_host(a: cp.ndarray) -> npt.NDArray[Any]:
-                    return copier.copy(a, produced, held)
-
+        def solve(start: int, width: int) -> list[FieldResult]:
+            """The block from ``start``, with the arrays to keep still on the device."""
+            at = slice(start, start + width)
+            outs = solve_placements_block(
+                ctx,
+                *dipoles,
+                transforms[at],
+                didt,
+                recovery=op,
+                vectors="E" in keep,
+                potential="v" in keep,
+            )
             fields = [out["magnE"] for out in outs]
-            gray_matter = ctx.gray_matter
-            if gray_matter.empty:
-                summaries = [{} for _ in fields]
-            else:
+            summaries = [{} for _ in fields]
+            if not gray_matter.empty:
                 summaries = [{gray_matter.region: m} for m in gray_matter.summarize(fields)]
+            means = cp.asnumpy(rois.means(fields)).tolist()
             return [
                 FieldResult(
                     placement=site,
@@ -641,78 +586,45 @@ class Subject:
                     didt=didt,
                     recovery=recovery,
                     summaries=summary,
-                    arrays={**shared, **{name: to_host(out[name]) for name in keep}},
+                    arrays={**shared, **{name: out[name] for name in keep}},
                     provenance=dict(provenance),
                     iterations=out["iterations"],
                     relative_residual=out["relative_residual"],
                     n_nodes=ctx.n_nodes,
-                    roi_means=means,
+                    roi_means=dict(zip(rois.names, row, strict=True)),
                 )
-                for site, pose, out, summary, means in zip(
-                    chunk, chunk_poses, outs, summaries, _roi_means(fields, rois), strict=True
+                for site, pose, out, summary, row in zip(
+                    sites[at], poses[at], outs, summaries, means, strict=True
                 )
             ]
 
-        # Placements share the stiffness matrix, so a chunk solves as one lockstep block CG that
-        # reads the matrix and hierarchy once for all of it. A chunk starts as wide as the block
-        # kernels go and halves when the device runs out of memory for it, which never moves a
-        # result: every placement's arithmetic is the same at any width.
-        width = MAX_BLOCK
-        # With arrays to keep and more than one chunk, a chunk's copies to the host run while the
-        # next chunk computes, so its results are yielded one chunk late. The pending chunk's
-        # device outputs are held until its copies land.
-        copier = self._async_copier() if keep and len(sites) > width else None
-        pending: tuple[list[FieldResult], list[cp.cuda.Event], list[object]] | None = None
+        def replace(block: list[FieldResult], move: Callable[[Any], Any]) -> None:
+            for result in block:
+                for name in keep:
+                    result.arrays[name] = move(result.arrays[name])
+
+        blocks = WidestFit(MAX_BLOCK)
+        # With arrays to keep and more than one block, a block's copies to the host run while the
+        # next one computes, so its results are yielded one block late.
+        copier = self._async_copier() if keep and len(sites) > MAX_BLOCK else None
+        land = methodcaller("wait")
+        late: list[FieldResult] = []
         start = 0
         try:
             while start < len(sites):
-                chunk = sites[start : start + width]
-                chunk_poses = poses[start : start + width]
-                held: list[object] = []
-                batch = None
-                try:
-                    with library_memory_errors(), cp.cuda.using_allocator(temp_pool.malloc):
-                        outs = solve_placements_block(
-                            ctx,
-                            dip_pos_m,
-                            dip_moment,
-                            transforms[start : start + len(chunk)],
-                            didt,
-                            recovery=op,
-                            vectors="E" in keep,
-                            potential="v" in keep,
-                        )
-                        batch = reduce(chunk, chunk_poses, outs, copier, held)
-                        del outs
-                except MemoryError:
-                    if width == 1:
-                        raise
-                if batch is None:
-                    # Outside the handler, whose traceback keeps the failed chunk's arrays alive.
-                    outs = None
-                    width //= 2
-                    if copier is not None:
-                        copier.drain()
-                    held.clear()
-                    release_free_blocks()
-                    continue
-                start += len(chunk)
+                block = blocks.run(partial(solve, start))
+                start += len(block)
                 if copier is None:
-                    yield from batch
-                    continue
-                if pending is not None:
-                    results = pending[0]
-                    copier.settle(pending[1])
-                    # Before the results go to the caller, who may hold up the next chunk.
-                    pending = None
-                    yield from results
-                    del results
-                pending = (batch, copier.fence(), held)
-            if pending is not None and copier is not None:
-                results = pending[0]
-                copier.settle(pending[1])
-                pending = None
-                yield from results
+                    replace(block, cp.asnumpy)
+                else:
+                    replace(block, copier.copy)
+                    block, late = late, block
+                    replace(block, land)
+                yield from block
+                # Neither the caller nor the next block needs them here.
+                del block
+            replace(late, land)
+            yield from late
         finally:
             # An abandoned sweep still has copies writing into its arrays.
             if copier is not None:
@@ -793,7 +705,7 @@ class Subject:
         # The loop lives in a separate generator so this stays a plain function: a `yield`
         # here would defer the checks below to the caller's first next(), surfacing the
         # error at the consumption site instead of where the bad argument was passed.
-        sites = _sites(placements, "iter_simulate")
+        sites, _ = _one_or_many(placements, "iter_simulate", Placement, CoilPose)
         recovery = validate_recovery(recovery)
         check_didt(didt)
         if nodal and recovery == "raw":
@@ -860,59 +772,37 @@ class Subject:
         percentiles: tuple[float, ...],
         recovery: Recovery,
     ) -> Iterator[ConductivityUQResult]:
-        """One Monte Carlo per placement, reduced inside a scratch pool and yielded outside.
-
-        The chunk is a single placement, whose draws are the block solve's columns; the pool
-        scoping is otherwise identical.
-        """
+        """One Monte Carlo per placement, whose draws solve in blocks as wide as the device has
+        memory for."""
         if not sites:
             return
         draws = self._conductivity_draws(conductivity)
         pre = self._conductivity_uq_precompute(draws.tags)
-        temp_pool = scratch_pool()
-        with cp.cuda.using_allocator(temp_pool.malloc):
-            tissues = self._needed_tissues(moments or sobol_maps, record_rois)
-        op = self._recovery_operator(recovery, tissues)
+        op = self._recovery_operator(recovery, record_rois, whole=moments or sobol_maps)
         provenance = self._provenance(coil, seeded=False)
 
-        def reduce(
+        def solve(
             site: Placement | CoilPose, pose: CoilPose, width: int
         ) -> ConductivityUQResult:
-            with library_memory_errors(), cp.cuda.using_allocator(temp_pool.malloc):
-                return run_conductivity_uq(
-                    pre,
-                    coil,
-                    site,
-                    draws,
-                    pose=pose,
-                    didt=didt,
-                    record_rois=record_rois,
-                    percentiles=percentiles,
-                    recovery=op,
-                    width=width,
-                    moments=moments,
-                    sobol_maps=sobol_maps,
-                    provenance=provenance,
-                )
+            return run_conductivity_uq(
+                pre,
+                coil,
+                site,
+                draws,
+                pose=pose,
+                didt=didt,
+                record_rois=record_rois,
+                percentiles=percentiles,
+                recovery=op,
+                width=width,
+                moments=moments,
+                sobol_maps=sobol_maps,
+                provenance=provenance,
+            )
 
-        # Draws solve as wide as the block kernels go, and the width halves when the device runs
-        # out of memory for it. A draw's arithmetic is the same at any width and does not depend on
-        # anything a failed attempt left behind, so the rerun gives the same result.
-        width = MAX_BLOCK
-        poses = self._poses(coil, sites)
-        for site, pose in zip(sites, poses, strict=True):
-            reduced = None
-            while reduced is None:
-                try:
-                    reduced = reduce(site, pose, width)
-                except MemoryError:
-                    if width == 1:
-                        raise
-                if reduced is None:
-                    # Outside the handler, whose traceback keeps the failed attempt's arrays alive.
-                    width //= 2
-                    release_free_blocks()
-            yield reduced
+        blocks = WidestFit(MAX_BLOCK)
+        for site, pose in zip(sites, self._poses(coil, sites), strict=True):
+            yield blocks.run(partial(solve, site, pose))
 
     def iter_simulate_conductivity_uq(
         self,
@@ -956,7 +846,9 @@ class Subject:
         # The loop lives in a separate generator so this stays a plain function: a `yield`
         # here would defer the check below to the caller's first next(), surfacing the error
         # at the consumption site instead of where the bad argument was passed.
-        sites = _sites(placements, "iter_simulate_conductivity_uq")
+        sites, _ = _one_or_many(
+            placements, "iter_simulate_conductivity_uq", Placement, CoilPose
+        )
         if conductivity is None:
             conductivity = ConductivityUQConfig()
         if not isinstance(conductivity, ConductivityUQConfig | ConductivityDraws):

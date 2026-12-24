@@ -13,6 +13,31 @@ _SLOT_BYTES = 64 << 20
 _SLOTS = 2
 
 
+class HostCopy:
+    """A device array on its way to the host.
+
+    Whoever queued it holds it until it has landed, since it keeps both ends of the copy alive.
+    Were the copier to hold them, one thread could release another's device arrays, and on a
+    free-threaded build those stay allocated until their creating thread next wakes.
+    """
+
+    def __init__(self, src: cp.ndarray, dst: np.ndarray, landed: list[cp.cuda.Event]) -> None:
+        self._src = src
+        self._dst = dst
+        self._landed = landed
+
+    def wait(self) -> np.ndarray:
+        """The host array, complete."""
+        for event in self._landed:
+            event.synchronize()
+        return self._dst
+
+
+def _mark(stream: cp.cuda.Stream) -> cp.cuda.Event:
+    """An event passed once ``stream`` has run what it was given so far."""
+    return stream.record(cp.cuda.Event(disable_timing=True))
+
+
 class AsyncCopier:
     """Copies device arrays into new host arrays through a pinned ring, off the calling thread.
 
@@ -20,11 +45,6 @@ class AsyncCopier:
     transfer runs on the copy engine and the slot drains into the host array on the CUDA driver's
     callback thread. Each slot has its own stream, so its next transfer waits in stream order for
     its last drain.
-
-    Each caller keeps what its copies touch alive until its :meth:`settle` or :meth:`drain`, in the
-    list it passes :meth:`copy`. Holding them here would let one thread release another's device
-    arrays, and on a free-threaded build those then stay allocated until their creating thread
-    next wakes.
     """
 
     def __init__(self) -> None:
@@ -40,20 +60,16 @@ class AsyncCopier:
         self._turn = 0
         self._lock = threading.Lock()
 
-    def copy(self, src: cp.ndarray, after: cp.cuda.Event, held: list[object]) -> np.ndarray:
-        """A host array holding ``src`` once a later :meth:`fence` has been settled.
-
-        Appends ``src`` and that array to ``held``, which must outlive the fence.
-        """
+    def copy(self, src: cp.ndarray) -> HostCopy:
+        """Queue a copy of ``src`` behind the work the current stream was given so far."""
         if not src.flags.c_contiguous:
             raise ValueError("AsyncCopier.copy needs a C-contiguous source")
         dst = np.empty(src.shape, dtype=src.dtype)
-        held += (dst, src)
+        produced = _mark(cp.cuda.get_current_stream())
         with self._lock:
             for stream in self._streams:
-                stream.wait_event(after)
-            offset = 0
-            while offset < src.nbytes:
+                stream.wait_event(produced)
+            for offset in range(0, src.nbytes, _SLOT_BYTES):
                 i = self._turn
                 self._turn = (i + 1) % _SLOTS
                 n = min(_SLOT_BYTES, src.nbytes - offset)
@@ -70,24 +86,9 @@ class AsyncCopier:
                     HOST_COPY_FN,
                     user_data=pack_host_copy_args(dst.ctypes.data + offset, slot, n),
                 )
-                offset += n
-        return dst
-
-    def fence(self) -> list[cp.cuda.Event]:
-        """Markers that are passed once every copy queued so far has landed."""
-        with self._lock:
-            events = []
-            for stream in self._streams:
-                event = cp.cuda.Event(disable_timing=True)
-                event.record(stream)
-                events.append(event)
-            return events
-
-    def settle(self, fence: list[cp.cuda.Event]) -> None:
-        """Wait for ``fence``."""
-        for event in fence:
-            event.synchronize()
+            return HostCopy(src, dst, [_mark(stream) for stream in self._streams])
 
     def drain(self) -> None:
         """Wait for every queued copy."""
-        self.settle(self.fence())
+        for stream in self._streams:
+            stream.synchronize()

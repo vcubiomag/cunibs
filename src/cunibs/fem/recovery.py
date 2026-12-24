@@ -220,9 +220,12 @@ class RecoveryOperator:
 
     @cached_property
     def host_slots(self) -> dict[str, npt.NDArray[np.int32]]:
-        """The slot maps, as the arrays that every result keeping a nodal field shares."""
+        """What locates the slots, as the arrays that every result keeping a nodal field shares:
+        each one's node and tissue, or the tetrahedra around it when it is a node."""
         maps = {"slot_node": self.slot_node, "slot_tag": self.slot_tag}
-        return {name: shared_on_host(a) for name, a in maps.items() if a is not None}
+        if self.slot_tag is None:
+            maps = {"slot_node": self.slot_node, "tet_nodes": self.element_slots}
+        return {name: shared_on_host(a) for name, a in maps.items()}
 
 
 def _build_harmonic(ctx: SolverContext, tissues: frozenset[int] | None) -> RecoveryOperator:

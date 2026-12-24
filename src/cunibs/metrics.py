@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 import cupy as cp
 import numpy as np
@@ -17,12 +17,9 @@ from cunibs.solver import (
     region_stats,
     region_stats_work_size,
 )
-from cunibs.solver import roi_means as _roi_means
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-
-    from cunibs.adm.target import ResolvedTarget
+    from collections.abc import Sequence
 
 type Region = TissueLabel | Literal["all"]
 
@@ -60,47 +57,6 @@ class FieldMetrics(TypedDict):
     region_volume_m3: float
     focality_m3: dict[str, float]
     distribution: dict[str, float]
-
-
-class RoiSet(NamedTuple):
-    """ROIs packed as one CSR over their elements, each with its normalised volumes."""
-
-    names: tuple[str, ...]
-    ptr: cp.ndarray  # (n_roi + 1,) int32
-    elem: cp.ndarray  # int32
-    weight: cp.ndarray  # float32
-
-
-def pack_rois(rois: Mapping[str, ResolvedTarget]) -> RoiSet:
-    """``rois`` as the device arrays :func:`roi_means` reads."""
-    targets = list(rois.values())
-    sizes = [int(t.elem_idx.shape[0]) for t in targets]
-    return RoiSet(
-        tuple(rois),
-        cp.asarray(np.cumsum([0, *sizes]), dtype=cp.int32),
-        cp.concatenate(
-            [cp.asarray(t.elem_idx, dtype=cp.int32) for t in targets]
-            or [cp.empty(0, dtype=cp.int32)]
-        ),
-        cp.concatenate(
-            [cp.asarray(t.weights, dtype=cp.float32) for t in targets]
-            or [cp.empty(0, dtype=cp.float32)]
-        ),
-    )
-
-
-def roi_means(
-    fields: Sequence[cp.ndarray], rois: RoiSet, out: cp.ndarray | None = None
-) -> cp.ndarray:
-    """Each fp32 field's volume-weighted mean |E| over each ROI, ``(len(fields), n_roi)`` fp32.
-
-    Every mean is summed in a fixed order, so it does not depend on the fields it shares the call
-    with.
-    """
-    if out is None:
-        out = cp.empty((len(fields), len(rois.names)), dtype=cp.float32)
-    _roi_means(fields, rois.ptr, rois.elem, rois.weight, out, cp.cuda.get_current_stream().ptr)
-    return out
 
 
 def region_tag(region: Region) -> int:

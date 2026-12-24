@@ -249,14 +249,13 @@ def test_iter_simulate_validates_eagerly(cube_subject, synthetic_coil):
     caller sees the error where they made the mistake rather than at the consumption site.
     Note there is no next() below.
     """
-    pl = Placement([50, 50, 100], 180.0)
-    cfg = cunibs.ConductivityUQConfig(n_samples=2, seed=0)
-
-    # A bare Placement: list(placements) alone would say only 'not iterable'.
-    with pytest.raises(TypeError, match="sequence of placements"):
-        cube_subject.iter_simulate(synthetic_coil, pl)
-    with pytest.raises(TypeError, match="sequence of placements"):
-        cube_subject.iter_simulate_conductivity_uq(synthetic_coil, pl, cfg)
+    for bad in ([50, 50, 100], [np.eye(4)], 7):
+        for simulate in (
+            cube_subject.iter_simulate,
+            cube_subject.iter_simulate_conductivity_uq,
+        ):
+            with pytest.raises(TypeError, match="takes a Placement, a CoilPose or a sequence"):
+                simulate(synthetic_coil, bad)
 
 
 @pytest.mark.gpu

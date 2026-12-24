@@ -346,12 +346,7 @@ def test_a_copy_spanning_several_slots_arrives_whole(cp):
     attr = runtime.cudaMemPoolAttrReleaseThreshold
     threshold = runtime.memPoolGetAttribute(pool, attr)
     src = cp.arange(5 * _SLOT_BYTES // 8 + 3, dtype=cp.int32)
-    produced = cp.cuda.Event(disable_timing=True)
-    produced.record()
-    copier = AsyncCopier()
-    held: list[object] = []
-    got = copier.copy(src, produced, held)
-    copier.drain()
+    got = AsyncCopier().copy(src).wait()
     np.testing.assert_array_equal(got, cp.asnumpy(src))
     assert runtime.memPoolGetAttribute(pool, attr) == threshold
 

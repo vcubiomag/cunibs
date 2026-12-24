@@ -10,7 +10,7 @@ import numpy as np
 
 from cunibs import metrics
 from cunibs._common import NO_ROIS
-from cunibs.adm.target import check_target
+from cunibs.adm.target import RoiSet
 from cunibs.fem.placement import coil_dadt_at_nodes
 from cunibs.fem.potential import MAX_BLOCK
 from cunibs.fem.recovery import check_operator, evaluate_field
@@ -128,8 +128,7 @@ def run_conductivity_uq(
             "Subject.simulate_conductivity_uq, which matches them for you."
         )
     check_outputs(percentiles, record_rois)
-    for roi in record_rois.values():
-        check_target(roi, n_tet)
+    rois = RoiSet(record_rois, n_tet)
     if recovery is not None and recovery.tissues is not None:
         missing = ctx.tissues_read(record_rois.values()) - recovery.tissues
         if missing:
@@ -151,7 +150,6 @@ def run_conductivity_uq(
     # What the draws accumulate is allocated after the warm start is built, which takes room too.
     running = _Moments(n_tet, None if recovery is None else recovery.elements)
     maps = None if expansion is None else SobolMapFit(expansion, n_tet)
-    rois = metrics.pack_rois(record_rois)
     gm = ctx.gray_matter
     qs, anchor = metrics.probe_quantiles(percentiles)
     stats, roi_means = [], []
@@ -170,8 +168,7 @@ def run_conductivity_uq(
             stats.append(
                 gm.summary_table(fields, qs, anchor, [metrics.CENTER_OF_GRAVITY_FRACTION])
             )
-        if record_rois:
-            roi_means.append(metrics.roi_means(fields, rois))
+        roi_means.append(rois.means(fields))
     del x, fields
 
     mean = running.mean()
@@ -193,8 +190,7 @@ def run_conductivity_uq(
             samples[percentile_name(percentile)] = table[:, i]
         samples["focality"] = table[:, -1]
         samples["center_of_gravity"] = table[:, _CENTER_OF_GRAVITY : _CENTER_OF_GRAVITY + 3]
-    if roi_means:
-        samples |= zip(rois.names, by_draw(roi_means).T, strict=True)
+    samples |= zip(rois.names, by_draw(roi_means).T, strict=True)
     kept = {name: cp.asnumpy(values) for name, values in maps_kept.items()}
     return ConductivityUQResult(
         placement=placement,

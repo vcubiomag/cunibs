@@ -13,8 +13,11 @@ import numpy.typing as npt
 from cunibs._common import as_point
 from cunibs.fem.context import context_of
 from cunibs.metrics import Region, region_mask
+from cunibs.solver import roi_means
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from cunibs.fem.context import SolverContext
     from cunibs.simulation import Subject
 
@@ -104,6 +107,34 @@ def check_target(target: ResolvedTarget, n_elements: int) -> None:
             f"The target names elements outside this mesh's {n_elements}; "
             "was it resolved on another subject?"
         )
+
+
+class RoiSet:
+    """Named ROIs on a mesh of ``n_elements``, packed so that one pass takes a field's mean over
+    each."""
+
+    def __init__(self, rois: Mapping[str, ResolvedTarget], n_elements: int) -> None:
+        targets = list(rois.values())
+        for target in targets:
+            check_target(target, n_elements)
+        self.names = tuple(rois)
+        if targets:
+            sizes = [int(t.elem_idx.shape[0]) for t in targets]
+            self._ptr = cp.asarray(np.cumsum([0, *sizes]), dtype=cp.int32)
+            self._elem = cp.concatenate([t.elem_idx for t in targets], dtype=cp.int32)
+            self._weight = cp.concatenate([t.weights for t in targets], dtype=cp.float32)
+
+    def means(self, fields: Sequence[cp.ndarray]) -> cp.ndarray:
+        """Each fp32 field's volume-weighted mean over each ROI, ``(len(fields), n_roi)`` fp32.
+
+        Every mean is summed in a fixed order, so it does not depend on the fields it shares the
+        call with.
+        """
+        out = cp.empty((len(fields), len(self.names)), dtype=cp.float32)
+        if self.names:
+            stream = cp.cuda.get_current_stream().ptr
+            roi_means(fields, self._ptr, self._elem, self._weight, out, stream)
+        return out
 
 
 def resolve_target(
