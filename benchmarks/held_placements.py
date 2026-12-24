@@ -29,7 +29,7 @@ import h5py
 import numpy as np
 
 from benchmarks import _data, _objective, _run
-from cunibs import Coil, CoilPose, Placement, Subject
+from cunibs import CoilPose, Placement, Subject
 from cunibs.adm import Target, resolve_target
 from cunibs.head import project_to_scalp
 from cunibs.placement.contact import press_frames
@@ -69,7 +69,7 @@ def _spread(x) -> dict:
 def run(ctx: _run.Context) -> dict:
     root = _root()
     subject = Subject.from_mesh(root / MESH)
-    coil = Coil.load(COIL)
+    coil = _data.load_coil(COIL)
     with h5py.File(root / POSES) as f:
         held = np.moveaxis(f["matsimnibs"][()], 2, 0)
     n_recorded = len(held)

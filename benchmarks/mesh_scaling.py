@@ -19,35 +19,24 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
-from cunibs import Coil, HeadMesh, Subject
-from cunibs.fem import ensure_recovery, solve_placements_block
+from cunibs import HeadMesh
+from cunibs.fem import ensure_recovery
 
 PLACEMENTS = 8
 
 
 def _rung(ctx: _run.Context, rung: _data.Rung) -> dict:
-    subject = Subject.from_mesh(rung.path)
-    coil = Coil.load(_data.COIL)
+    subject = ctx.data.remeshed(rung)
+    coil = _data.load_coil()
     try:
         with _measure.PeakMemory() as peak:
             context = subject.context
             operator = ensure_recovery(context, "harmonic")
             angles = _data.HANDLE_ANGLE_DEG + 360.0 * np.arange(PLACEMENTS) / PLACEMENTS
-            # Ladder files carry no EEG cap; the rungs share the subject's coordinates.
-            placements = _data.placements(
-                subject, ctx.data.mesh(rung.subject), labels=("C3",), angles_deg=angles
-            )
-            transforms = _data.frames(subject, placements)
+            placements = _data.placements(subject, labels=("C3",), angles_deg=angles)
 
             def sweep():
-                return solve_placements_block(
-                    context,
-                    coil.positions_m,
-                    coil.moments,
-                    transforms,
-                    _data.DIDT,
-                    recovery=operator,
-                )
+                return _data.solve(context, coil, placements, recovery=operator)
 
             samples = _measure.timed(sweep, 3 if ctx.quick else 10)
         return {

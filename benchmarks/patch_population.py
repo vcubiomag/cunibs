@@ -14,16 +14,19 @@ Nothing here solves a placement: these are properties of the mesh and the recove
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import cupy as cp
 import numpy as np
 
 from benchmarks import _fields, _measure, _run
-from cunibs import Subject
 from cunibs.fem import ensure_recovery
 
+if TYPE_CHECKING:
+    from cunibs import Subject
 
-def _subject(path) -> dict:
-    subject = Subject.from_mesh(path)
+
+def _subject(subject: Subject) -> dict:
     ctx = subject.context
     tissue = ensure_recovery(ctx, "spr_tissue")
     harmonic = ensure_recovery(ctx, "harmonic")
@@ -41,7 +44,7 @@ def run(ctx: _run.Context) -> dict:
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
     per_subject = {}
     for sid in subjects:
-        per_subject[sid] = _subject(ctx.data.mesh(sid))
+        per_subject[sid] = _subject(ctx.data.subject(sid))
         _measure.free_pools()
     return {
         "n_subjects": len(per_subject),

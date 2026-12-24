@@ -13,13 +13,12 @@ Building the operator is a per-subject cost that single_placement times.
 from __future__ import annotations
 
 from benchmarks import _data, _measure, _run
-from cunibs import Coil
 
 
 def run(ctx: _run.Context) -> dict:
-    sid, path, subject = _data.reference(ctx)
-    coil = Coil.load(_data.COIL)
-    (placement,) = _data.placements(subject, path, labels=("C3",))
+    sid, subject = _data.reference(ctx)
+    coil = _data.load_coil()
+    (placement,) = _data.placements(subject, labels=("C3",))
     n = 5 if ctx.quick else 30
 
     def call(recovery: str):

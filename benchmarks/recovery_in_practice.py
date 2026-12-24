@@ -66,10 +66,9 @@ def _dist(a, b) -> float:
     return float(np.linalg.norm(np.subtract(a, b)))
 
 
-def _subject(sid, path, coils):
-    subject = Subject.from_mesh(path)
-    placements = _data.placements(subject, path)
-    rois = dict(zip(_data.TARGETS, _data.rois(subject, path), strict=True))
+def _subject(sid: str, subject: Subject, coils: dict[str, Coil]) -> tuple[list, dict]:
+    placements = _data.placements(subject)
+    rois = dict(zip(_data.TARGETS, _data.rois(subject), strict=True))
     primary = coils[_data.COIL]
     cases = [{"subject": sid, "target": t, "modes": {}} for t in _data.TARGETS]
     magn = [{} for _ in cases]
@@ -93,7 +92,7 @@ def _subject(sid, path, coils):
     for name, coil in coils.items():
         if name == _data.COIL:
             continue
-        rests = _data.placements(subject, path, coil=coil)
+        rests = _data.placements(subject, coil=coil)
         peaks = [{} for _ in rests]
         for mode in MODES:
             results = subject.iter_simulate(coil, rests, recovery=mode)
@@ -181,10 +180,10 @@ def _coil_invariance(sweep, groups, footprints) -> dict:
 
 def run(ctx: _run.Context) -> dict:
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
-    coils = {n: Coil.load(n) for n in ([_data.COIL] if ctx.quick else bundled_coils())}
+    coils = {n: _data.load_coil(n) for n in ([_data.COIL] if ctx.quick else bundled_coils())}
     cases, sweep = [], {name: [] for name in coils}
     for sid in subjects:
-        c, s = _subject(sid, ctx.data.mesh(sid), coils)
+        c, s = _subject(sid, ctx.data.subject(sid), coils)
         cases += c
         for name, peaks in s.items():
             sweep[name] += peaks

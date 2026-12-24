@@ -16,7 +16,7 @@ import numpy as np
 
 from benchmarks import _data, _run
 from benchmarks._surfaces import GM_SURFACE, SKIN_SURFACE, bounding_tet
-from cunibs import RECOVERY_MODES, Coil, Subject
+from cunibs import RECOVERY_MODES
 from cunibs.head import project_to_scalp
 
 
@@ -24,14 +24,13 @@ def run(ctx: _run.Context) -> dict:
     pair = ctx.latest("interface_case")
     if pair is None:
         raise RuntimeError("run interface_case first")
-    path = ctx.data.mesh(pair["subject"])
-    subject = Subject.from_mesh(path)
+    subject = ctx.data.subject(pair["subject"])
     mesh = subject.mesh
-    placements = _data.placements(subject, path)
+    placements = _data.placements(subject)
     at = _data.TARGETS.index(pair["target"])
     scalp_points, _ = project_to_scalp(subject, np.array([p.center_mm for p in placements]))
 
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
     magn, peaks = {}, {}
     for mode in RECOVERY_MODES:
@@ -53,7 +52,7 @@ def run(ctx: _run.Context) -> dict:
         nodes_mm=mesh.nodes_mm[used],
         gm_tris=local[: tris.size].reshape(-1, 3),
         scalp_tris=local[tris.size :].reshape(-1, 3),
-        coil_frame=_data.frames(subject, placements)[at],
+        coil_frame=_data.frames(placements)[at],
         coil_positions_mm=1e3 * coil.positions_m,
         coil_moments=coil.moments,
         targets_mm=scalp_points,

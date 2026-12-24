@@ -26,7 +26,6 @@ import numpy as np
 from benchmarks import _data, _measure, _run
 from benchmarks.recovery_in_practice import median_ci
 from cunibs import RECOVERY_MODES as MODES
-from cunibs import Coil, Subject
 
 FAR_MM = 10.0
 WINDOW_HALF_MM = 25.0
@@ -117,8 +116,7 @@ def _pair(fields: dict, vertices, normal, frame) -> dict:
 
 
 def _subject(sid: str, ctx: _run.Context) -> list[dict]:
-    path = ctx.data.mesh(sid)
-    subject = Subject.from_mesh(path)
+    subject = ctx.data.subject(sid)
     mesh = subject.mesh
     nodes = np.asarray(mesh.nodes_mm, dtype=np.float64)
     tets = np.asarray(mesh.tet_nodes, dtype=np.int64)
@@ -140,8 +138,8 @@ def _subject(sid: str, ctx: _run.Context) -> list[dict]:
     np.maximum.at(hi_tag, tets.ravel(), np.repeat(tags, 4))
     interface = lo_tag != hi_tag
 
-    placements = _data.placements(subject, path)
-    coil = Coil.load(_data.COIL)
+    placements = _data.placements(subject)
+    coil = _data.load_coil()
     fields = [{} for _ in placements]
     frames = [None] * len(placements)
     for mode in MODES:

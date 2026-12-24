@@ -16,19 +16,23 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-import cunibs
+from cunibs import Coil, CoilPose, HeadMesh, Placement, Subject
 from cunibs.fem import solve_placements_block
+from cunibs.fem.placement import compute_coil_transforms
 from cunibs.head import project_to_scalp, read_cap, read_fiducials
-from cunibs.placement.rest import place_sites
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Sequence
+
     from benchmarks._run import Context
+    from cunibs.adm import ResolvedTarget
+    from cunibs.fem import SolverContext
 
 GRAY_MATTER = 2
 
@@ -46,7 +50,11 @@ TARGETS = ("C3", "F3", "P3", "T7")
 ROI_DEPTH_MM = 20.0
 ROI_RADIUS_MM = 10.0
 
-_coils: dict[str, cunibs.Coil] = {}
+
+@cache
+def load_coil(name: str = COIL) -> Coil:
+    """The bundled coil ``name``, loaded once so that every use shares its device arrays."""
+    return Coil.load(name)
 
 
 @dataclass(frozen=True)
@@ -66,8 +74,21 @@ class Dataset:
     def subjects(self) -> list[str]:
         return sorted(p.stem for p in (self.root / "subjects").glob("*.h5"))
 
-    def mesh(self, subject: str) -> Path:
-        return self.root / "subjects" / f"{subject}.h5"
+    def mesh(self, sid: str) -> Path:
+        return self.root / "subjects" / f"{sid}.h5"
+
+    def subject(self, sid: str) -> Subject:
+        return Subject.from_mesh(self.mesh(sid))
+
+    def remeshed(self, rung: Rung) -> Subject:
+        """The head of ``rung`` with the landmarks of the subject it remeshes, since a ladder file
+        carries none and both share their coordinates."""
+        cap = self.mesh(rung.subject)
+        return Subject(
+            HeadMesh.load(rung.path),
+            electrodes=read_cap(cap),
+            fiducials=read_fiducials(cap),
+        )
 
     def middle_surface(self, subject: str) -> tuple[np.ndarray, np.ndarray]:
         """Both hemispheres' middle gray-matter surfaces as one ``(vertices_mm, faces)``."""
@@ -92,64 +113,60 @@ class Dataset:
         return self.ladder[0].subject if self.ladder else self.subjects[0]
 
 
-def reference(ctx: Context) -> tuple[str, Path, cunibs.Subject]:
-    """The reference subject's id and mesh path, and the subject loaded from that mesh."""
+def reference(ctx: Context) -> tuple[str, Subject]:
+    """The reference subject and its id."""
     sid = ctx.data.reference_subject
-    path = ctx.data.mesh(sid)
-    return sid, path, cunibs.Subject.from_mesh(path)
+    return sid, ctx.data.subject(sid)
 
 
 def placements(
-    subject, cap_path: Path, labels=TARGETS, angles_deg=(HANDLE_ANGLE_DEG,), coil=None
-) -> list[cunibs.CoilPose]:
+    subject: Subject,
+    labels: Iterable[str] = TARGETS,
+    angles_deg: Iterable[float] = (HANDLE_ANGLE_DEG,),
+    coil: Coil | None = None,
+) -> list[CoilPose]:
     """The rest pose of ``coil`` (the benchmark coil by default) at each (label, angle), labels
-    outermost, with the electrodes and fiducials of ``cap_path``'s cap, which ladder rungs carry
-    none of."""
-    if coil is None:
-        coil = _coils.get(COIL) or _coils.setdefault(COIL, cunibs.Coil.load(COIL))
-    sites = [
-        cunibs.Placement(label, float(a), clearance_mm=CLEARANCE_MM)
-        for label in labels
-        for a in angles_deg
-    ]
-    return place_sites(
-        subject.context, coil, sites, read_cap(cap_path), read_fiducials(cap_path)
-    )
+    outermost."""
+    angles = [float(a) for a in angles_deg]
+    sites = [Placement(label, a, clearance_mm=CLEARANCE_MM) for label in labels for a in angles]
+    return subject.place(load_coil() if coil is None else coil, sites)
 
 
-def solve(context, coil, placements, didt: float = DIDT, **kwargs) -> list:
-    """``fem.solve_placements_block`` at the poses themselves."""
+def fixed_offset_frames(subject: Subject, poses: Sequence[CoilPose]) -> np.ndarray:
+    """The ``(P, 4, 4)`` fixed-offset frame at the site of each resting pose, with its handle
+    direction: the origin ``DISTANCE_MM`` out along the smoothed normal of the skin triangle under
+    the site, SimNIBS's convention."""
+    centers = np.stack([subject.electrodes[p.site.center] for p in poses])
+    handles = centers + 20.0 * np.stack([p.rotation[:, 1] for p in poses])
+    return compute_coil_transforms(subject.context, centers, handles, DISTANCE_MM)
+
+
+def solve(context: SolverContext, coil: Coil, poses: Sequence[CoilPose], **kwargs) -> list:
+    """``fem.solve_placements_block`` at ``DIDT``."""
     return solve_placements_block(
-        context,
-        coil.positions_m,
-        coil.moments,
-        frames(None, placements),
-        didt,
-        **kwargs,
+        context, coil.positions_m, coil.moments, frames(poses), DIDT, **kwargs
     )
 
 
-def roi_centers(subject, cap_path: Path, labels=TARGETS) -> np.ndarray:
-    """A point ``ROI_DEPTH_MM`` below the scalp point nearest each electrode of ``cap_path``'s
-    cap, along the inward normal there.
+def roi_centers(subject: Subject, labels: Iterable[str] = TARGETS) -> np.ndarray:
+    """A point ``ROI_DEPTH_MM`` below the scalp point nearest each electrode, along the inward
+    normal there.
 
     A target's ROI belongs to the electrode and not to a coil pose, so every coil and clearance
     at a target is read over the same elements, and a SimNIBS request that names the target
     outlives any change to how coils are placed."""
-    cap = read_cap(cap_path)
-    origins, inward = project_to_scalp(subject, np.stack([cap[label] for label in labels]))
+    electrodes = np.stack([subject.electrodes[label] for label in labels])
+    origins, inward = project_to_scalp(subject, electrodes)
     # Rounded to 10 um so the centre a SimNIBS request names does not hang on the projection's
     # last bits, which a GPU or a build may change: one answer then serves every machine.
     return np.round(origins + ROI_DEPTH_MM * inward, 2)
 
 
-def rois(subject, cap_path: Path, labels=TARGETS) -> list:
+def rois(subject: Subject, labels: Iterable[str] = TARGETS) -> list[ResolvedTarget]:
     """Each target's ROI, resolved on ``subject``'s mesh."""
-    return [
-        subject.roi(c, radius_mm=ROI_RADIUS_MM) for c in roi_centers(subject, cap_path, labels)
-    ]
+    return [subject.roi(c, radius_mm=ROI_RADIUS_MM) for c in roi_centers(subject, labels)]
 
 
-def frames(_subject, placements) -> np.ndarray:
-    """The ``(P, 4, 4)`` coil-to-head affines in mm of ``placements``."""
-    return np.stack([np.asarray(p) for p in placements])
+def frames(poses: Iterable[CoilPose]) -> np.ndarray:
+    """The ``(P, 4, 4)`` coil-to-head affines in mm of ``poses``."""
+    return np.stack([p.matrix for p in poses])

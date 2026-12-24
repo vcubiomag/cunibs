@@ -17,17 +17,21 @@ charged to its own placement.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 
 from benchmarks import _data, _measure, _run
-from cunibs import Coil, Subject
 from cunibs.fem import SolverConvergenceError
 
+if TYPE_CHECKING:
+    from cunibs import Subject
 
-def _solve(path, cap_path, labels) -> dict:
-    with Subject.from_mesh(path) as subject:
-        coil = Coil.load(_data.COIL)
-        placements = _data.placements(subject, cap_path, labels)
+
+def _solve(subject: Subject, labels) -> dict:
+    with subject:
+        coil = _data.load_coil()
+        placements = _data.placements(subject, labels)
         failures = 0
         try:
             results = list(subject.iter_simulate(coil, placements, _data.DIDT))
@@ -54,15 +58,13 @@ def _spread(values) -> dict:
 
 def run(ctx: _run.Context) -> dict:
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
-    cohort = {
-        sid: _solve(ctx.data.mesh(sid), ctx.data.mesh(sid), _data.TARGETS) for sid in subjects
-    }
+    cohort = {sid: _solve(ctx.data.subject(sid), _data.TARGETS) for sid in subjects}
 
     rungs = ctx.data.ladder[:2] if ctx.quick else ctx.data.ladder
     ladder, skipped = {}, []
     for rung in rungs:
         try:
-            row = _solve(rung.path, ctx.data.mesh(rung.subject), _data.TARGETS[:1])
+            row = _solve(ctx.data.remeshed(rung), _data.TARGETS[:1])
             ladder[rung.path.stem] = row | {"scale": rung.scale}
         except MemoryError as exc:
             skipped.append({"rung": rung.path.stem, "error": str(exc)})

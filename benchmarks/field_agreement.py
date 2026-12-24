@@ -21,20 +21,18 @@ import numpy as np
 
 from benchmarks import _data, _fields, _run
 from benchmarks._simnibs import mesh_arrays
-from cunibs import Coil, Subject
 
 MODES = ("raw", "spr_global")
 
 
 def _subject(ctx: _run.Context, sid: str) -> list[dict] | None:
-    path = ctx.data.mesh(sid)
-    subject = Subject.from_mesh(path)
-    placements = _data.placements(subject, path)
+    subject = ctx.data.subject(sid)
+    placements = _data.placements(subject)
     mesh = subject.mesh
     response = ctx.simnibs.call(
         "forward",
         {"coil": _data.COIL, "didt": _data.DIDT, "solver": "hypre", "threads": 0},
-        frames=_data.frames(subject, placements),
+        frames=_data.frames(placements),
         **mesh_arrays(mesh),
     )
     if response is None:
@@ -46,12 +44,12 @@ def _subject(ctx: _run.Context, sid: str) -> list[dict] | None:
     del response
     w = _fields.tet_volumes(mesh.nodes_mm, mesh.tet_nodes)[gm]
     in_gm = np.cumsum(gm) - 1
-    rois = [in_gm[cp.asnumpy(r.elem_idx)] for r in _data.rois(subject, path)]
+    rois = [in_gm[cp.asnumpy(r.elem_idx)] for r in _data.rois(subject)]
 
     def roi_mean(field: np.ndarray, roi: np.ndarray) -> float:
         return _fields.roi_mean(np.linalg.norm(field, axis=1), roi, w)
 
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     pairs = [
         {
             "subject": sid,

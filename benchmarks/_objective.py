@@ -16,7 +16,6 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields
-from cunibs.adm import Target
 from cunibs.fem import MAX_BLOCK, solve_placements_block
 from cunibs.fem.placement import compute_coil_transforms
 from cunibs.placement.contact import build_contact_map, coil_reach_mm, contact_frames
@@ -25,12 +24,6 @@ from cunibs.placement.search import coil_hotspot_mm, pose_parameters
 SEARCH_RADIUS_MM = 20.0
 SEARCH_SPACING_MM = 5.0
 REFERENCE_TOLERANCE = 1e-8
-
-
-def cortical_target(subject, cap_path, label: str):
-    """The :class:`~cunibs.adm.Target` under electrode ``label`` of ``cap_path``'s cap."""
-    (center,) = _data.roi_centers(subject, cap_path, (label,))
-    return Target(center, region="gray_matter", radius_mm=_data.ROI_RADIUS_MM)
 
 
 def candidate_centers(subject, center_mm) -> np.ndarray:

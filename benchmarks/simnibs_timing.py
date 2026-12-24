@@ -39,15 +39,14 @@ def _summary(meta: dict) -> dict:
 
 
 def run(ctx: _run.Context) -> dict | None:
-    sid, path, subject = _data.reference(ctx)
+    sid, subject = _data.reference(ctx)
     mesh = mesh_arrays(subject.mesh)
     placements = _data.placements(
         subject,
-        path,
         labels=("C3",),
         angles_deg=_data.HANDLE_ANGLE_DEG + np.arange(PLACEMENTS) * 30,
     )
-    frames = _data.frames(subject, placements)
+    frames = _data.frames(placements)
 
     solvers = SOLVERS[:2] if ctx.quick else SOLVERS
     threads = (0,) if ctx.quick else THREADS

@@ -21,9 +21,7 @@ import math
 
 import numpy as np
 
-from benchmarks import _data, _fields, _objective, _run
-from cunibs import Coil, Subject
-from cunibs.adm import resolve_target
+from benchmarks import _data, _fields, _run
 from cunibs.uq import ConductivityUQConfig, fit_sobol
 
 N_DRAWS = 10_000
@@ -77,7 +75,7 @@ def _check(prior, tags, sigma: np.ndarray, y: np.ndarray, n_bootstrap: int) -> d
 
 
 def run(ctx: _run.Context) -> dict:
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     subjects = [ctx.data.reference_subject, ctx.data.subjects[0]]
     labels, n, n_bootstrap = _data.TARGETS, N_DRAWS, N_BOOTSTRAP
     if ctx.quick:
@@ -86,14 +84,12 @@ def run(ctx: _run.Context) -> dict:
 
     pairs = []
     for sid in subjects:
-        path = ctx.data.mesh(sid)
-        subject = Subject.from_mesh(path)
+        subject = ctx.data.subject(sid)
         draws = config.draw(np.unique(subject.mesh.tet_tags).tolist())
         columns = []
-        for placement, label in zip(
-            _data.placements(subject, path, labels), labels, strict=True
+        for label, placement, roi in zip(
+            labels, _data.placements(subject, labels), _data.rois(subject, labels), strict=True
         ):
-            roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
             r = subject.simulate_conductivity_uq(
                 coil, placement, draws, _data.DIDT, record_rois={"roi": roi}
             )

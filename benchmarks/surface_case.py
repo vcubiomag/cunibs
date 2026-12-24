@@ -21,7 +21,6 @@ import numpy as np
 
 from benchmarks import _data, _run
 from benchmarks._surfaces import pial
-from cunibs import Coil, Subject
 from cunibs.fem import outer_boundary_nodes
 
 RULES = ("spr_global", "spr_tissue", "harmonic")
@@ -37,9 +36,8 @@ def run(ctx: _run.Context) -> dict:
     pair = ctx.latest("interface_case")
     if pair is None:
         raise RuntimeError("run interface_case first")
-    path = ctx.data.mesh(pair["subject"])
-    subject = Subject.from_mesh(path)
-    (placement,) = _data.placements(subject, path, labels=(pair["target"],))
+    subject = ctx.data.subject(pair["subject"])
+    (placement,) = _data.placements(subject, labels=(pair["target"],))
     mesh = subject.mesh
     nodes = np.asarray(mesh.nodes_mm, dtype=np.float64)
     tets = np.asarray(mesh.tet_nodes, dtype=np.int64)
@@ -52,7 +50,7 @@ def run(ctx: _run.Context) -> dict:
     np.add.at(total, tri.ravel(), np.repeat(doubled, 3, axis=0))
     normal = total[surface_nodes] / np.linalg.norm(total[surface_nodes], axis=1, keepdims=True)
 
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     En = {}
     for mode in RULES:
         r = subject.simulate(coil, placement, _data.DIDT, nodal=True, recovery=mode)

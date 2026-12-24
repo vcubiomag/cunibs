@@ -23,7 +23,7 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _measure, _run
-from cunibs import Coil, HeadMesh, Subject
+from cunibs import Coil, Subject
 from cunibs.fem import ensure_recovery
 
 NEXT_SUBJECTS = 5
@@ -32,15 +32,14 @@ NEXT_SUBJECTS = 5
 def _cold(path) -> tuple[dict[str, float], object, object, object]:
     """Each step from a mesh file to the first field, in the order a user takes them."""
     ms = {}
-    ms["mesh_import"], mesh = _measure.once(lambda: HeadMesh.load(path))
-    subject = Subject(mesh)
+    ms["mesh_import"], subject = _measure.once(lambda: Subject.from_mesh(path))
     ms["setup"], _ = _measure.once(lambda: subject.context)
     ms["recovery_operator"], _ = _measure.once(
         lambda: ensure_recovery(subject.context, "harmonic")
     )
     ms["coil_load"], coil = _measure.once(lambda: Coil.load(_data.COIL))
     # Choosing the pose is the user's input, not work the library does, so it is not timed.
-    (placement,) = _data.placements(subject, path, labels=("C3",))
+    (placement,) = _data.placements(subject, labels=("C3",))
     ms["first_placement"], _ = _measure.once(
         lambda: subject.simulate(coil, placement, _data.DIDT, magnitude=True)
     )

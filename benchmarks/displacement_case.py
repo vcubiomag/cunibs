@@ -17,7 +17,6 @@ import numpy as np
 from benchmarks import _data, _run
 from benchmarks._surfaces import pial
 from cunibs import RECOVERY_MODES as MODES
-from cunibs import Coil, Subject
 
 TARGET = "T7"
 # The 10 mm line of fig_displacement(a), past which a peak is on a different part of the cortex.
@@ -46,15 +45,14 @@ def run(ctx: _run.Context) -> dict:
     if cohort is None:
         raise RuntimeError("run recovery_in_practice first")
     case = _case(cohort)
-    path = ctx.data.mesh(case["subject"])
-    subject = Subject.from_mesh(path)
-    (placement,) = _data.placements(subject, path, labels=(case["target"],))
+    subject = ctx.data.subject(case["subject"])
+    (placement,) = _data.placements(subject, labels=(case["target"],))
     mesh = subject.mesh
     nodes = np.asarray(mesh.nodes_mm, dtype=np.float64)
     tets = np.asarray(mesh.tet_nodes, dtype=np.int64)
     tags = np.asarray(mesh.tet_tags)
     tri, element, _, _ = pial(nodes, tets, tags)
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
 
     peaks = {}
     for mode in MODES:

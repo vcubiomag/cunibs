@@ -13,10 +13,7 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
-from cunibs import Coil, Placement, Subject
-from cunibs.adm import resolve_target
-from cunibs.head import read_cap, read_fiducials
-from cunibs.placement.rest import place_sites
+from cunibs import Placement
 
 COILS = ("MagStim_D70", "MagVenture_C-B70", "MagStim_DCC")
 CLEARANCES_MM = (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)
@@ -24,20 +21,17 @@ CLEARANCES_MM = (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)
 SLOPE_MM = (2.0, 6.0)
 
 
-def _subject(subject, path, coils, labels) -> list[dict]:
-    cap, fiducials = read_cap(path), read_fiducials(path)
+def _subject(subject, labels) -> list[dict]:
     reference = CLEARANCES_MM.index(_data.CLEARANCE_MM)
     rows = []
-    for label in labels:
-        roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
+    for label, roi in zip(labels, _data.rois(subject, labels), strict=True):
         sites = [
             Placement(label, _data.HANDLE_ANGLE_DEG, clearance_mm=c) for c in CLEARANCES_MM
         ]
-        for name, coil in coils:
-            poses = place_sites(subject.context, coil, sites, cap, fiducials)
-            objective = _objective.forward_objective(
-                subject, coil, np.stack([p.matrix for p in poses]), roi
-            )
+        for name in COILS:
+            coil = _data.load_coil(name)
+            poses = subject.place(coil, sites)
+            objective = _objective.forward_objective(subject, coil, _data.frames(poses), roi)
             rows.append(
                 {
                     "coil": name,
@@ -70,13 +64,11 @@ def run(ctx: _run.Context) -> dict:
     subjects, labels = ctx.data.subjects, _data.TARGETS
     if ctx.quick:
         subjects, labels = subjects[:2], labels[:2]
-    coils = [(n, Coil.load(n)) for n in COILS]
 
     rows = []
     for sid in subjects:
-        path = ctx.data.mesh(sid)
-        subject = Subject.from_mesh(path)
-        rows.extend({"subject": sid, **r} for r in _subject(subject, path, coils, labels))
+        subject = ctx.data.subject(sid)
+        rows.extend({"subject": sid, **r} for r in _subject(subject, labels))
         subject.free()
         print(sid, flush=True)
 

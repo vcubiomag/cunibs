@@ -19,18 +19,15 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
-from cunibs import Coil, HeadMesh, Subject
 
 FILENAME = "cross_hardware.npz"
 
 
 def _save(ctx: _run.Context) -> None:
-    path = ctx.data.mesh(ctx.data.reference_subject)
-    mesh = HeadMesh.load(path)
-    subject = Subject(mesh)
-    placements = _data.placements(subject, path)
+    _, subject = _data.reference(ctx)
+    placements = _data.placements(subject)
     results = list(
-        subject.iter_simulate(Coil.load(_data.COIL), placements, _data.DIDT, magnitude=True)
+        subject.iter_simulate(_data.load_coil(), placements, _data.DIDT, magnitude=True)
     )
     gm = results[0].tet_tags == _data.GRAY_MATTER
     props = cp.cuda.runtime.getDeviceProperties(ctx.device)
@@ -38,7 +35,7 @@ def _save(ctx: _run.Context) -> None:
         ctx.artifact(FILENAME),
         magnE_gm=np.stack([r.magnE[gm] for r in results]),
         frames=np.stack([r.transform for r in results]),
-        mesh_hash=np.array(mesh.content_hash),
+        mesh_hash=np.array(results[0].provenance["mesh_content_hash"]),
         gpu=np.array(props["name"].decode()),
         compute_capability=np.array(f"{props['major']}.{props['minor']}"),
         cuda_runtime=np.array(cp.cuda.runtime.runtimeGetVersion()),

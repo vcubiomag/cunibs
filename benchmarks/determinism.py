@@ -19,7 +19,7 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
-from cunibs import Coil, Subject
+from cunibs import Subject
 
 
 def _diff(a: np.ndarray, b: np.ndarray) -> dict:
@@ -41,9 +41,9 @@ def _probe(mesh_path):
     """The subject, the coil, the C3 probe placement and seven others to batch it with."""
     subject = Subject.from_mesh(mesh_path)
     others = _data.placements(
-        subject, mesh_path, angles_deg=(_data.HANDLE_ANGLE_DEG, _data.HANDLE_ANGLE_DEG + 90)
+        subject, angles_deg=(_data.HANDLE_ANGLE_DEG, _data.HANDLE_ANGLE_DEG + 90)
     )
-    return subject, Coil.load(_data.COIL), others[0], others[1:]
+    return subject, _data.load_coil(), others[0], others[1:]
 
 
 def _solve(subject, coil, placements):

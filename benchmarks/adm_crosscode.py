@@ -23,8 +23,8 @@ import numpy as np
 
 from benchmarks import _data, _fields, _measure, _objective, _run, placement_search
 from benchmarks._simnibs import mesh_arrays
-from cunibs import Coil, Subject
-from cunibs.adm import build_reciprocity, evaluate_frames, resolve_target
+from cunibs import Coil
+from cunibs.adm import build_reciprocity, evaluate_frames
 from cunibs.placement.clearance import pose_clearances
 
 COILS = ("MagVenture_C-B70", "MagStim_D70")
@@ -142,12 +142,12 @@ def _summary(rows: list[dict]) -> dict:
     return out
 
 
-def request(ctx: _run.Context, coil: str, target) -> dict:
-    """The parameters of SimNIBS's ADM search for ``coil`` at ``target``."""
+def request(ctx: _run.Context, coil: str, center_mm: np.ndarray) -> dict:
+    """The parameters of SimNIBS's ADM search for ``coil`` over the ROI around ``center_mm``."""
     return {
         "coil": coil,
         "didt": _data.DIDT,
-        "target_mm": target.position_mm.tolist(),
+        "target_mm": center_mm.tolist(),
         "roi_radius_mm": _data.ROI_RADIUS_MM,
         "distance_mm": _data.DISTANCE_MM,
         "solver": "pardiso",
@@ -162,21 +162,18 @@ def run(ctx: _run.Context) -> dict | None:
         subjects, labels, coils = subjects[:1], labels[:1], coils[:1]
     else:
         subjects = placement_search.subjects(ctx)
-    loaded = {name: Coil.load(name) for name in coils}
 
     cases = []
     for sid in subjects:
-        path = ctx.data.mesh(sid)
-        subject = Subject.from_mesh(path)
+        subject = ctx.data.subject(sid)
         mesh = mesh_arrays(subject.mesh)
-        for label in labels:
-            target = _objective.cortical_target(subject, path, label)
-            roi = resolve_target(subject, target)
-            for name, coil in loaded.items():
-                response = ctx.simnibs.call("adm", request(ctx, name, target), **mesh)
+        centers, rois = _data.roi_centers(subject, labels), _data.rois(subject, labels)
+        for label, center, roi in zip(labels, centers, rois, strict=True):
+            for name in coils:
+                response = ctx.simnibs.call("adm", request(ctx, name, center), **mesh)
                 if response is None:
                     continue
-                row = _compare(subject, coil, roi, response)
+                row = _compare(subject, _data.load_coil(name), roi, response)
                 cases.append({"subject": sid, "target": label, "coil": name, **row})
                 vf = row["vs_forward"]["simnibs"]
                 print(

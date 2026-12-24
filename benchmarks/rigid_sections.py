@@ -24,8 +24,6 @@ from benchmarks._surfaces import (
     section,
     surface_section,
 )
-from benchmarks.placement_rest import _rigid
-from cunibs import Coil, Subject
 from cunibs.placement.clearance import pose_clearances
 
 TARGET = "C3"
@@ -77,16 +75,15 @@ def run(ctx: _run.Context) -> dict:
     if cohort is None:
         raise RuntimeError("run placement_rest first")
     sid = _subject(cohort)
-    path = ctx.data.mesh(sid)
-    subject = Subject.from_mesh(path)
+    subject = ctx.data.subject(sid)
     mesh = subject.mesh
 
     arrays: dict[str, np.ndarray] = {}
     values: dict = {"subject": sid, "target": TARGET, "coils": {}}
     for name in COILS:
-        coil = Coil.load(name)
-        (rest,) = _data.placements(subject, path, labels=(TARGET,), coil=coil)
-        (rigid,) = _rigid(subject, path, [rest])
+        coil = _data.load_coil(name)
+        (rest,) = _data.placements(subject, labels=(TARGET,), coil=coil)
+        (rigid,) = _data.fixed_offset_frames(subject, [rest])
         clear = pose_clearances(subject.context, coil, np.stack([rest.matrix, rigid]))
         origin = rigid[:3, 3]
         e1, deep = deepest_direction(mesh, coil, rigid)

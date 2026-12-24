@@ -18,18 +18,17 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _measure, _run
-from cunibs import Coil
 
 PLACEMENTS = 64
 
 
 def run(ctx: _run.Context) -> dict:
-    sid, path, subject = _data.reference(ctx)
-    coil = Coil.load(_data.COIL)
+    sid, subject = _data.reference(ctx)
+    coil = _data.load_coil()
     n = 16 if ctx.quick else PLACEMENTS
     repeats = 2 if ctx.quick else 5
     angles = _data.HANDLE_ANGLE_DEG + 360.0 * np.arange(n) / n
-    placements = _data.placements(subject, path, labels=("C3",), angles_deg=angles)
+    placements = _data.placements(subject, labels=("C3",), angles_deg=angles)
 
     def sweep() -> None:
         for _ in subject.iter_simulate(coil, placements, _data.DIDT, magnitude=True):

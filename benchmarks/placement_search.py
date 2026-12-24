@@ -27,8 +27,7 @@ import dataclasses
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
-from cunibs import Coil, Subject
-from cunibs.adm import build_reciprocity, evaluate_frames, optimize_placement, resolve_target
+from cunibs.adm import build_reciprocity, evaluate_frames, optimize_placement
 from cunibs.placement.clearance import pose_clearances
 from cunibs.placement.contact import press_frames
 
@@ -69,21 +68,20 @@ def _grid(subject, coil, roi, clearance_mm: float) -> np.ndarray:
     )
 
 
-def _rigid_best(subject, coil, recip, target):
+def _rigid_best(subject, coil, recip, center_mm):
     """The fixed-offset grid search over the 49-position disc: its pose and objective."""
     best = optimize_placement(
         recip,
         coil,
-        _objective.candidate_centers(subject, target.position_mm),
+        _objective.candidate_centers(subject, center_mm),
         distance_mm=_data.DISTANCE_MM,
         didt=_data.DIDT,
     )
     return np.asarray(best.best_pose, dtype=np.float64), float(best.best_objective)
 
 
-def _case(subject, path, coil, full, label) -> dict:
-    target = _objective.cortical_target(subject, path, label)
-    roi = resolve_target(subject, target)
+def _case(subject, coil, full, label) -> tuple[dict, dict]:
+    (center,), (roi,) = _data.roi_centers(subject, (label,)), _data.rois(subject, (label,))
 
     found = subject.target(coil, roi, clearance_mm=_data.CLEARANCE_MM, didt=_data.DIDT)
     oracle = subject.target(
@@ -99,10 +97,10 @@ def _case(subject, path, coil, full, label) -> dict:
     grid = _grid(subject, coil, roi, _data.CLEARANCE_MM)
     recip = build_reciprocity(subject, roi)
     grid_exact = np.linalg.norm(evaluate_frames(recip, coil, grid, _data.DIDT), axis=1)
-    rigid_pose, rigid_claimed = _rigid_best(subject, coil, recip, target)
+    rigid_pose, rigid_claimed = _rigid_best(subject, coil, recip, center)
     rigid_clear = float(pose_clearances(subject.context, coil, rigid_pose)[0])
 
-    (standard,) = _data.placements(subject, path, labels=(label,), coil=coil)
+    (standard,) = _data.placements(subject, labels=(label,), coil=coil)
     poses = np.stack([found.pose.matrix, oracle.pose.matrix, standard.matrix])
     forward = _objective.forward_objective(subject, coil, np.concatenate([poses, grid]), roi)
     at_found, at_oracle, at_standard = forward[:3]
@@ -196,16 +194,15 @@ def run(ctx: _run.Context) -> dict:
     ids, labels, coils = subjects(ctx), _data.TARGETS, COILS
     if ctx.quick:
         ids, labels, coils = ctx.data.subjects[:1], labels[:1], (_data.COIL,)
-    loaded = {name: Coil.load(name) for name in coils}
+    loaded = {name: _data.load_coil(name) for name in coils}
     full = {name: _own_dipoles(coil) for name, coil in loaded.items()}
 
     cases, arrays = [], []
     for sid in ids:
-        path = ctx.data.mesh(sid)
-        subject = Subject.from_mesh(path)
+        subject = ctx.data.subject(sid)
         for name, coil in loaded.items():
             for label in labels:
-                a, row = _case(subject, path, coil, full[name], label)
+                a, row = _case(subject, coil, full[name], label)
                 case = {"subject": sid, "coil": name, **row}
                 cases.append(case)
                 arrays.append(a)

@@ -14,8 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 
-import cunibs
-from benchmarks import _data, _objective, _run
+from benchmarks import _data, _run
 from benchmarks._surfaces import GM_SURFACE, bounding_tet
 from cunibs.uq import ConductivityUQConfig
 
@@ -26,17 +25,16 @@ QUICK_DRAWS = 20
 
 def run(ctx: _run.Context) -> dict:
     n_draws = QUICK_DRAWS if ctx.quick else N_DRAWS
-    sid, path, subject = _data.reference(ctx)
+    sid, subject = _data.reference(ctx)
     mesh = subject.mesh
-    coil = cunibs.Coil.load(_data.COIL)
+    coil = _data.load_coil()
 
-    (rest,) = _data.placements(subject, path, labels=("C3",))
-    target = _objective.cortical_target(subject, path, "C3")
+    (rest,) = _data.placements(subject, labels=("C3",))
+    (center,) = _data.roi_centers(subject, ("C3",))
     uq = subject.simulate_conductivity_uq(
         coil, rest, ConductivityUQConfig(n_samples=n_draws), _data.DIDT, moments=True
     )
 
-    center = np.asarray(target.position_mm, dtype=np.float64)
     nodes = mesh.nodes_mm
     gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
     tris = mesh.surf_tris[mesh.surf_tags == GM_SURFACE]

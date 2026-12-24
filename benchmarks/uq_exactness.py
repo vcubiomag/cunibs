@@ -11,9 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from benchmarks import _data, _objective, _run
-from cunibs import Coil
-from cunibs.adm import resolve_target
+from benchmarks import _data, _run
 from cunibs.fem import ensure_recovery
 from cunibs.uq import (
     ConductivityUQConfig,
@@ -30,10 +28,10 @@ def _paired(fast: np.ndarray, ref: np.ndarray) -> float:
 
 
 def run(ctx: _run.Context) -> dict:
-    sid, path, subject = _data.reference(ctx)
-    coil = Coil.load(_data.COIL)
-    (placement,) = _data.placements(subject, path, labels=("C3",))
-    roi = resolve_target(subject, _objective.cortical_target(subject, path, "C3"))
+    sid, subject = _data.reference(ctx)
+    coil = _data.load_coil()
+    (placement,) = _data.placements(subject, labels=("C3",))
+    (roi,) = _data.rois(subject, ("C3",))
     operator = ensure_recovery(subject.context, "harmonic")
     n = 20 if ctx.quick else N_DRAWS
     draws = ConductivityUQConfig(n_samples=n).draw(np.unique(subject.mesh.tet_tags).tolist())

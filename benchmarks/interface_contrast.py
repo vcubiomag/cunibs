@@ -23,7 +23,6 @@ import cupyx
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
-from cunibs import Subject
 from cunibs.fem import TISSUE_CONDUCTIVITY
 
 EDGES = (1.0, 2.0, 5.0, 20.0, 100.0)
@@ -55,7 +54,7 @@ def run(ctx: _run.Context) -> dict:
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
     per_subject, peaks = [], []
     for sid in subjects:
-        subject = Subject.from_mesh(ctx.data.mesh(sid))
+        subject = ctx.data.subject(sid)
         node, tet = _contrast(subject)
         gm = subject.mesh.tet_tags == _data.GRAY_MATTER
         per_subject.append(

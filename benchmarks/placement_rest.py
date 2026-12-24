@@ -18,40 +18,27 @@ from __future__ import annotations
 
 import math
 
-import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
-from cunibs import Coil, Subject, bundled_coils
-from cunibs.adm import resolve_target
-from cunibs.fem.placement import compute_coil_transforms
-from cunibs.head import read_cap
+from cunibs import bundled_coils
 from cunibs.placement.clearance import pose_clearances
 
 
-def _rigid(subject, cap_path, poses) -> np.ndarray:
-    """The fixed-offset frame at each resting placement's site, with its handle direction."""
-    cap = read_cap(cap_path)
-    centers = np.stack([cap[p.site.center] for p in poses])
-    handles = centers + 20.0 * np.stack([p.rotation[:, 1] for p in poses])
-    return cp.asnumpy(
-        compute_coil_transforms(subject.context, centers, handles, _data.DISTANCE_MM)
-    )
-
-
-def _subject(subject, path, coils, labels) -> list[dict]:
+def _subject(subject, names, labels) -> list[dict]:
+    rois = _data.rois(subject, labels)
     rows = []
-    for name, coil in coils:
-        rest = _data.placements(subject, path, labels=labels, coil=coil)
-        rigid = _rigid(subject, path, rest)
+    for name in names:
+        coil = _data.load_coil(name)
+        rest = _data.placements(subject, labels=labels, coil=coil)
+        rigid = _data.fixed_offset_frames(subject, rest)
         rigid_clear = pose_clearances(subject.context, coil, rigid)
-        for i, (label, pose) in enumerate(zip(labels, rest, strict=True)):
+        for i, (label, pose, roi) in enumerate(zip(labels, rest, rois, strict=True)):
             ratio = math.nan
             # A frame deep in the head can put a dipole on a node, where the source overflows fp32;
             # its field is not a coil's anyway, so only frames whose casing clears the scalp are
             # solved.
             if rigid_clear[i] >= 0.0:
-                roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
                 obj = _objective.forward_objective(
                     subject, coil, np.stack([pose.matrix, rigid[i]]), roi
                 )
@@ -114,14 +101,12 @@ def run(ctx: _run.Context) -> dict:
     if ctx.quick:
         subjects, labels = subjects[:1], labels[:2]
         names = [_data.COIL, "MagStim_D70", "MagStim_DCC"]
-    coils = [(n, Coil.load(n)) for n in names]
-    shaped = {n: bool(np.any(c.moments[:, :2])) for n, c in coils}
+    shaped = {n: bool(np.any(_data.load_coil(n).moments[:, :2])) for n in names}
 
     rows = []
     for sid in subjects:
-        path = ctx.data.mesh(sid)
-        subject = Subject.from_mesh(path)
-        rows.extend({"subject": sid, **r} for r in _subject(subject, path, coils, labels))
+        subject = ctx.data.subject(sid)
+        rows.extend({"subject": sid, **r} for r in _subject(subject, names, labels))
         subject.free()
         n_in = sum(r["rigid_clearance_mm"] < 0.0 for r in rows if r["subject"] == sid)
         print(f"{sid}: {n_in} fixed-offset placements inside the head", flush=True)
@@ -133,7 +118,7 @@ def run(ctx: _run.Context) -> dict:
     return {
         "n_subjects": len(subjects),
         "targets": list(labels),
-        "n_coils": len(coils),
+        "n_coils": len(names),
         "clearance_mm": _data.CLEARANCE_MM,
         "rigid_distance_mm": _data.DISTANCE_MM,
         "rest_clearance_mm": {"min": float(rest_clear.min()), "max": float(rest_clear.max())},

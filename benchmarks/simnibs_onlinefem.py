@@ -28,7 +28,6 @@ import numpy as np
 
 from benchmarks import _data, _fields, _run
 from benchmarks._simnibs import conductivity_draws, host_tag, medians, mesh_arrays
-from cunibs import Coil
 
 # 0 is every CPU the SimNIBS process may use, which only that host knows.
 THREADS = (1, 4, 8, 16, 0)
@@ -59,16 +58,15 @@ def _summary(meta: dict) -> dict:
 
 
 def run(ctx: _run.Context) -> dict | None:
-    sid, path, subject = _data.reference(ctx)
+    sid, subject = _data.reference(ctx)
     mesh = mesh_arrays(subject.mesh)
     placements = _data.placements(
         subject,
-        path,
         labels=("C3",),
         angles_deg=_data.HANDLE_ANGLE_DEG + np.arange(PLACEMENTS) * 30,
     )
-    frames = _data.frames(subject, placements)
-    (roi,) = _data.rois(subject, path, ("C3",))
+    frames = _data.frames(placements)
+    (roi,) = _data.rois(subject, ("C3",))
     roi_tets = cp.asnumpy(roi.elem_idx).astype(np.int64)
 
     # (threads, source at element centroids, sampled coil). The thread sweep runs on Cao et al.'s
@@ -114,7 +112,7 @@ def run(ctx: _run.Context) -> dict | None:
     sampling_error = None
     if sampled_field is not None:
         result = subject.simulate(
-            Coil.load(_data.COIL), placements[0], _data.DIDT, magnitude=True, recovery="raw"
+            _data.load_coil(), placements[0], _data.DIDT, magnitude=True, recovery="raw"
         )
         # The sampled coil's interpolation error sits next to the windings, in the scalp, so it is
         # measured in gray matter, where a study reads the field.

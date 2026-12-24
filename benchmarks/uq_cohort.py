@@ -22,9 +22,7 @@ import itertools
 
 import numpy as np
 
-from benchmarks import _data, _fields, _objective, _run
-from cunibs import Coil, Subject
-from cunibs.adm import resolve_target
+from benchmarks import _data, _fields, _run
 from cunibs.fem import ensure_recovery
 from cunibs.mesh import VOLUME_KEY_TO_LABEL
 from cunibs.uq import (
@@ -158,7 +156,7 @@ def _between_targets(pairs: list[dict], subjects, labels) -> dict | None:
 
 
 def run(ctx: _run.Context) -> dict:
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     subjects, labels, n = ctx.data.subjects, _data.TARGETS, N_DRAWS
     if ctx.quick:
         subjects, labels, n = subjects[:1], labels[:2], 120
@@ -169,8 +167,7 @@ def run(ctx: _run.Context) -> dict:
     moments: dict = {o: [] for o in SHARE}
     rebuilds = 0
     for sid in subjects:
-        path = ctx.data.mesh(sid)
-        subject = Subject.from_mesh(path)
+        subject = ctx.data.subject(sid)
         draws = config.draw(np.unique(subject.mesh.tet_tags).tolist())
         pre = build_conductivity_uq_precompute(subject.context, draws.tags)
         operator = ensure_recovery(subject.context, "harmonic")
@@ -184,10 +181,9 @@ def run(ctx: _run.Context) -> dict:
         _, members, outputs = groups.setdefault(
             draws.tags, (draws.sigma, [], {o: {} for o in SOBOL})
         )
-        for placement, label in zip(
-            _data.placements(subject, path, labels), labels, strict=True
+        for label, placement, roi in zip(
+            labels, _data.placements(subject, labels), _data.rois(subject, labels), strict=True
         ):
-            roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
             r = run_conductivity_uq(
                 pre, coil, placement, draws,
                 didt=_data.DIDT, record_rois={"roi": roi}, percentiles=PERCENTILES,

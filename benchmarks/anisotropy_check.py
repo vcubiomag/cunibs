@@ -31,7 +31,6 @@ import cupyx.scipy.sparse as csp
 import numpy as np
 
 from benchmarks import _data, _exact, _run
-from cunibs import Coil
 from cunibs.fem.potential import prepare_solver, solve_potential
 
 WHITE_MATTER = 1
@@ -112,10 +111,10 @@ def _field(v, g, tet_nodes, nodal_dadt):
 
 
 def run(ctx: _run.Context) -> dict:
-    sid, path, subject = _data.reference(ctx)
-    coil = Coil.load(_data.COIL)
+    sid, subject = _data.reference(ctx)
+    coil = _data.load_coil()
     labels = _data.TARGETS[:1] if ctx.quick else _data.TARGETS
-    poses = _data.placements(subject, path, labels=labels)
+    poses = _data.placements(subject, labels=labels)
     sc = subject.context
     nodes, tets, tags, n = sc.nodes_mm, sc.tet_nodes, sc.tet_tags, sc.n_nodes
     g, vols = map(cp.asarray, _exact.p1_gradients(cp.asnumpy(nodes), cp.asnumpy(tets)))

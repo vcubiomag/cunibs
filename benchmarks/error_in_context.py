@@ -25,14 +25,14 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
-from cunibs import Coil, Subject
+from cunibs import Subject
 from cunibs.fem import ensure_recovery, solve_placements_block
 
 
 def _rung(rung: _data.Rung, frames: np.ndarray, centers: np.ndarray) -> dict:
     subject = Subject.from_mesh(rung.path)
     try:
-        coil = Coil.load(_data.COIL)
+        coil = _data.load_coil()
         recovery = ensure_recovery(subject.context, "harmonic")
         mesh = subject.mesh
         w = _fields.tet_volumes(mesh.nodes_mm, mesh.tet_nodes)
@@ -70,11 +70,10 @@ def _change(coarse: dict, fine: dict, labels) -> dict:
 
 def _mesh_resolution(ctx: _run.Context) -> dict | None:
     labels = _data.TARGETS[:1] if ctx.quick else _data.TARGETS
-    path = ctx.data.mesh(ctx.data.ladder[0].subject)
-    subject = Subject.from_mesh(path)
-    placements = _data.placements(subject, path, labels=labels)
-    frames = _data.frames(subject, placements)
-    centers = _data.roi_centers(subject, path, labels)
+    _, subject = _data.reference(ctx)
+    placements = _data.placements(subject, labels=labels)
+    frames = _data.frames(placements)
+    centers = _data.roi_centers(subject, labels)
     subject.free()
 
     ladder = ctx.data.ladder

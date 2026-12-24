@@ -21,7 +21,7 @@ import numpy as np
 from benchmarks import _data, _exact, _fields, _measure, _run
 from benchmarks._simnibs import mesh_arrays
 from cunibs import RECOVERY_MODES as MODES
-from cunibs import Coil, Placement, Subject
+from cunibs import Placement, Subject
 
 SUBDIVISIONS = (2, 3, 4, 5)
 CLEARANCE_MM = 10.0
@@ -37,7 +37,7 @@ def _level(ctx: _run.Context, subdivisions: int, coil) -> dict:
     placement = subject.place(
         coil, Placement([0.0, 0.0, radius], 180.0, clearance_mm=CLEARANCE_MM)
     )
-    frame = _data.frames(subject, [placement])[0]
+    frame = _data.frames([placement])[0]
     dipoles = coil.positions_m * 1e3 @ frame[:3, :3].T + frame[:3, 3]
     exact = _exact.induced_e(
         mesh.tet_barycenters_mm, dipoles, coil.moments @ frame[:3, :3].T, _data.DIDT
@@ -78,7 +78,7 @@ def _level(ctx: _run.Context, subdivisions: int, coil) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     rows = [_level(ctx, s, coil) for s in SUBDIVISIONS[: 3 if ctx.quick else None]]
     h = [r["h_mm"] for r in rows]
     return {

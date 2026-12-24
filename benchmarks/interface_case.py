@@ -25,7 +25,6 @@ import numpy as np
 from benchmarks import _data, _run
 from benchmarks.jump_residual import interface_faces
 from cunibs import RECOVERY_MODES as MODES
-from cunibs import Coil, Subject
 from cunibs.fem import TISSUE_CONDUCTIVITY, outer_boundary_nodes
 
 NODAL = MODES[1:]
@@ -66,16 +65,15 @@ def run(ctx: _run.Context) -> dict:
     if payoff is None:
         raise RuntimeError("run recovery_in_practice on this machine first")
     case = _case(payoff)
-    path = ctx.data.mesh(case["subject"])
-    subject = Subject.from_mesh(path)
-    (placement,) = _data.placements(subject, path, labels=(case["target"],))
+    subject = ctx.data.subject(case["subject"])
+    (placement,) = _data.placements(subject, labels=(case["target"],))
     mesh = subject.mesh
     tets, tags = mesh.tet_nodes.astype(np.int64), mesh.tet_tags
     node, normal = _interface_normals(mesh.nodes_mm, tets, tags)
     surface = cp.asnumpy(outer_boundary_nodes(subject.context))
     gm = tags == _data.GRAY_MATTER
 
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     magn, side = {}, {}
     for mode in MODES:
         r = subject.simulate(

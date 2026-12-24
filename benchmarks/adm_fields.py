@@ -30,8 +30,7 @@ from benchmarks._surfaces import (
     surface_section,
 )
 from benchmarks.rigid_sections import deepest_direction
-from cunibs import Coil, CoilIntersectsHeadWarning, CoilPose
-from cunibs.adm import resolve_target
+from cunibs import CoilIntersectsHeadWarning, CoilPose
 from cunibs.placement.clearance import pose_clearances
 
 COIL = "MagVenture_C-B70"
@@ -40,14 +39,13 @@ SECTION_RADIUS_MM = 150.0
 
 
 def run(ctx: _run.Context) -> dict | None:
-    sid, path, subject = _data.reference(ctx)
+    sid, subject = _data.reference(ctx)
     mesh = subject.mesh
-    coil = Coil.load(COIL)
-    (placement,) = _data.placements(subject, path, labels=("C3",))
-    target = _objective.cortical_target(subject, path, "C3")
-    roi = resolve_target(subject, target)
+    coil = _data.load_coil(COIL)
+    (placement,) = _data.placements(subject, labels=("C3",))
+    (center,), (roi,) = _data.roi_centers(subject, ("C3",)), _data.rois(subject, ("C3",))
 
-    params = adm_crosscode.request(ctx, COIL, target)
+    params = adm_crosscode.request(ctx, COIL, center)
     response = ctx.simnibs.call("adm", params, **mesh_arrays(mesh))
     if response is None:
         return None
@@ -67,7 +65,6 @@ def run(ctx: _run.Context) -> dict | None:
     nodes = mesh.nodes_mm
     gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
     tris = mesh.surf_tris[mesh.surf_tags == GM_SURFACE]
-    center = np.asarray(target.position_mm, float)
     tris = tris[np.linalg.norm(nodes[tris].mean(axis=1) - center, axis=1) <= RADIUS_MM]
     elem = gm_tets[bounding_tet(tris, mesh.tet_nodes[gm_tets])]
     used, local = np.unique(tris, return_inverse=True)

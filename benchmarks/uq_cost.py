@@ -20,9 +20,7 @@ import dataclasses
 import cupy as cp
 import numpy as np
 
-from benchmarks import _data, _measure, _objective, _run
-from cunibs import Coil
-from cunibs.adm import resolve_target
+from benchmarks import _data, _measure, _run
 from cunibs.fem import ensure_recovery
 from cunibs.fem.assembly import TISSUE_CONDUCTIVITY, fill_stiffness, stiffness_pattern
 from cunibs.fem.potential import prepare_solver
@@ -67,10 +65,10 @@ def _naive_draw(subject, coil, placement, operator, tags):
 
 
 def run(ctx: _run.Context) -> dict:
-    sid, path, subject = _data.reference(ctx)
-    coil = Coil.load(_data.COIL)
-    (placement,) = _data.placements(subject, path, labels=("C3",))
-    roi = resolve_target(subject, _objective.cortical_target(subject, path, "C3"))
+    sid, subject = _data.reference(ctx)
+    coil = _data.load_coil()
+    (placement,) = _data.placements(subject, labels=("C3",))
+    (roi,) = _data.rois(subject, ("C3",))
     operator = ensure_recovery(subject.context, "harmonic")
     mesh_tags = np.unique(subject.mesh.tet_tags).tolist()
     tags = ConductivityUQConfig(n_samples=1).draw(mesh_tags).tags

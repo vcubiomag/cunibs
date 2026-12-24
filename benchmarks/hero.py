@@ -20,10 +20,8 @@ from __future__ import annotations
 import cupy as cp
 import numpy as np
 
-import cunibs
 from benchmarks import _data, _objective, _run
 from benchmarks._surfaces import GM_SURFACE, SKIN_SURFACE, bounding_tet
-from cunibs.adm import resolve_target
 from cunibs.fem import MAX_BLOCK, solve_placements_block
 from cunibs.placement.contact import press_frames
 from cunibs.uq import ConductivityUQConfig
@@ -58,13 +56,12 @@ def run(ctx: _run.Context) -> dict:
     radius_mm = QUICK_SWEEP_RADIUS_MM if ctx.quick else SWEEP_RADIUS_MM
     angle_deg = QUICK_SWEEP_ANGLE_DEG if ctx.quick else SWEEP_ANGLE_DEG
     n_draws = QUICK_DRAWS if ctx.quick else N_DRAWS
-    sid, path, subject = _data.reference(ctx)
+    sid, subject = _data.reference(ctx)
     mesh = subject.mesh
-    coil = cunibs.Coil.load(_data.COIL)
+    coil = _data.load_coil()
 
-    (rest,) = _data.placements(subject, path, labels=("C3",))
-    target = _objective.cortical_target(subject, path, "C3")
-    roi = resolve_target(subject, target)
+    (rest,) = _data.placements(subject, labels=("C3",))
+    (center,), (roi,) = _data.roi_centers(subject, ("C3",)), _data.rois(subject, ("C3",))
 
     rest_field = subject.simulate(coil, rest, _data.DIDT, magnitude=True).magnE
 
@@ -106,7 +103,7 @@ def run(ctx: _run.Context) -> dict:
         opt_frame=found.pose.matrix,
         coil_positions_mm=coil.positions_m * 1e3,
         coil_moments=coil.moments,
-        roi_center_mm=np.asarray(target.position_mm, dtype=np.float64),
+        roi_center_mm=center,
         press_origin=press.origin,
         press_t1=press.t1,
         press_t2=press.t2,

@@ -12,15 +12,14 @@ from __future__ import annotations
 import cupy as cp
 
 from benchmarks import _data, _fields, _run
-from cunibs import Coil
 
 REFERENCE = 1e-12
 
 
 def run(ctx: _run.Context) -> dict:
-    sid, path, subject = _data.reference(ctx)
-    coil = Coil.load(_data.COIL)
-    (placement,) = _data.placements(subject, path, labels=("C3",))
+    sid, subject = _data.reference(ctx)
+    coil = _data.load_coil()
+    (placement,) = _data.placements(subject, labels=("C3",))
     solver = subject.context.solver
     mesh = subject.mesh
     gm = mesh.tet_tags == _data.GRAY_MATTER

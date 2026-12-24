@@ -25,8 +25,6 @@ import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run, placement_search
 from benchmarks._simnibs import mesh_arrays
-from cunibs import Coil, Subject
-from cunibs.adm import resolve_target
 from cunibs.placement.clearance import pose_clearances
 
 COILS = ("MagVenture_C-B70", "MagStim_D70")
@@ -163,17 +161,14 @@ def run(ctx: _run.Context) -> dict | None:
         "fem_evaluation_cutoff": FEM_EVALUATION_CUTOFF,
         **budget,
     }
-    loaded = {name: Coil.load(name) for name in coils}
 
     cases = []
     for sid in subjects:
-        path = ctx.data.mesh(sid)
-        subject = Subject.from_mesh(path)
+        subject = ctx.data.subject(sid)
         mesh = mesh_arrays(subject.mesh)
-        for label in labels:
-            roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
+        for label, roi in zip(labels, _data.rois(subject, labels), strict=True):
             roi_tets = roi.elem_idx.get().astype(np.int64)
-            for name, coil in loaded.items():
+            for name in coils:
                 responses = {
                     g: ctx.simnibs.call(
                         "flex",
@@ -185,7 +180,7 @@ def run(ctx: _run.Context) -> dict | None:
                 }
                 if any(r is None for r in responses.values()):
                     continue
-                case = _case(subject, coil, roi, responses)
+                case = _case(subject, _data.load_coil(name), roi, responses)
                 cases.append({"subject": sid, "target": label, "coil": name, **case})
                 sn = case["mean_vector"]
                 equal = sn["gain_at_equal_clearance"]

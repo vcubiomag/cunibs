@@ -25,14 +25,17 @@ interface; each group is normalised by its own scale.
 from __future__ import annotations
 
 from itertools import combinations
+from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _exact, _measure, _run
 from benchmarks.recovery_in_practice import median_ci
-from cunibs import Coil, Subject
 from cunibs.fem import outer_boundary_nodes
+
+if TYPE_CHECKING:
+    from cunibs import Subject
 
 NODAL = ("harmonic", "spr_tissue", "spr_global")
 STRATIFIED = NODAL[:2]
@@ -189,9 +192,8 @@ def _manufactured(geometry: str, quick: bool) -> dict:
     }
 
 
-def _subject(sid: str, path, coil) -> list[dict]:
-    subject = Subject.from_mesh(path)
-    placements = _data.placements(subject, path)
+def _subject(sid: str, subject: Subject, coil) -> list[dict]:
+    placements = _data.placements(subject)
     cases = [{"subject": sid, "target": t} for t in _data.TARGETS]
     mesh, g = subject.mesh, None
     for mode in (*NODAL, "raw"):
@@ -280,9 +282,9 @@ def _cohort(cases: list[dict]) -> dict:
 
 def run(ctx: _run.Context) -> dict:
     mms = {g: _manufactured(g, ctx.quick) for g in ("planar", "sphere")}
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
-    cases = [c for sid in subjects for c in _subject(sid, ctx.data.mesh(sid), coil)]
+    cases = [c for sid in subjects for c in _subject(sid, ctx.data.subject(sid), coil)]
     cohort = _cohort(cases)
     floor = dict(zip(mms["sphere"]["h_mm"], mms["sphere"]["exact_floor"], strict=True))
     if 1.25 in floor:

@@ -19,22 +19,22 @@ import time
 
 from benchmarks import _data, _measure, _run
 from benchmarks._simnibs import mesh_arrays
-from cunibs import Coil, Subject
 
 PROCESSES = (1, 2, 4, 8, 16)
 SOLVERS = ("hypre", "pardiso")
 GPU_RUNS = 10
 
 
-def _gpu_pairs_per_hour(ctx: _run.Context, coil, path) -> dict:
+def _gpu_pairs_per_hour(ctx: _run.Context, sid: str) -> dict:
     runs = 2 if ctx.quick else GPU_RUNS
+    coil = _data.load_coil()
     # Read once untimed, so the pace measures the work rather than whether the file is cached.
-    path.read_bytes()
+    ctx.data.mesh(sid).read_bytes()
     _measure.sync()
     t0 = time.perf_counter()
     for _ in range(runs):
-        subject = Subject.from_mesh(path)
-        list(subject.iter_simulate(coil, _data.placements(subject, path)))
+        subject = ctx.data.subject(sid)
+        list(subject.iter_simulate(coil, _data.placements(subject)))
         subject.free()
     _measure.sync()
     wall = time.perf_counter() - t0
@@ -48,9 +48,9 @@ def _gpu_pairs_per_hour(ctx: _run.Context, coil, path) -> dict:
 
 
 def run(ctx: _run.Context) -> dict | None:
-    sid, path, subject = _data.reference(ctx)
+    sid, subject = _data.reference(ctx)
     mesh = mesh_arrays(subject.mesh)
-    frames = _data.frames(subject, _data.placements(subject, path))
+    frames = _data.frames(_data.placements(subject))
     subject.free()
 
     node, host = [], None
@@ -82,7 +82,7 @@ def run(ctx: _run.Context) -> dict | None:
         return None
 
     best = max(node, key=lambda r: r["pairs_per_hour_per_core"])
-    gpu = _gpu_pairs_per_hour(ctx, Coil.load(_data.COIL), path)
+    gpu = _gpu_pairs_per_hour(ctx, sid)
     cores_per_gpu = gpu["pairs_per_hour"] / best["pairs_per_hour_per_core"]
     return {
         "subject": sid,

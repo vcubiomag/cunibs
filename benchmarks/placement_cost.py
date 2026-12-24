@@ -18,15 +18,14 @@ the timed ones.
 from __future__ import annotations
 
 import contextlib
+from functools import partial
 from typing import TYPE_CHECKING
 from unittest import mock
 
 import numpy as np
 
-import cunibs
-from benchmarks import _data, _measure, _objective, _run
-from cunibs import Coil, CoilPose
-from cunibs.adm import resolve_target
+from benchmarks import _data, _measure, _run
+from cunibs import CoilPose, Placement
 from cunibs.placement import search
 
 if TYPE_CHECKING:
@@ -73,28 +72,24 @@ def _stage_times(run: Callable[[], object]) -> dict[str, float]:
 
 
 def run(ctx: _run.Context) -> dict:
-    sid, path, subject = _data.reference(ctx)
+    sid, subject = _data.reference(ctx)
     labels, coils = (_data.TARGETS[:2], COILS[1:2]) if ctx.quick else (_data.TARGETS, COILS)
     n_place = 20 if ctx.quick else 100
     n_search = 3 if ctx.quick else 10
 
     rows = []
     for name in coils:
-        coil = Coil.load(name)
-        sites = [cunibs.Placement(label, _data.HANDLE_ANGLE_DEG) for label in labels]
-        rests = _data.placements(subject, path, labels=labels, coil=coil)
-        place = _measure.timed(lambda c=coil, s=sites[0]: subject.place(c, s), n_place)
-        place_all = _measure.timed(lambda c=coil, s=sites: subject.place(c, s), n_place // 4)
+        coil = _data.load_coil(name)
+        sites = [Placement(label, _data.HANDLE_ANGLE_DEG) for label in labels]
+        rests = _data.placements(subject, labels=labels, coil=coil)
+        place = _measure.timed(partial(subject.place, coil, sites[0]), n_place)
+        place_all = _measure.timed(partial(subject.place, coil, sites), n_place // 4)
         bare = CoilPose(rests[0].matrix)
-        check = _measure.timed(lambda c=coil, p=bare: subject.clearance(c, p), n_place)
-        for label in labels:
-            roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
-
-            def search(c=coil, r=roi):
-                return subject.target(c, r, didt=_data.DIDT)
-
-            total = _measure.timed(search, n_search, warmup=2)
-            stages = [_stage_times(search) for _ in range(n_search)]
+        check = _measure.timed(partial(subject.clearance, coil, bare), n_place)
+        for label, roi in zip(labels, _data.rois(subject, labels), strict=True):
+            find = partial(subject.target, coil, roi, didt=_data.DIDT)
+            total = _measure.timed(find, n_search, warmup=2)
+            stages = [_stage_times(find) for _ in range(n_search)]
             rows.append(
                 {
                     "coil": name,

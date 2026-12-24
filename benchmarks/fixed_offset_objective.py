@@ -24,9 +24,6 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
-from benchmarks.placement_rest import _rigid
-from cunibs import Coil, Subject
-from cunibs.adm import resolve_target
 from cunibs.placement.clearance import pose_clearances
 
 COILS = (_data.COIL, "MagStim_D70")
@@ -46,16 +43,17 @@ def _nearest_node_mm(nodes_mm, coil, frame: np.ndarray) -> float:
     return best
 
 
-def _subject(subject, path, coils, labels) -> list[dict]:
+def _subject(subject, labels) -> list[dict]:
     rows = []
-    for name, coil in coils:
-        rest = _data.placements(subject, path, labels=labels, coil=coil)
-        rigid = _rigid(subject, path, rest)
+    rois = _data.rois(subject, labels)
+    for name in COILS:
+        coil = _data.load_coil(name)
+        rest = _data.placements(subject, labels=labels, coil=coil)
+        rigid = _data.fixed_offset_frames(subject, rest)
         clear = pose_clearances(subject.context, coil, rigid)
-        for i, (label, pose) in enumerate(zip(labels, rest, strict=True)):
+        for i, (label, pose, roi) in enumerate(zip(labels, rest, rois, strict=True)):
             if clear[i] >= 0.0:
                 continue
-            roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
             obj = _objective.forward_objective(
                 subject, coil, np.stack([pose.matrix, rigid[i]]), roi
             )
@@ -127,13 +125,11 @@ def run(ctx: _run.Context) -> dict:
     subjects, labels = ctx.data.subjects, _data.TARGETS
     if ctx.quick:
         subjects, labels = subjects[:2], labels[:2]
-    coils = [(n, Coil.load(n)) for n in COILS]
 
     rows = []
     for sid in subjects:
-        path = ctx.data.mesh(sid)
-        subject = Subject.from_mesh(path)
-        rows += [{"subject": sid, **r} for r in _subject(subject, path, coils, labels)]
+        subject = ctx.data.subject(sid)
+        rows += [{"subject": sid, **r} for r in _subject(subject, labels)]
         subject.free()
         print(f"{sid}: {sum(r['subject'] == sid for r in rows)} sites inside", flush=True)
 

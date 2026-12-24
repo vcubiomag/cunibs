@@ -15,16 +15,15 @@ import numpy as np
 from benchmarks import _data, _run
 from benchmarks._simnibs import mesh_arrays
 from benchmarks._surfaces import GM_SURFACE, bounding_tet
-from cunibs import Coil
 
 RADIUS_MM = 40.0
 
 
 def run(ctx: _run.Context) -> dict | None:
-    sid, path, subject = _data.reference(ctx)
+    sid, subject = _data.reference(ctx)
     mesh = subject.mesh
-    placements = _data.placements(subject, path)
-    frames = _data.frames(subject, placements)
+    placements = _data.placements(subject)
+    frames = _data.frames(placements)
     response = ctx.simnibs.call(
         "forward",
         {
@@ -41,12 +40,12 @@ def run(ctx: _run.Context) -> dict | None:
         return None
     simnibs = np.linalg.norm(response[1]["E"][0], axis=1)
 
-    coil = Coil.load(_data.COIL)
+    coil = _data.load_coil()
     raw = subject.simulate(
         coil, placements[0], _data.DIDT, magnitude=True, recovery="raw"
     ).magnE
 
-    (center,) = _data.roi_centers(subject, path, ("C3",))
+    (center,) = _data.roi_centers(subject, ("C3",))
     nodes = mesh.nodes_mm
     gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
     tris = mesh.surf_tris[mesh.surf_tags == GM_SURFACE]
