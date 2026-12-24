@@ -38,7 +38,7 @@ _CAP_BOTTOM = -0.3
 _CAP_RADIUS_MM = 150.0
 # Rows the projection onto the basis sums at a time: few enough that the runs cover the device, and
 # enough that adding the runs up is short.
-_RUN_ROWS = 1024
+_RUN_ROWS = 512
 # Energy below which a new direction counts as already spanned, as a fraction of the energy the
 # block held before projection. The fp32 Gram eigenvalues carry noise of about 1e-7 of that energy,
 # and normalising a direction this small would blow its rounding error up.
