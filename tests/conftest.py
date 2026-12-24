@@ -285,7 +285,8 @@ def _boundary_faces(tets: np.ndarray, nodes: np.ndarray | None = None) -> np.nda
     _, inverse, counts = np.unique(
         np.sort(corners, axis=1), axis=0, return_inverse=True, return_counts=True
     )
-    keep = counts[inverse] == 1
+    # NumPy 2.0 returns the inverse as a column, later releases as a vector.
+    keep = counts[inverse.reshape(-1)] == 1
     faces, opposite = corners[keep], opposite[keep]
     if nodes is None:
         return faces
