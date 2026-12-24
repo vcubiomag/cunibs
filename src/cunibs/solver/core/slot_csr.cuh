@@ -53,11 +53,6 @@ struct Quad {
 };
 constexpr int kQuad = 4;
 
-// Rows of K values a lane gathers before it folds the first. More of them hide more latency, but
-// each holds its values in registers, and past some 32 registers a thread fewer warps fit on an SM.
-template <int K>
-constexpr int kRowsInFlight = K <= 2 ? 4 : 2;
-
 // Every TPR-th aligned quad of a row's slots [begin, end) from the s-th, summed as
 // weights(j)(u)[c] (x_j - x_i)[c] for K columns, u being a slot's place in the quad at j and
 // load(node) x's K values there. The quad at either end of the row can hold slots of the next one
@@ -66,29 +61,24 @@ template <int K, int TPR, typename Load, typename Weights>
 __device__ __forceinline__ cuda::std::array<float, K> slot_sum(
     const std::int16_t* __restrict__ cols, int begin, int end, int row, int s, Load&& load,
     Weights&& weights) {
-    constexpr int kFlight = kRowsInFlight<K>;
     const auto xi = load(row);
     cuda::std::array<float, K> sum{};
     for (int j = (begin & -kQuad) + kQuad * s; j < end; j += kQuad * TPR) {
         const Quad<short4> c(cols + j);
         const int after = c[3] < kSlotNearMin ? cols[j + kQuad] : 0;
         const auto weight = weights(j);
+        cuda::std::array<float, K> w[kQuad], xj[kQuad];
 #pragma unroll
-        for (int h = 0; h < kQuad; h += kFlight) {
-            cuda::std::array<float, K> w[kFlight], xj[kFlight];
+        for (int u = 0; u < kQuad; ++u) {
+            const bool own = j + u >= begin && j + u < end;
+            const int col = slot_column(row, c[u], u < 3 ? c[u + 1] : after);
+            w[u] = weight(u);
+            xj[u] = load(own ? col : row);
+        }
 #pragma unroll
-            for (int f = 0; f < kFlight; ++f) {
-                const int u = h + f;
-                const bool own = j + u >= begin && j + u < end;
-                const int col = slot_column(row, c[u], u < 3 ? c[u + 1] : after);
-                w[f] = weight(u);
-                xj[f] = load(own ? col : row);
-            }
+        for (int u = 0; u < kQuad; ++u) {
 #pragma unroll
-            for (int f = 0; f < kFlight; ++f) {
-#pragma unroll
-                for (int k = 0; k < K; ++k) sum[k] = fmaf(w[f][k], xj[f][k] - xi[k], sum[k]);
-            }
+            for (int k = 0; k < K; ++k) sum[k] = fmaf(w[u][k], xj[u][k] - xi[k], sum[k]);
         }
     }
     return sum;
