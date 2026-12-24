@@ -21,12 +21,16 @@ in the plane across the coil axis, where ``harmonic``'s normal component is at l
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 
-from benchmarks import _data, _measure, _run
+from benchmarks import _data, _fields, _run
 from benchmarks._surfaces import area_normals, node_normals
-from benchmarks.recovery_in_practice import median_ci
 from cunibs import RECOVERY_MODES as MODES
+
+if TYPE_CHECKING:
+    from cunibs import Subject
 
 FAR_MM = 10.0
 WINDOW_HALF_MM = 25.0
@@ -108,8 +112,7 @@ def _pair(fields: dict, vertices, normal, frame) -> dict:
     return out
 
 
-def _subject(sid: str, ctx: _run.Context) -> list[dict]:
-    subject = ctx.data.subject(sid)
+def _subject(ctx: _run.Context, sid: str, subject: Subject) -> list[dict]:
     mesh = subject.mesh
     nodes, tets, tags = mesh.nodes_mm, mesh.tet_nodes, mesh.tet_tags
     gm = np.flatnonzero(tags == _data.GRAY_MATTER)
@@ -145,7 +148,6 @@ def _subject(sid: str, ctx: _run.Context) -> list[dict]:
             else:
                 fields[i][mode] = r.E[tet].astype(np.float64)
             frames[i] = r.transform
-    subject.free()
 
     shared = {
         "subject": sid,
@@ -162,8 +164,8 @@ def run(ctx: _run.Context) -> dict:
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
     cases = []
     for sid in subjects:
-        cases += _subject(sid, ctx)
-        _measure.free_pools()
+        with ctx.data.subject(sid) as subject:
+            cases += _subject(ctx, sid, subject)
     groups = [c["subject"] for c in cases]
 
     def change(mode, q):
@@ -177,16 +179,14 @@ def run(ctx: _run.Context) -> dict:
     for mode in MODES[:3]:
         shift = np.array(
             [
-                np.linalg.norm(
-                    np.subtract(c["modes"][mode]["peak_mm"], c["modes"]["harmonic"]["peak_mm"])
-                )
+                _fields.distance(c["modes"][mode]["peak_mm"], c["modes"]["harmonic"]["peak_mm"])
                 for c in cases
             ]
         )
         rules[mode] = {
             "peak_change_pct": change(mode, "peak"),
             "p999_change_pct": change(mode, "p99.9"),
-            "peak_shift_mm": median_ci(shift, groups),
+            "peak_shift_mm": _fields.median_ci(shift, groups),
             "n_peak_far": int(np.sum(shift > FAR_MM)),
             "n_peak_below_harmonic": int(
                 sum(c["modes"][mode]["peak"] < c["modes"]["harmonic"]["peak"] for c in cases)

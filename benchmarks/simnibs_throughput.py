@@ -33,9 +33,8 @@ def _gpu_pairs_per_hour(ctx: _run.Context, sid: str) -> dict:
     _measure.sync()
     t0 = time.perf_counter()
     for _ in range(runs):
-        subject = ctx.data.subject(sid)
-        list(subject.iter_simulate(coil, _data.placements(subject)))
-        subject.free()
+        with ctx.data.subject(sid) as subject:
+            list(subject.iter_simulate(coil, _data.placements(subject)))
     _measure.sync()
     wall = time.perf_counter() - t0
     pairs = runs * len(_data.TARGETS)
@@ -51,7 +50,6 @@ def run(ctx: _run.Context) -> dict | None:
     sid, subject = _data.reference(ctx)
     mesh = mesh_arrays(subject.mesh)
     frames = _data.frames(_data.placements(subject))
-    subject.free()
 
     node, host = [], None
     for solver in SOLVERS:

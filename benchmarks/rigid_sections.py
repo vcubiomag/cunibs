@@ -39,14 +39,11 @@ def _subject(cohort: dict) -> str:
         if r["target"] == TARGET and r["coil"] in COILS:
             depth[r["subject"]][r["coil"]] = -r["rigid_clearance_mm"]
     complete = {s: min(d.values()) for s, d in depth.items() if len(d) == len(COILS)}
-    return max(complete, key=complete.get)
+    return max(complete, key=lambda s: complete[s])
 
 
 def run(ctx: _run.Context) -> dict:
-    cohort = ctx.latest("placement_rest")
-    if cohort is None:
-        raise RuntimeError("run placement_rest first")
-    sid = _subject(cohort)
+    sid = _subject(ctx.require("placement_rest"))
     subject = ctx.data.subject(sid)
     mesh = subject.mesh
 
@@ -71,7 +68,6 @@ def run(ctx: _run.Context) -> dict:
             "rigid_clearance_mm": float(clear[1]),
             **deep,
         }
-    subject.free()
 
     np.savez_compressed(ctx.artifact("rigid_sections.npz"), **arrays)
     return values

@@ -28,6 +28,7 @@ import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
 from cunibs.adm import build_reciprocity, evaluate_frames, optimize_placement
+from cunibs.fem.placement import compute_coil_transforms
 from cunibs.placement.clearance import pose_clearances
 from cunibs.placement.contact import press_frames
 
@@ -68,12 +69,15 @@ def _grid(subject, coil, roi, clearance_mm: float) -> np.ndarray:
     )
 
 
-def _rigid_best(subject, coil, recip, center_mm):
-    """The fixed-offset grid search over the 49-position disc: its pose and objective."""
+def _rigid_best(subject, coil, recip, center_mm: np.ndarray) -> tuple[np.ndarray, float]:
+    """The fixed-offset search over the grid's disc of positions, in the tangent plane at the
+    scalp point nearest ``center_mm``: its pose and objective."""
+    frame = compute_coil_transforms(subject.context, center_mm[None], None, 0.0)[0]
+    disc = _objective.lattice_in_disc(GRID_RADIUS_MM, GRID_SPACING_MM)
     best = optimize_placement(
         recip,
         coil,
-        _objective.candidate_centers(subject, center_mm),
+        frame[:3, 3] + disc @ frame[:3, :2].T,
         distance_mm=_data.DISTANCE_MM,
         didt=_data.DIDT,
     )
@@ -194,15 +198,14 @@ def run(ctx: _run.Context) -> dict:
     ids, labels, coils = subjects(ctx), _data.TARGETS, COILS
     if ctx.quick:
         ids, labels, coils = ctx.data.subjects[:1], labels[:1], (_data.COIL,)
-    loaded = {name: _data.load_coil(name) for name in coils}
-    full = {name: _own_dipoles(coil) for name, coil in loaded.items()}
+    full = {name: _own_dipoles(_data.load_coil(name)) for name in coils}
 
     cases, arrays = [], []
     for sid in ids:
         subject = ctx.data.subject(sid)
-        for name, coil in loaded.items():
+        for name in coils:
             for label in labels:
-                a, row = _case(subject, coil, full[name], label)
+                a, row = _case(subject, _data.load_coil(name), full[name], label)
                 case = {"subject": sid, "coil": name, **row}
                 cases.append(case)
                 arrays.append(a)

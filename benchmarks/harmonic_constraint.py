@@ -22,7 +22,7 @@ from __future__ import annotations
 import cupy as cp
 import numpy as np
 
-from benchmarks import _exact, _measure, _run
+from benchmarks import _exact, _run
 from cunibs.fem import ensure_recovery
 
 PIVOT_FLOOR = 1e-12
@@ -166,14 +166,12 @@ def _rung(problem) -> dict:
             for n in ("constrained", "unconstrained")
         },
     }
-    del s, op, fields
-    _measure.free_pools()
     return row
 
 
 def _spr_tissue(ctx: _run.Context, geometry: str, rows: list[dict]) -> list[float] | None:
     """``interface_mms``'s ``spr_tissue`` interface errors on these rungs, if it has them all."""
-    other = ctx.result("interface_mms")
+    other = ctx.latest("interface_mms")
     if other is None:
         return None
     theirs = {r["label"]: r for r in other["ladders"][f"{_exact.JITTER:g}"][geometry]["rungs"]}

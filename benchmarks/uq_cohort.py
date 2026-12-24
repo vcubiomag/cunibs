@@ -12,8 +12,8 @@ centres of gravity about their mean, and each tissue's first-order and total Sob
 the library's polynomial chaos expansion of the draws (``uq.fit_sobol``). Over the cohort: the median indices
 with 95% intervals from resampling the shared draws, how the coefficients of variation differ
 between targets and between the targets of one subject, and the share of the cohort's variance
-at a target that the conductivity prior accounts for. The draws that needed a hierarchy of their
-own are counted.
+at a target that the conductivity prior accounts for. The solves whose draw needed a hierarchy of
+its own are counted.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import itertools
 
 import numpy as np
 
-from benchmarks import _data, _fields, _run
+from benchmarks import _data, _fields, _measure, _run
 from cunibs.fem import ensure_recovery
 from cunibs.mesh import VOLUME_KEY_TO_LABEL
 from cunibs.uq import (
@@ -165,30 +165,26 @@ def run(ctx: _run.Context) -> dict:
     pairs: list[dict] = []
     groups: dict = {}
     moments: dict = {o: [] for o in SHARE}
-    rebuilds = 0
+    n_rebuilds = 0
     for sid in subjects:
         subject = ctx.data.subject(sid)
         draws = config.draw(np.unique(subject.mesh.tet_tags).tolist())
         pre = build_conductivity_uq_precompute(subject.context, draws.tags)
+        pre.preconditioner_at_center(draws.center)
         operator = ensure_recovery(subject.context, "harmonic")
-        built = set()
-        # The library does not report fallbacks; this hook on our own precompute is where a draw
-        # that missed tolerance gets a hierarchy of its own. The one other call builds the
-        # hierarchy every draw shares, at the prior's mean.
-        pre.preconditioner_for = lambda data, f=pre.preconditioner_for, seen=built: (
-            seen.add(np.asarray(data, np.float64).tobytes()) or f(data)
-        )
         _, members, outputs = groups.setdefault(
             draws.tags, (draws.sigma, [], {o: {} for o in SOBOL})
         )
         for label, placement, roi in zip(
             labels, _data.placements(subject, labels), _data.rois(subject, labels), strict=True
         ):
-            r = run_conductivity_uq(
-                pre, coil, placement, draws,
-                didt=_data.DIDT, record_rois={"roi": roi}, percentiles=PERCENTILES,
-                recovery=operator,
-            )  # fmt: skip
+            with _measure.rebuilds(pre) as rebuilt:
+                r = run_conductivity_uq(
+                    pre, coil, placement, draws,
+                    didt=_data.DIDT, record_rois={"roi": roi}, percentiles=PERCENTILES,
+                    recovery=operator,
+                )  # fmt: skip
+            n_rebuilds += len(rebuilt)
             per_draw = r.samples
             cog = per_draw["center_of_gravity"]
             distance = np.linalg.norm(cog - cog.mean(axis=0), axis=1)
@@ -210,7 +206,6 @@ def run(ctx: _run.Context) -> dict:
                 }
             )
             print(f"{sid} {label}: peak CoV {pairs[-1]['peak_cov']:.4f}", flush=True)
-        rebuilds += len(built - {np.asarray(draws.center, np.float64).tobytes()})
         subject.free()
 
     per_pair, sobol = _sobol(config, groups, VOLUME_KEY_TO_LABEL, len(pairs))
@@ -222,7 +217,7 @@ def run(ctx: _run.Context) -> dict:
         "n_draws": n,
         "n_solves": n * len(pairs),
         "prior": str(config.prior),
-        "hierarchy_rebuilds": rebuilds,
+        "hierarchy_rebuilds": n_rebuilds,
         "pairs": pairs,
         "cohort": {
             "n_pairs": len(pairs),

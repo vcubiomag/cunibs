@@ -17,12 +17,10 @@ arrays the figure draws go to ``hero.npz`` beside this machine's results.
 
 from __future__ import annotations
 
-import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _objective, _run
 from benchmarks._surfaces import compact, cortex
-from cunibs.fem import MAX_BLOCK, solve_placements_block
 from cunibs.placement.contact import press_frames
 from cunibs.uq import ConductivityUQConfig
 
@@ -33,23 +31,6 @@ N_DRAWS = 500
 QUICK_SWEEP_RADIUS_MM = 5.0
 QUICK_SWEEP_ANGLE_DEG = 90.0
 QUICK_DRAWS = 20
-
-
-def _sweep_objective(subject, coil, frames, roi) -> np.ndarray:
-    """Each pose's ROI objective from a full solve at the default tolerance."""
-    out = np.empty(len(frames))
-    for lo in range(0, len(frames), MAX_BLOCK):
-        results = solve_placements_block(
-            subject.context,
-            coil.positions_m,
-            coil.moments,
-            frames[lo : lo + MAX_BLOCK],
-            _data.DIDT,
-        )
-        for i, r in enumerate(results):
-            mean = roi.weights @ r["E"][roi.elem_idx].astype(cp.float64)
-            out[lo + i] = float(cp.linalg.norm(mean))
-    return out
 
 
 def run(ctx: _run.Context) -> dict:
@@ -70,7 +51,9 @@ def run(ctx: _run.Context) -> dict:
     frames = _objective.resting_grid(
         subject.context, coil, press, _data.CLEARANCE_MM, lattice, angle_deg
     )
-    objective = _sweep_objective(subject, coil, frames, roi).reshape(len(lattice), -1)
+    objective = _objective.forward_objective(
+        subject, coil, frames, roi, subject.context.solver.tolerance
+    ).reshape(len(lattice), -1)
 
     found = subject.target(coil, roi, clearance_mm=_data.CLEARANCE_MM, didt=_data.DIDT)
     opt_field = subject.simulate(coil, found.pose, _data.DIDT, magnitude=True).magnE
@@ -106,9 +89,9 @@ def run(ctx: _run.Context) -> dict:
         lattice_mm=lattice,
         objective=objective,
     )
-    values = {
+    return {
         "subject": sid,
-        "n_tets": int(mesh.tet_nodes.shape[0]),
+        "n_tets": mesh.n_tets,
         "target": "C3",
         "coil": _data.COIL,
         "clearance_mm": _data.CLEARANCE_MM,
@@ -127,5 +110,3 @@ def run(ctx: _run.Context) -> dict:
         # gravity use: gray matter at or above half its 99.9th percentile.
         "uq_mean_p999": float(uq.mean_field["distribution"]["p99.9"]),
     }
-    subject.free()
-    return values

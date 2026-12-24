@@ -30,9 +30,8 @@ from typing import TYPE_CHECKING
 import cupy as cp
 import numpy as np
 
-from benchmarks import _data, _exact, _measure, _run
+from benchmarks import _data, _exact, _fields, _run
 from benchmarks._surfaces import interface_faces
-from benchmarks.recovery_in_practice import median_ci
 from cunibs.fem import outer_boundary_nodes
 
 if TYPE_CHECKING:
@@ -157,8 +156,6 @@ def _manufactured(geometry: str, quick: bool) -> dict:
                 },
             }
         )
-        del s, fields
-        _measure.free_pools()
     agree = [
         (r["residual"][a] < r["residual"][b]) == (r["error"][a] < r["error"][b])
         for r in rows
@@ -201,7 +198,6 @@ def _subject(sid: str, subject: Subject, coil) -> list[dict]:
                 if "slot_tag" not in r.arrays:
                     e = e[g["slot_key"] // _TAGS]
             case[mode] = _score(g, e, mode, strata=mode in STRATIFIED)
-    subject.free()
     return cases
 
 
@@ -221,7 +217,7 @@ def _cohort(cases: list[dict]) -> dict:
     for field in ("normal_current", "tangential_field"):
         out[field] = {}
         for mode in (*NODAL, "raw"):
-            out[field][mode] = median_ci(column(mode, field), groups)
+            out[field][mode] = _fields.median_ci(column(mode, field), groups)
     harmonic = column("harmonic", "normal_current")
     out["ratio_to_harmonic"] = {
         m: dict(
@@ -264,7 +260,10 @@ def run(ctx: _run.Context) -> dict:
     mms = {g: _manufactured(g, ctx.quick) for g in ("planar", "sphere")}
     coil = _data.load_coil()
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
-    cases = [c for sid in subjects for c in _subject(sid, ctx.data.subject(sid), coil)]
+    cases = []
+    for sid in subjects:
+        with ctx.data.subject(sid) as subject:
+            cases += _subject(sid, subject, coil)
     cohort = _cohort(cases)
     floor = dict(zip(mms["sphere"]["h_mm"], mms["sphere"]["exact_floor"], strict=True))
     if 1.25 in floor:

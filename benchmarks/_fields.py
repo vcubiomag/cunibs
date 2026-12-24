@@ -1,4 +1,4 @@
-"""How far apart two fields are, and the fits that turn a series of them into an order.
+"""How far apart two fields are, and the statistics a series or a cohort of them is given with.
 
 Norms are volume weighted: ``||x||_w = sqrt(sum_i w_i |x_i|^2)``, summing a vector over its
 components first. Head meshes are graded, so an unweighted norm would measure agreement over the
@@ -10,7 +10,17 @@ shape with the scale divided out, and ``mag`` is the ratio of norms (Meijs et al
 
 from __future__ import annotations
 
+from collections import defaultdict
+from typing import TYPE_CHECKING
+
 import numpy as np
+
+if TYPE_CHECKING:
+    from collections.abc import Hashable, Iterable
+
+    import numpy.typing as npt
+
+RESAMPLES = 10_000
 
 
 def tet_volumes(nodes: np.ndarray, tets: np.ndarray) -> np.ndarray:
@@ -37,6 +47,10 @@ def roi_mean(x: np.ndarray, elements: np.ndarray, w: np.ndarray) -> float:
     return float(x[elements] @ w[elements] / w[elements].sum())
 
 
+def distance(a: npt.ArrayLike, b: npt.ArrayLike) -> float:
+    return float(np.linalg.norm(np.subtract(a, b)))
+
+
 def fit_power(x, y) -> dict[str, float]:
     """``y = a * x**slope`` by least squares in log-log; ``slope`` is the order or exponent."""
     line = fit_line(np.log(np.asarray(x, float)), np.log(np.asarray(y, float)))
@@ -59,6 +73,17 @@ def spearman(a, b) -> float:
         return (np.cumsum(counts) - (counts + 1) / 2)[inverse]
 
     return float(np.corrcoef(ranks(a), ranks(b))[0, 1])
+
+
+def median_ci(values: Iterable[float], groups: Iterable[Hashable]) -> dict:
+    """Median, with a 95% interval from resampling whole groups, all of one size."""
+    by = defaultdict(list)
+    for g, v in zip(groups, values, strict=True):
+        by[g].append(v)
+    blocks = np.array(list(by.values()))
+    picks = np.random.default_rng(0).integers(0, len(blocks), (RESAMPLES, len(blocks)))
+    lo, hi = np.percentile(np.median(blocks[picks].reshape(RESAMPLES, -1), axis=1), [2.5, 97.5])
+    return {"median": float(np.median(blocks)), "ci95": [float(lo), float(hi)]}
 
 
 def quantiles(x) -> dict[str, float]:

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from benchmarks import _data, _exact, _fields, _measure, _run
+from benchmarks import _data, _exact, _fields, _run
 from benchmarks._simnibs import mesh_arrays
 from cunibs import RECOVERY_MODES as MODES
 from cunibs import Placement, Subject
@@ -57,12 +57,11 @@ def _level(ctx: _run.Context, subdivisions: int, coil) -> dict:
     )
     if response is not None:
         fields["simnibs"] = response[1]["E"][0].astype(np.float64)
-    subject.free()
 
     vols = _fields.tet_volumes(nodes, tets)
     inner = tags == _exact.BALL_TAGS[0]
     regions = {"whole_ball": np.ones_like(inner), "inner_shell": inner}
-    row = {
+    return {
         "subdivisions": subdivisions,
         "h_mm": _exact.mean_edge_mm(nodes, tets),
         "n_tets": len(tets),
@@ -73,8 +72,6 @@ def _level(ctx: _run.Context, subdivisions: int, coil) -> dict:
             for region, m in regions.items()
         },
     }
-    _measure.free_pools()
-    return row
 
 
 def run(ctx: _run.Context) -> dict:

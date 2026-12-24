@@ -29,7 +29,6 @@ def run(ctx: _run.Context) -> dict:
     shipped = _measure.stats(_measure.timed(lambda: call("harmonic"), n))
     iterations = call("harmonic").iterations
     raw = _measure.stats(_measure.timed(lambda: call("raw"), n))
-    subject.free()
 
     apply_ms = shipped["median"] - raw["median"]
     return {

@@ -25,6 +25,7 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
+from benchmarks._fields import distance
 from benchmarks._surfaces import compact, interface_faces, node_normals
 from cunibs import RECOVERY_MODES as MODES
 from cunibs.fem import TISSUE_CONDUCTIVITY, outer_boundary_nodes
@@ -42,10 +43,7 @@ def _case(payoff: dict) -> dict:
 
     def gap(case):
         m = case["modes"]
-        shift = np.linalg.norm(
-            np.subtract(m["spr_global"]["peak_mm"], m["harmonic"]["peak_mm"])
-        )
-        return abs(shift - median)
+        return abs(distance(m["spr_global"]["peak_mm"], m["harmonic"]["peak_mm"]) - median)
 
     return min(payoff["cases"], key=gap)
 
@@ -63,10 +61,7 @@ def _write(path, header: list[str], columns: str, rows: list[str]) -> None:
 
 
 def run(ctx: _run.Context) -> dict:
-    payoff = ctx.result("recovery_in_practice")
-    if payoff is None:
-        raise RuntimeError("run recovery_in_practice on this machine first")
-    case = _case(payoff)
+    case = _case(ctx.require("recovery_in_practice"))
     subject = ctx.data.subject(case["subject"])
     (placement,) = _data.placements(subject, labels=(case["target"],))
     mesh = subject.mesh
@@ -88,7 +83,6 @@ def run(ctx: _run.Context) -> dict:
             ]
         if mode == "harmonic":
             mixed = np.bincount(r.slot_node, minlength=mesh.n_nodes) > 1
-    subject.free()
 
     keep = ~surface[node] & np.all([np.isfinite(s) for m in NODAL for s in side[m]], axis=0)
     idx = np.flatnonzero(keep)

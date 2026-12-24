@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import numpy as np
 
@@ -29,6 +30,7 @@ from cunibs.head import project_to_scalp, read_cap, read_fiducials
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
+    from contextlib import AbstractContextManager
 
     from benchmarks._run import Context
     from cunibs.adm import ResolvedTarget
@@ -146,6 +148,12 @@ def solve(context: SolverContext, coil: Coil, poses: Sequence[CoilPose], **kwarg
     return solve_placements_block(
         context, coil.positions_m, coil.moments, frames(poses), DIDT, **kwargs
     )
+
+
+def solving_to(subject: Subject, tolerance: float) -> AbstractContextManager[object]:
+    """Within the block, solves on ``subject`` stop at ``tolerance``, which is not a public
+    setting."""
+    return mock.patch.object(subject.context.solver, "tolerance", tolerance)
 
 
 def roi_centers(subject: Subject, labels: Iterable[str] = TARGETS) -> np.ndarray:

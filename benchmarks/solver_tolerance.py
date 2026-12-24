@@ -9,9 +9,14 @@ at 1e-12, and the two are compared by their volume-weighted relative L2 differen
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import cupy as cp
 
 from benchmarks import _data, _fields, _run
+
+if TYPE_CHECKING:
+    import numpy as np
 
 REFERENCE = 1e-12
 
@@ -19,28 +24,24 @@ REFERENCE = 1e-12
 def run(ctx: _run.Context) -> dict:
     sid, subject = _data.reference(ctx)
     coil = _data.load_coil()
-    (placement,) = _data.placements(subject, labels=("C3",))
-    solver = subject.context.solver
+    placements = _data.placements(subject, labels=("C3",))
     mesh = subject.mesh
     gm = mesh.tet_tags == _data.GRAY_MATTER
     vols = _fields.tet_volumes(mesh.nodes_mm, mesh.tet_nodes)[gm]
 
-    def solve(tolerance: float):
-        # The tolerance is not a public setting.
-        solver.tolerance = tolerance
-        return cp.asnumpy(_data.solve(subject.context, coil, [placement])[0]["E"])[gm]
+    def solve() -> np.ndarray:
+        (result,) = _data.solve(subject.context, coil, placements)
+        return cp.asnumpy(result["E"])[gm]
 
-    default = solver.tolerance
-    e = solve(default)
-    e_ref = solve(REFERENCE)
-    solver.tolerance = default
-    subject.free()
+    e = solve()
+    with _data.solving_to(subject, REFERENCE):
+        e_ref = solve()
     return {
         "subject": sid,
         "target": "C3",
         "coil": _data.COIL,
         "default": {
-            "tolerance": default,
+            "tolerance": subject.context.solver.tolerance,
             "rel_l2": _fields.compare(e, e_ref, vols)["rel_l2"],
         },
         "reference": {"tolerance": REFERENCE},

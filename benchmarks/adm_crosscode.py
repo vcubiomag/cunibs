@@ -21,7 +21,7 @@ from __future__ import annotations
 import cupy as cp
 import numpy as np
 
-from benchmarks import _data, _fields, _measure, _objective, _run, placement_search
+from benchmarks import _data, _fields, _objective, _run, placement_search
 from benchmarks._simnibs import mesh_arrays
 from cunibs import Coil
 from cunibs.adm import build_reciprocity, evaluate_frames
@@ -61,7 +61,6 @@ def _compare(subject, coil, roi, response) -> dict:
     auxiliary = _auxiliary(recip, position_frames, a["aux_positions_m"], a["aux_moments"])
     forward = _objective.forward_objective(subject, coil, frames, roi)
     clearance = pose_clearances(subject.context, coil, frames)
-    _measure.free_pools()
 
     surrogates = {"cunibs": cunibs, "simnibs": simnibs, "cunibs_auxiliary_coil": auxiliary}
     clear = clearance >= 0.0

@@ -43,19 +43,19 @@ def run(ctx: _run.Context) -> dict:
             record_rois={"roi": roi}, recovery=operator, moments=True,
         )  # fmt: skip
 
-    solver = subject.context.solver
-    production = solver.tolerance
     fast = ensemble()
-    # Draws stop by the rule of the solver they run on, so the reference is set there.
-    solver.tolerance = REFERENCE_TOLERANCE
-    ref = ensemble()
+    with _data.solving_to(subject, REFERENCE_TOLERANCE):
+        ref = ensemble()
     cog_shift = fast.samples["center_of_gravity"] - ref.samples["center_of_gravity"]
 
     return {
         "subject": sid,
         "target": "C3",
         "n_draws": n,
-        "tolerance": {"production": production, "reference": REFERENCE_TOLERANCE},
+        "tolerance": {
+            "production": subject.context.solver.tolerance,
+            "reference": REFERENCE_TOLERANCE,
+        },
         "peak": {"max": _paired(fast.samples["p99.9"], ref.samples["p99.9"])},
         "roi_mean": {"max": _paired(fast.samples["roi"], ref.samples["roi"])},
         "mean_field_max": _paired(fast.mean_magnE, ref.mean_magnE),

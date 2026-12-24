@@ -128,9 +128,8 @@ def run(ctx: _run.Context) -> dict:
 
     rows = []
     for sid in subjects:
-        subject = ctx.data.subject(sid)
-        rows += [{"subject": sid, **r} for r in _subject(subject, labels)]
-        subject.free()
+        with ctx.data.subject(sid) as subject:
+            rows += [{"subject": sid, **r} for r in _subject(subject, labels)]
         print(f"{sid}: {sum(r['subject'] == sid for r in rows)} sites inside", flush=True)
 
     return {

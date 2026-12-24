@@ -36,7 +36,6 @@ def run(ctx: _run.Context) -> dict | None:
         **mesh_arrays(mesh),
     )
     if response is None:
-        subject.free()
         return None
     simnibs = np.linalg.norm(response[1]["E"][0], axis=1)
 
@@ -60,5 +59,4 @@ def run(ctx: _run.Context) -> dict | None:
         simnibs_raw=np.asarray(simnibs[elem], np.float32),
         difference_over_peak=np.asarray((raw[elem] - simnibs[elem]) / peak, np.float32),
     )
-    subject.free()
     return {"subject": sid, "target": "C3", "coil": _data.COIL, "radius_mm": RADIUS_MM}

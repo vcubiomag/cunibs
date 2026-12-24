@@ -21,9 +21,7 @@ from cunibs.head import project_to_scalp
 
 
 def run(ctx: _run.Context) -> dict:
-    pair = ctx.latest("interface_case")
-    if pair is None:
-        raise RuntimeError("run interface_case first")
+    pair = ctx.require("interface_case")
     subject = ctx.data.subject(pair["subject"])
     mesh = subject.mesh
     placements = _data.placements(subject)
@@ -57,7 +55,6 @@ def run(ctx: _run.Context) -> dict:
         peaks_mm=np.array([peaks[m]["peak_mm"] for m in RECOVERY_MODES]),
         **{f"magnE_{m}": np.asarray(magn[m][elem], np.float32) for m in RECOVERY_MODES},
     )
-    subject.free()
     return {
         "subject": pair["subject"],
         "target": pair["target"],

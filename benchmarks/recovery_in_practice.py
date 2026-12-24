@@ -35,13 +35,13 @@ from itertools import combinations
 
 import numpy as np
 
-from benchmarks import _data, _fields, _measure, _run
+from benchmarks import _data, _run
+from benchmarks._fields import distance, median_ci, quantiles, spearman
 from cunibs import RECOVERY_MODES as MODES
 from cunibs import Coil, Subject, bundled_coils
 
 PAIRS = tuple(combinations(MODES, 2))
 QUANTITIES = ("peak", "p99.9", "roi_mean", "focality")
-RESAMPLES = 10_000
 FAR_MM = 10.0
 
 
@@ -60,10 +60,6 @@ def _metrics(result, roi: str) -> dict:
         "peak_element": int(gm[np.argmax(m)]),
         "cog_mm": (w @ result.barycenters_mm[gm][above] / w.sum()).tolist(),
     }
-
-
-def _dist(a, b) -> float:
-    return float(np.linalg.norm(np.subtract(a, b)))
 
 
 def _subject(sid: str, subject: Subject, coils: dict[str, Coil]) -> tuple[list, dict]:
@@ -99,34 +95,23 @@ def _subject(sid: str, subject: Subject, coils: dict[str, Coil]) -> tuple[list, 
             for p, r in zip(peaks, results, strict=True):
                 p[mode] = r.summary["peak_location_mm"]
         sweep[name] = peaks
-
-    subject.free()
     return cases, sweep
-
-
-def median_ci(values, groups) -> dict:
-    """Median, with a 95% interval from resampling whole groups."""
-    by = {}
-    for g, v in zip(groups, values, strict=True):
-        by.setdefault(g, []).append(v)
-    blocks = np.array(list(by.values()))
-    picks = np.random.default_rng(0).integers(0, len(blocks), (RESAMPLES, len(blocks)))
-    lo, hi = np.percentile(np.median(blocks[picks].reshape(RESAMPLES, -1), axis=1), [2.5, 97.5])
-    return {"median": float(np.median(values)), "ci95": [float(lo), float(hi)]}
 
 
 def _displacements(cases, groups) -> dict:
     out = {}
     for a, b in PAIRS:
         peak = np.array(
-            [_dist(c["modes"][a]["peak_mm"], c["modes"][b]["peak_mm"]) for c in cases]
+            [distance(c["modes"][a]["peak_mm"], c["modes"][b]["peak_mm"]) for c in cases]
         )
-        cog = np.array([_dist(c["modes"][a]["cog_mm"], c["modes"][b]["cog_mm"]) for c in cases])
+        cog = np.array(
+            [distance(c["modes"][a]["cog_mm"], c["modes"][b]["cog_mm"]) for c in cases]
+        )
         out[f"{a}__vs__{b}"] = {
-            "peak_shift_mm": _fields.quantiles(peak) | median_ci(peak, groups),
+            "peak_shift_mm": quantiles(peak) | median_ci(peak, groups),
             "frac_same_element": float(np.mean(peak == 0)),
             "n_peak_far": int(np.sum(peak > FAR_MM)),
-            "cog_shift_mm": _fields.quantiles(cog) | median_ci(cog, groups),
+            "cog_shift_mm": quantiles(cog) | median_ci(cog, groups),
         }
     return out
 
@@ -137,14 +122,14 @@ def _near_ties(cases) -> dict:
         far = [
             c["modes"][mode]
             for c in cases
-            if _dist(c["modes"][mode]["peak_mm"], c["modes"]["harmonic"]["peak_mm"]) > FAR_MM
+            if distance(c["modes"][mode]["peak_mm"], c["modes"]["harmonic"]["peak_mm"]) > FAR_MM
         ]
         out[mode] = {"n": len(far)}
         if far:
-            out[mode]["harmonic_below_own_peak_pct"] = _fields.quantiles(
+            out[mode]["harmonic_below_own_peak_pct"] = quantiles(
                 [100 * (1 - f["harmonic_at_peak"]) for f in far]
             )
-            out[mode]["rule_below_own_peak_pct"] = _fields.quantiles(
+            out[mode]["rule_below_own_peak_pct"] = quantiles(
                 [100 * (1 - f["at_harmonic_peak"]) for f in far]
             )
     return out
@@ -154,7 +139,7 @@ def _coil_invariance(sweep, groups, footprints) -> dict:
     pairs = {}
     for mode in MODES[:3]:
         stats = {
-            coil: median_ci([_dist(p[mode], p["harmonic"]) for p in peaks], groups)
+            coil: median_ci([distance(p[mode], p["harmonic"]) for p in peaks], groups)
             for coil, peaks in sweep.items()
         }
         medians = np.array([s["median"] for s in stats.values()])
@@ -172,9 +157,7 @@ def _coil_invariance(sweep, groups, footprints) -> dict:
         "footprint_mm": footprints,
         "footprint_range_mm": [min(footprints.values()), max(footprints.values())],
         "pairs": pairs,
-        "raw_vs_harmonic_spearman_with_footprint": _fields.spearman(
-            list(footprints.values()), raw
-        ),
+        "raw_vs_harmonic_spearman_with_footprint": spearman(list(footprints.values()), raw),
     }
 
 
@@ -183,11 +166,11 @@ def run(ctx: _run.Context) -> dict:
     coils = {n: _data.load_coil(n) for n in ([_data.COIL] if ctx.quick else bundled_coils())}
     cases, sweep = [], {name: [] for name in coils}
     for sid in subjects:
-        c, s = _subject(sid, ctx.data.subject(sid), coils)
+        with ctx.data.subject(sid) as subject:
+            c, s = _subject(sid, subject, coils)
         cases += c
         for name, peaks in s.items():
             sweep[name] += peaks
-        _measure.free_pools()
     groups = [c["subject"] for c in cases]
 
     sensitivity = {

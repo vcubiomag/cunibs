@@ -24,13 +24,11 @@ import os
 import warnings
 from pathlib import Path
 
-import cupy as cp
 import h5py
 import numpy as np
 
 from benchmarks import _data, _objective, _run
 from cunibs import CoilPose, Placement, Subject
-from cunibs.adm import Target, resolve_target
 from cunibs.head import project_to_scalp
 from cunibs.placement.contact import press_frames
 from cunibs.placement.rest import handle_axis
@@ -105,21 +103,17 @@ def run(ctx: _run.Context) -> dict:
 
     origin, inward = project_to_scalp(subject, held[:, :3, 3])
     rois = [
-        resolve_target(subject, Target(c, region="gray_matter", radius_mm=_data.ROI_RADIUS_MM))
+        subject.roi(c, radius_mm=_data.ROI_RADIUS_MM)
         for c in origin + _data.ROI_DEPTH_MM * inward
     ]
 
-    def objective(stack: np.ndarray) -> np.ndarray:
+    def score(stack: np.ndarray) -> np.ndarray:
         fields = _objective.forward_fields(subject, coil, stack)
         return np.array(
-            [
-                float(cp.linalg.norm(roi.weights @ e[roi.elem_idx].astype(cp.float64)))
-                for roi, e in zip(rois, fields, strict=True)
-            ]
+            [_objective.objective(e, roi) for e, roi in zip(fields, rois, strict=True)]
         )
 
-    value = {name: objective(stack) for name, stack in frames.items()}
-    subject.free()
+    value = {name: score(stack) for name, stack in frames.items()}
 
     def tilt(name: str) -> list[float]:
         return [_angle_deg(-m[:3, 2], s.n0) for m, s in zip(frames[name], sites, strict=True)]

@@ -1,50 +1,45 @@
-"""The placement objective the ADM and conductivity benchmarks share, and how it is scored.
+"""The placement objective the ADM and placement benchmarks share, and how it is scored.
 
 The ROI is the one :func:`benchmarks._data.rois` resolves. The objective is the magnitude of the
 volume-weighted ROI mean of the element field, which is what the reciprocity surrogate
 approximates. Its reference value comes from a forward solve to ``REFERENCE_TOLERANCE``: at the
 default tolerance the solve's own error is of the order of the surrogate errors being measured.
-
-Candidate positions are a 5 mm raster in the tangent plane at the target, clipped to a 20 mm disc.
 """
 
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields
 from cunibs.fem import MAX_BLOCK, solve_placements_block
-from cunibs.fem.placement import compute_coil_transforms
 from cunibs.placement.contact import build_contact_map, coil_reach_mm, contact_frames
 from cunibs.placement.search import coil_hotspot_mm, pose_parameters
 
-SEARCH_RADIUS_MM = 20.0
-SEARCH_SPACING_MM = 5.0
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from cunibs import Coil, Subject
+    from cunibs.adm import ResolvedTarget
+    from cunibs.fem import SolverContext
+    from cunibs.placement.contact import PressFrame
+
 REFERENCE_TOLERANCE = 1e-8
 
 
-def candidate_centers(subject, center_mm) -> np.ndarray:
-    """The raster ``(C, 3)`` in the scalp's tangent plane nearest ``center_mm``."""
-    at = np.asarray(center_mm, dtype=np.float64).reshape(1, 3)
-    frame = cp.asnumpy(compute_coil_transforms(subject.context, at, None, 0.0))[0]
-    steps = np.arange(
-        -SEARCH_RADIUS_MM, SEARCH_RADIUS_MM + SEARCH_SPACING_MM / 2, SEARCH_SPACING_MM
-    )
-    offsets = np.stack(np.meshgrid(steps, steps, indexing="ij"), axis=-1).reshape(-1, 2)
-    offsets = offsets[(offsets**2).sum(axis=1) <= SEARCH_RADIUS_MM**2]
-    return frame[:3, 3] + offsets @ frame[:3, :2].T
+def objective(field: cp.ndarray, roi: ResolvedTarget) -> float:
+    """The objective of one element field ``(n_tets, 3)``."""
+    return float(cp.linalg.norm(roi.weights @ field[roi.elem_idx].astype(cp.float64)))
 
 
-def forward_fields(subject, coil, frames: np.ndarray):
-    """Each frame's raw element field in turn, from a forward solve to ``REFERENCE_TOLERANCE``."""
-    solver = subject.context.solver
-    default = solver.tolerance
-    # The tolerance is not a public setting.
-    solver.tolerance = REFERENCE_TOLERANCE
-    try:
+def forward_fields(
+    subject: Subject, coil: Coil, frames: np.ndarray, tolerance: float = REFERENCE_TOLERANCE
+) -> Iterator[cp.ndarray]:
+    """Each frame's raw element field in turn, from a forward solve to ``tolerance``."""
+    with _data.solving_to(subject, tolerance):
         for lo in range(0, len(frames), MAX_BLOCK):
             for r in solve_placements_block(
                 subject.context,
@@ -54,18 +49,18 @@ def forward_fields(subject, coil, frames: np.ndarray):
                 _data.DIDT,
             ):
                 yield r["E"]
-    finally:
-        solver.tolerance = default
 
 
-def forward_objective(subject, coil, frames: np.ndarray, roi) -> np.ndarray:
+def forward_objective(
+    subject: Subject,
+    coil: Coil,
+    frames: np.ndarray,
+    roi: ResolvedTarget,
+    tolerance: float = REFERENCE_TOLERANCE,
+) -> np.ndarray:
     """The objective at each frame from a forward solve of the raw element field."""
-    return np.array(
-        [
-            float(cp.linalg.norm(roi.weights @ e[roi.elem_idx].astype(cp.float64)))
-            for e in forward_fields(subject, coil, frames)
-        ]
-    )
+    fields = forward_fields(subject, coil, frames, tolerance)
+    return np.array([objective(e, roi) for e in fields])
 
 
 def score(test: np.ndarray, ref: np.ndarray) -> dict:
@@ -95,7 +90,12 @@ def lattice_in_disc(radius_mm: float, step_mm: float) -> np.ndarray:
 
 
 def resting_grid(
-    ctx, coil, press, clearance_mm: float, spots: np.ndarray, angle_deg: float
+    ctx: SolverContext,
+    coil: Coil,
+    press: PressFrame,
+    clearance_mm: float,
+    spots: np.ndarray,
+    angle_deg: float,
 ) -> np.ndarray:
     """The untilted poses ``(P, 4, 4)`` at rest that put the coil's hotspot at each of ``spots``
     ``(N, 2)`` across the ``press`` axis, each at every ``angle_deg`` of handle, position outer

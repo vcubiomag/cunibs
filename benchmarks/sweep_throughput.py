@@ -49,7 +49,6 @@ def run(ctx: _run.Context) -> dict:
         "one_at_a_time_ms_per_placement": single,
         "batching_gain": single / ms,
     }
-    subject.free()
 
     timing = ctx.latest("simnibs_timing")
     if timing and timing.get("configs"):

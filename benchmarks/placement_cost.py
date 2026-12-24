@@ -104,12 +104,11 @@ def run(ctx: _run.Context) -> dict:
         rows[-len(labels)]["place_ms"] = _measure.stats(place)
         rows[-len(labels)]["place_sites_ms"] = _measure.stats(place_all)
         rows[-len(labels)]["clearance_ms"] = _measure.stats(check)
-    subject.free()
 
     def by_coil(key):
         return {r["coil"]: r[key]["median"] for r in rows if key in r}
 
-    search = [r["search_ms"]["median"] for r in rows]
+    searches = [r["search_ms"]["median"] for r in rows]
     per_stage = {k: [r["stages_ms"][k] for r in rows] for k in rows[0]["stages_ms"]}
     return {
         "subject": sid,
@@ -119,9 +118,9 @@ def run(ctx: _run.Context) -> dict:
         "place_sites_ms": by_coil("place_sites_ms"),
         "clearance_ms": by_coil("clearance_ms"),
         "search_ms": {
-            "min": float(np.min(search)),
-            "median": float(np.median(search)),
-            "max": float(np.max(search)),
+            "min": min(searches),
+            "median": float(np.median(searches)),
+            "max": max(searches),
             "by_coil": {
                 name: float(
                     np.median([r["search_ms"]["median"] for r in rows if r["coil"] == name])

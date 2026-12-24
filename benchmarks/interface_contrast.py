@@ -10,20 +10,22 @@ the factor by which the normal component of E jumps there; 1 means the node is i
 A tetrahedron takes the largest contrast among its nodes. Fractions are per subject, summarised
 by their median over the cohort.
 
-The peaks come from ``recovery_in_practice``, which must have run on this machine. A pair is filed
-under the contrast at its ``harmonic`` peak element. The stratified figure is, for each rule
-against ``harmonic``, the median displacement among pairs in the most populated bin less the
-median over all pairs.
+The peaks come from ``recovery_in_practice``, which must have run. A pair is filed under the
+contrast at its ``harmonic`` peak element. The stratified figure is, for each rule against
+``harmonic``, the median displacement among pairs in the most populated bin less the median over
+all pairs.
 """
 
 from __future__ import annotations
 
-import cupy as cp
-import cupyx
+from typing import TYPE_CHECKING
+
 import numpy as np
 
-from benchmarks import _data, _fields, _measure, _run
-from cunibs.fem import TISSUE_CONDUCTIVITY
+from benchmarks import _data, _exact, _fields, _run
+
+if TYPE_CHECKING:
+    from cunibs import HeadMesh
 
 EDGES = (1.0, 2.0, 5.0, 20.0, 100.0)
 BINS = ("1", "(1, 2]", "(2, 5]", "(5, 20]", "(20, 100]", "> 100")
@@ -33,30 +35,27 @@ def _bin(contrast: np.ndarray) -> np.ndarray:
     return np.searchsorted(EDGES, contrast, side="left")
 
 
-def _contrast(subject) -> tuple[np.ndarray, np.ndarray]:
+def _contrast(mesh: HeadMesh) -> tuple[np.ndarray, np.ndarray]:
     """Per-node and per-tetrahedron contrast."""
-    ctx = subject.context
-    lut = cp.zeros(max(TISSUE_CONDUCTIVITY) + 1)
-    lut[list(TISSUE_CONDUCTIVITY)] = cp.asarray(list(TISSUE_CONDUCTIVITY.values()))
-    sigma = cp.repeat(lut[ctx.tet_tags], 4)
-    lo = cp.full(ctx.n_nodes, cp.inf)
-    hi = cp.zeros(ctx.n_nodes)
-    cupyx.scatter_min(lo, ctx.tet_nodes.ravel(), sigma)
-    cupyx.scatter_max(hi, ctx.tet_nodes.ravel(), sigma)
+    corners = mesh.tet_nodes.ravel()
+    sigma = np.repeat(_exact.sigma_of(mesh.tet_tags), 4)
+    lo, hi = np.full(mesh.n_nodes, np.inf), np.zeros(mesh.n_nodes)
+    np.minimum.at(lo, corners, sigma)
+    np.maximum.at(hi, corners, sigma)
     node = hi / lo
-    return cp.asnumpy(node), cp.asnumpy(node[ctx.tet_nodes].max(axis=1))
+    return node, node[mesh.tet_nodes].max(axis=1)
 
 
 def run(ctx: _run.Context) -> dict:
-    payoff = ctx.result("recovery_in_practice")
-    if payoff is None:
-        raise RuntimeError("run recovery_in_practice on this machine first")
+    payoff = ctx.require("recovery_in_practice")
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
     per_subject, peaks = [], []
     for sid in subjects:
-        subject = ctx.data.subject(sid)
-        node, tet = _contrast(subject)
-        gm = subject.mesh.tet_tags == _data.GRAY_MATTER
+        with ctx.data.subject(sid) as subject:
+            # The element numbers of the recorded peaks are in the order the subject solves in.
+            mesh = subject.mesh
+        node, tet = _contrast(mesh)
+        gm = mesh.tet_tags == _data.GRAY_MATTER
         per_subject.append(
             {
                 "nodes_mixed": float(np.mean(node > 1)),
@@ -66,27 +65,18 @@ def run(ctx: _run.Context) -> dict:
         for case in (c for c in payoff["cases"] if c["subject"] == sid):
             peak = case["modes"]["harmonic"]["peak_element"]
             peaks.append({"case": case, "bin": BINS[_bin(tet[peak])]})
-        subject.free()
-        _measure.free_pools()
 
     cohort = {
         key: _fields.quantiles([row[key] for row in per_subject])
         for key in ("nodes_mixed", "gm_tets_above_2")
     }
     counts = {b: sum(p["bin"] == b for p in peaks) for b in BINS}
-    dominant = max(counts, key=counts.get)
+    dominant = max(BINS, key=lambda b: counts[b])
     stratified = {}
     for mode in ("raw", "spr_global", "spr_tissue"):
+        modes = [p["case"]["modes"] for p in peaks]
         shift = np.array(
-            [
-                np.linalg.norm(
-                    np.subtract(
-                        p["case"]["modes"][mode]["peak_mm"],
-                        p["case"]["modes"]["harmonic"]["peak_mm"],
-                    )
-                )
-                for p in peaks
-            ]
+            [_fields.distance(m[mode]["peak_mm"], m["harmonic"]["peak_mm"]) for m in modes]
         )
         in_bin = np.array([p["bin"] == dominant for p in peaks])
         stratified[f"{mode}__vs__harmonic"] = {

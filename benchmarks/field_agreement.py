@@ -16,17 +16,21 @@ matter centred 20 mm below the scalp point nearest the coil.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _run
 from benchmarks._simnibs import mesh_arrays
 
+if TYPE_CHECKING:
+    from cunibs import Subject
+
 MODES = ("raw", "spr_global")
 
 
-def _subject(ctx: _run.Context, sid: str) -> list[dict] | None:
-    subject = ctx.data.subject(sid)
+def _subject(ctx: _run.Context, sid: str, subject: Subject) -> list[dict]:
     placements = _data.placements(subject)
     mesh = subject.mesh
     response = ctx.simnibs.call(
@@ -36,8 +40,7 @@ def _subject(ctx: _run.Context, sid: str) -> list[dict] | None:
         **mesh_arrays(mesh),
     )
     if response is None:
-        subject.free()
-        return None
+        return []
     gm = mesh.tet_tags == _data.GRAY_MATTER
     # Only gray matter is compared, so only gray matter is held; ROIs are gray matter too.
     simnibs = response[1]["E"][:, gm]
@@ -69,7 +72,6 @@ def _subject(ctx: _run.Context, sid: str) -> list[dict] | None:
             pair["rdm"][mode] = _fields.compare(field, simnibs[i], w)["rdm"]
             if mode == "raw":
                 pair["roi_mean"]["cunibs_raw"] = roi_mean(field, rois[i])
-    subject.free()
     return pairs
 
 
@@ -77,7 +79,8 @@ def run(ctx: _run.Context) -> dict | None:
     subjects = ctx.data.subjects[:1] if ctx.quick else ctx.data.subjects
     pairs = []
     for sid in subjects:
-        pairs += _subject(ctx, sid) or []
+        with ctx.data.subject(sid) as subject:
+            pairs += _subject(ctx, sid, subject)
     if not pairs:
         return None
     pairings = {

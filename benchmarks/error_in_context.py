@@ -9,8 +9,8 @@ Every source is a relative change in the volume-weighted mean |E| over the corti
 cross-code value is the median over field_agreement's pairs of the change between cuNIBS ``raw``
 and the SimNIBS element field. The recovery value is the largest median change of a recovery rule
 from ``harmonic``, from recovery_in_practice. The conductivity value is the median coefficient of
-variation of the ROI mean over uq_cohort's pairs. A source whose benchmark has not run on this
-machine is left out.
+variation of the ROI mean over uq_cohort's pairs. A source whose benchmark has not run is left
+out.
 
 The mesh value is measured here with the ``harmonic`` field, at all four targets, as the change
 from the finest ladder rung that fits on the device to the standard rung (scale 1.0), which is the
@@ -30,13 +30,12 @@ from cunibs.fem import ensure_recovery, solve_placements_block
 
 
 def _rung(rung: _data.Rung, frames: np.ndarray, centers: np.ndarray) -> dict:
-    subject = Subject.from_mesh(rung.path)
-    try:
-        coil = _data.load_coil()
+    coil = _data.load_coil()
+    roi_means = []
+    with Subject.from_mesh(rung.path) as subject:
         recovery = ensure_recovery(subject.context, "harmonic")
         mesh = subject.mesh
         w = _fields.tet_volumes(mesh.nodes_mm, mesh.tet_nodes)
-        roi_means = []
         # One placement per solve: the finest rung that fits holds one field and no more.
         for frame, center in zip(frames, centers, strict=True):
             (result,) = solve_placements_block(
@@ -53,9 +52,7 @@ def _rung(rung: _data.Rung, frames: np.ndarray, centers: np.ndarray) -> dict:
             del result
             roi = cp.asnumpy(subject.roi(center, radius_mm=_data.ROI_RADIUS_MM).elem_idx)
             roi_means.append(_fields.roi_mean(magn, roi, w))
-        return {"scale": rung.scale, "n_tets": mesh.n_tets, "roi_mean": roi_means}
-    finally:
-        subject.free()
+    return {"scale": rung.scale, "n_tets": mesh.n_tets, "roi_mean": roi_means}
 
 
 def _change(coarse: dict, fine: dict, labels) -> dict:
@@ -70,11 +67,9 @@ def _change(coarse: dict, fine: dict, labels) -> dict:
 
 def _mesh_resolution(ctx: _run.Context) -> dict | None:
     labels = _data.TARGETS[:1] if ctx.quick else _data.TARGETS
-    _, subject = _data.reference(ctx)
-    placements = _data.placements(subject, labels=labels)
-    frames = _data.frames(placements)
-    centers = _data.roi_centers(subject, labels)
-    subject.free()
+    with _data.reference(ctx)[1] as subject:
+        frames = _data.frames(_data.placements(subject, labels))
+        centers = _data.roi_centers(subject, labels)
 
     ladder = ctx.data.ladder
     standard = next((r for r in ladder if r.scale == 1.0), None)
@@ -92,7 +87,6 @@ def _mesh_resolution(ctx: _run.Context) -> dict | None:
     if finest is None:
         return None
     base = _rung(standard, frames, centers)
-    _measure.free_pools()
     return {
         "targets": list(labels),
         "finest": finest,
@@ -106,7 +100,7 @@ def run(ctx: _run.Context) -> dict:
     values: dict = {"roi": {"depth_mm": _data.ROI_DEPTH_MM, "radius_mm": _data.ROI_RADIUS_MM}}
     sources: dict[str, float] = {}
 
-    agreement = ctx.result("field_agreement")
+    agreement = ctx.latest("field_agreement")
     if agreement:
         pairing = agreement["pairings"]["raw__vs__E"]
         values["cross_code"] = {
@@ -120,13 +114,13 @@ def run(ctx: _run.Context) -> dict:
         values["mesh_resolution"] = mesh
         sources["mesh_resolution"] = mesh["standard_vs_finest"]["roi_mean"]["median"]
 
-    practice = ctx.result("recovery_in_practice")
+    practice = ctx.latest("recovery_in_practice")
     if practice:
         by_mode = practice["roi_by_mode"]
         values["recovery_rule"] = by_mode["relative_change"]
         sources["recovery_rule"] = by_mode["largest_relative_change"]
 
-    cohort = ctx.result("uq_cohort")
+    cohort = ctx.latest("uq_cohort")
     if cohort:
         values["conductivity"] = cohort["cohort"]["roi_mean_cov"]
         sources["conductivity"] = cohort["cohort"]["roi_mean_cov"]["median"]

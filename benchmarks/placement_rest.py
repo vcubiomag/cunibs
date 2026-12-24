@@ -105,9 +105,8 @@ def run(ctx: _run.Context) -> dict:
 
     rows = []
     for sid in subjects:
-        subject = ctx.data.subject(sid)
-        rows.extend({"subject": sid, **r} for r in _subject(subject, names, labels))
-        subject.free()
+        with ctx.data.subject(sid) as subject:
+            rows.extend({"subject": sid, **r} for r in _subject(subject, names, labels))
         n_in = sum(r["rigid_clearance_mm"] < 0.0 for r in rows if r["subject"] == sid)
         print(f"{sid}: {n_in} fixed-offset placements inside the head", flush=True)
 

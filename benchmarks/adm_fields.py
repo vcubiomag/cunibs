@@ -89,7 +89,6 @@ def run(ctx: _run.Context) -> dict | None:
         "sec_adm": section(casing_world(coil, m), m[:3, 3], e1, e2),
         "sec_search": section(casing_world(coil, search), m[:3, 3], e1, e2),
     }
-    subject.free()
 
     np.savez_compressed(
         ctx.artifact("adm_fields.npz"),

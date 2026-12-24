@@ -65,7 +65,6 @@ def run(ctx: _run.Context) -> dict:
         batches[f"k{k}_first"] = _diff(first.magnE, base.magnE)
         batches[f"k{k}_last"] = _diff(last.magnE, base.magnE)
     digest = _gm_digest(base)
-    subject.free()
 
     child = subprocess.run(
         [sys.executable, "-m", "benchmarks.determinism", str(mesh_path), str(ctx.device)],

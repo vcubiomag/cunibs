@@ -16,6 +16,8 @@ fits.
 
 from __future__ import annotations
 
+from functools import partial
+
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
@@ -26,29 +28,20 @@ PLACEMENTS = 8
 
 
 def _rung(ctx: _run.Context, rung: _data.Rung) -> dict:
-    subject = ctx.data.remeshed(rung)
     coil = _data.load_coil()
-    try:
-        with _measure.PeakMemory() as peak:
-            context = subject.context
-            operator = ensure_recovery(context, "harmonic")
-            angles = _data.HANDLE_ANGLE_DEG + 360.0 * np.arange(PLACEMENTS) / PLACEMENTS
-            placements = _data.placements(subject, labels=("C3",), angles_deg=angles)
-
-            def sweep():
-                return _data.solve(context, coil, placements, recovery=operator)
-
-            samples = _measure.timed(sweep, 3 if ctx.quick else 10)
-        return {
-            "scale": rung.scale,
-            "n_tets": subject.mesh.n_tets,
-            "ms_per_placement": float(np.median(samples)) / PLACEMENTS,
-            "peak_mib": peak.peak_mib,
-        }
-    finally:
-        context = operator = None
-        subject.free()
-        _measure.free_pools()
+    angles = _data.HANDLE_ANGLE_DEG + 360.0 * np.arange(PLACEMENTS) / PLACEMENTS
+    with ctx.data.remeshed(rung) as subject, _measure.PeakMemory() as peak:
+        operator = ensure_recovery(subject.context, "harmonic")
+        placements = _data.placements(subject, labels=("C3",), angles_deg=angles)
+        sweep = partial(_data.solve, subject.context, coil, placements, recovery=operator)
+        samples = _measure.timed(sweep, 3 if ctx.quick else 10)
+        n_tets = subject.mesh.n_tets
+    return {
+        "scale": rung.scale,
+        "n_tets": n_tets,
+        "ms_per_placement": float(np.median(samples)) / PLACEMENTS,
+        "peak_mib": peak.peak_mib,
+    }
 
 
 def run(ctx: _run.Context) -> dict:
@@ -56,6 +49,7 @@ def run(ctx: _run.Context) -> dict:
     # The first solve in a process also loads the library's CUDA modules into device memory,
     # which would land in the first rung's peak.
     _rung(ctx, rungs[0])
+    _measure.free_pools()
     solved, skipped = [], []
     for rung in rungs:
         try:

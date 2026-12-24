@@ -49,9 +49,9 @@ def _scores(subject, coil, frames: np.ndarray, roi) -> dict[str, np.ndarray]:
     unweighted ROI mean of |E|."""
     out: dict[str, list[float]] = {g: [] for g in GOALS}
     for field in _objective.forward_fields(subject, coil, frames):
-        e = field[roi.elem_idx].astype(cp.float64)
-        out["mean_vector"].append(float(cp.linalg.norm(roi.weights @ e)))
-        out["mean_magnitude"].append(float(cp.linalg.norm(e, axis=1).mean()))
+        magnitude = cp.linalg.norm(field[roi.elem_idx].astype(cp.float64), axis=1)
+        out["mean_vector"].append(_objective.objective(field, roi))
+        out["mean_magnitude"].append(float(magnitude.mean()))
     return {k: np.array(v) for k, v in out.items()}
 
 

@@ -16,6 +16,7 @@ draw.
 from __future__ import annotations
 
 import dataclasses
+from functools import partial
 
 import cupy as cp
 import numpy as np
@@ -84,25 +85,18 @@ def run(ctx: _run.Context) -> dict:
 
     # Also builds the hierarchy at the prior's mean, which every later ensemble reuses.
     ensemble(ConductivityUQConfig(n_samples=8, seed=1))
-    rebuilds = set()
-    # The library does not report fallbacks; this hook on our own precompute is where a draw
-    # that missed tolerance gets a hierarchy of its own.
-    pre.preconditioner_for = lambda data, f=pre.preconditioner_for: (
-        rebuilds.add(data.tobytes()) or f(data)
-    )
 
-    sweep, contrast = [], []
+    sweep, contrast, n_rebuilds = [], [], 0
     for n in (10, 20) if ctx.quick else N_SWEEP:
         # A seed's smaller ensembles are prefixes of its larger ones, so each size takes its own
         # and every draw counted below is a different draw.
         config = ConductivityUQConfig(n_samples=n, seed=n)
-        ms = float(
-            np.median(
-                _measure.timed(
-                    lambda c=config: ensemble(c), 2 if ctx.quick else REPEATS, warmup=0
-                )
+        with _measure.rebuilds(pre) as rebuilt:
+            samples = _measure.timed(
+                partial(ensemble, config), 2 if ctx.quick else REPEATS, warmup=0
             )
-        )
+        n_rebuilds += len(rebuilt)
+        ms = float(np.median(samples))
         sigmas = config.draw(mesh_tags).sigma
         sweep.append({"n": n, "wall_s": ms / 1e3, "ms_per_draw": ms / n})
         contrast.append(float((sigmas.max(axis=1) / sigmas.min(axis=1)).max()))
@@ -114,7 +108,7 @@ def run(ctx: _run.Context) -> dict:
     naive_draw = _naive_draw(subject, coil, placement, operator, pre.perturbed_tags)
     naive_draw(draws[0])
     naive = [
-        _measure.once(lambda s=s: naive_draw(s))[0]
+        _measure.once(partial(naive_draw, s))[0]
         for s in draws[1 : (2 if ctx.quick else NAIVE_DRAWS) + 1]
     ]
 
@@ -125,7 +119,7 @@ def run(ctx: _run.Context) -> dict:
         "per_draw": sweep,
         "ms_per_draw": per_draw_ms,
         "naive_ms_per_draw": _measure.stats(naive),
-        "hierarchy_rebuilds": {"n": len(rebuilds), "draws": sum(s["n"] for s in sweep)},
+        "hierarchy_rebuilds": {"n": n_rebuilds, "draws": sum(s["n"] for s in sweep)},
         "contrast": {"center": float(center.max() / center.min()), "max": max(contrast)},
     }
 

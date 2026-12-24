@@ -15,6 +15,7 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _run
+from benchmarks._fields import distance
 from benchmarks._surfaces import pial
 from cunibs import RECOVERY_MODES as MODES
 
@@ -24,10 +25,7 @@ NEAR_MM = 10.0
 
 
 def _shifts(modes: dict) -> dict[str, float]:
-    return {
-        m: float(np.linalg.norm(np.subtract(modes[m]["peak_mm"], modes["harmonic"]["peak_mm"])))
-        for m in MODES
-    }
+    return {m: distance(modes[m]["peak_mm"], modes["harmonic"]["peak_mm"]) for m in MODES}
 
 
 def _case(cohort: dict) -> dict:
@@ -41,10 +39,7 @@ def _case(cohort: dict) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    cohort = ctx.latest("recovery_in_practice")
-    if cohort is None:
-        raise RuntimeError("run recovery_in_practice first")
-    case = _case(cohort)
+    case = _case(ctx.require("recovery_in_practice"))
     subject = ctx.data.subject(case["subject"])
     (placement,) = _data.placements(subject, labels=(case["target"],))
     tris, element, _ = pial(subject.mesh)
@@ -59,7 +54,6 @@ def run(ctx: _run.Context) -> dict:
         }
         if mode == "harmonic":
             field = r.magnE[element].astype(np.float32)
-    subject.free()
 
     np.savez_compressed(
         ctx.artifact("displacement_case.npz"),

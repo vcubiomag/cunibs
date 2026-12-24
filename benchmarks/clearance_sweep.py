@@ -67,9 +67,8 @@ def run(ctx: _run.Context) -> dict:
 
     rows = []
     for sid in subjects:
-        subject = ctx.data.subject(sid)
-        rows.extend({"subject": sid, **r} for r in _subject(subject, labels))
-        subject.free()
+        with ctx.data.subject(sid) as subject:
+            rows.extend({"subject": sid, **r} for r in _subject(subject, labels))
         print(sid, flush=True)
 
     clear = np.array([r["clearance_mm"] for r in rows])

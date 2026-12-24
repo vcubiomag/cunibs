@@ -21,6 +21,7 @@ import numpy as np
 from benchmarks import _data, _run
 
 FILENAME = "cross_hardware.npz"
+FRAME_TOLERANCE_MM = 1e-9
 
 
 def _save(ctx: _run.Context) -> None:
@@ -40,16 +41,12 @@ def _save(ctx: _run.Context) -> None:
         compute_capability=np.array(f"{props['major']}.{props['minor']}"),
         cuda_runtime=np.array(cp.cuda.runtime.runtimeGetVersion()),
     )
-    subject.free()
-
-
-FRAME_TOLERANCE = 1e-9
 
 
 def _compare(a: dict, b: dict) -> dict:
     if str(a["mesh_hash"]) != str(b["mesh_hash"]) or a["magnE_gm"].shape != b["magnE_gm"].shape:
         return {"comparable": False, "reason": "different meshes"}
-    if np.abs(a["frames"] - b["frames"]).max() > FRAME_TOLERANCE:
+    if np.abs(a["frames"] - b["frames"]).max() > FRAME_TOLERANCE_MM:
         return {"comparable": False, "reason": "different coil frames"}
     x, y = a["magnE_gm"].astype(np.float64), b["magnE_gm"].astype(np.float64)
     return {

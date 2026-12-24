@@ -34,7 +34,6 @@ def run(ctx: _run.Context) -> dict:
                 "placement_ms": _measure.stats(whole),
             }
         )
-    subject.free()
 
     dipoles = [r["n_dipoles"] for r in rows]
     placement_ms = [r["placement_ms"]["median"] for r in rows]

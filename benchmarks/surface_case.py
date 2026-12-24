@@ -33,9 +33,7 @@ RATIO_FLOOR = 0.1
 
 
 def run(ctx: _run.Context) -> dict:
-    pair = ctx.latest("interface_case")
-    if pair is None:
-        raise RuntimeError("run interface_case first")
+    pair = ctx.require("interface_case")
     subject = ctx.data.subject(pair["subject"])
     (placement,) = _data.placements(subject, labels=(pair["target"],))
     tri, _, face_normals = pial(subject.mesh)
@@ -52,7 +50,6 @@ def run(ctx: _run.Context) -> dict:
         En[mode] = np.einsum("ij,ij->i", field, normal)
         if mode == "harmonic":
             peak, frame = r.summary["peak_location_mm"], r.transform
-    subject.free()
 
     inplane = (nodes - peak) @ frame[:3, :2]
     near = np.all(np.abs(inplane) <= WINDOW_HALF_MM, axis=1) & ~on_outer

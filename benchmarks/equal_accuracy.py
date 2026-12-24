@@ -19,6 +19,8 @@ its placements cheapest.
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
@@ -63,18 +65,23 @@ def run(ctx: _run.Context) -> dict:
             coil, placement, _data.DIDT, magnitude=True, vectors=True, recovery="raw"
         )
 
-    # The stopping rule is not a public option; a tolerance sweep has to set it on the solver.
-    solver = subject.context.solver
-    solver.tolerance = REFERENCE_TOLERANCE
-    reference = field().E[gm]
-    cunibs = []
+    with _data.solving_to(subject, REFERENCE_TOLERANCE):
+        reference = field().E[gm]
+    fields = {}
+    cunibs: list[dict[str, Any]] = []
     for tol in (1e-3, 1e-6, 1e-10) if ctx.quick else TOLERANCES:
-        solver.tolerance = tol
-        samples = _measure.timed(field, 5 if ctx.quick else 20)
-        cunibs.append({"tolerance": tol, "ms": _measure.stats(samples), "E": field().E[gm]})
-    for point in cunibs:
-        point["rel_l2"] = _fields.compare(point["E"], reference, w)["rel_l2"]
+        with _data.solving_to(subject, tol):
+            samples = _measure.timed(field, 5 if ctx.quick else 20)
+            fields[tol] = field().E[gm]
+        rel_l2 = _fields.compare(fields[tol], reference, w)["rel_l2"]
+        cunibs.append({"tolerance": tol, "ms": _measure.stats(samples), "rel_l2": rel_l2})
 
+    values: dict[str, Any] = {
+        "subject": sid,
+        "target": "C3",
+        "reference_tolerance": REFERENCE_TOLERANCE,
+        "cunibs": cunibs,
+    }
     simnibs = {}
     for name in (SIMNIBS_REFERENCE,) if ctx.quick else SOLVERS:
         response = ctx.simnibs.call(
@@ -88,29 +95,19 @@ def run(ctx: _run.Context) -> dict:
             frames=np.repeat(frame, 2, axis=0),
             **mesh_arrays(mesh),
         )
-        if response is not None:
-            meta, arrays = response
-            simnibs[name] = {
-                "ms": sum(meta["placements_s"][1].values()) * 1e3,
-                "E": arrays["E"][0][gm],
-            }
-            host = meta["host"]
-    for point in simnibs.values():
-        point["rel_l2"] = _fields.compare(point["E"], reference, w)["rel_l2"]
-    if SIMNIBS_REFERENCE in simnibs:
-        for point in cunibs:
-            point["rel_l2_vs_simnibs"] = _fields.compare(
-                point["E"], simnibs[SIMNIBS_REFERENCE]["E"], w
-            )["rel_l2"]
-
-    values = {
-        "subject": sid,
-        "target": "C3",
-        "reference_tolerance": REFERENCE_TOLERANCE,
-        "cunibs": [{k: v for k, v in p.items() if k != "E"} for p in cunibs],
-    }
+        if response is None:
+            continue
+        meta, arrays = response
+        theirs = arrays["E"][0][gm]
+        simnibs[name] = {
+            "ms": sum(meta["placements_s"][1].values()) * 1e3,
+            "rel_l2": _fields.compare(theirs, reference, w)["rel_l2"],
+        }
+        values["simnibs_host"] = meta["host"]
+        if name == SIMNIBS_REFERENCE:
+            for point in cunibs:
+                own = fields[point["tolerance"]]
+                point["rel_l2_vs_simnibs"] = _fields.compare(own, theirs, w)["rel_l2"]
     if simnibs:
-        values["simnibs_host"] = host
         values["against_cunibs_reference"] = {"per_backend": _matched(cunibs, simnibs)}
-    subject.free()
     return values

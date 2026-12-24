@@ -11,15 +11,19 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Self
+from unittest import mock
 
 import cupy as cp
 import numpy as np
 
-from cunibs._memory import release_scratch
+from cunibs._memory import release_free_blocks
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
+
+    from cunibs.uq import ConductivityUQPrecompute
 
 
 def sync() -> None:
@@ -60,11 +64,26 @@ def stats(samples: list[float] | np.ndarray) -> dict[str, float]:
 
 
 def free_pools() -> None:
-    """Return cached blocks to the device. Callers must drop their references first."""
+    """Return cached blocks to the device, so that what the next work holds shows as its own.
+    Callers must drop their references first."""
     sync()
-    release_scratch()
-    cp.get_default_memory_pool().free_all_blocks()
-    cp.get_default_pinned_memory_pool().free_all_blocks()
+    release_free_blocks()
+
+
+@contextmanager
+def rebuilds(pre: ConductivityUQPrecompute) -> Generator[set[bytes]]:
+    """The conductivity draws that get a hierarchy of their own within the block, because they
+    missed tolerance on the shared one, which the library does not report. The shared one must
+    already be built, since it is built the same way."""
+    draws = set()
+    build = pre.preconditioner_for
+
+    def record(sigma: np.ndarray) -> object:
+        draws.add(np.asarray(sigma, np.float64).tobytes())
+        return build(sigma)
+
+    with mock.patch.object(pre, "preconditioner_for", record):
+        yield draws
 
 
 def used_mib() -> float:

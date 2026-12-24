@@ -20,7 +20,7 @@ from __future__ import annotations
 import cupy as cp
 import numpy as np
 
-from benchmarks import _exact, _measure, _run
+from benchmarks import _exact, _run
 from cunibs.fem import ensure_recovery
 
 MODES = ("spr_global", "spr_tissue", "harmonic")
@@ -58,7 +58,7 @@ def _rung(problem, simnibs) -> dict:
             fields["simnibs"] = response[1]["nodal"][0][s.slot_node]
     status = cp.asnumpy(ensure_recovery(s.ctx, "harmonic").status)
     raw = _raw_errors(s)
-    row = {
+    return {
         "label": problem.label,
         "h_mm": problem.h_mm,
         "n_slots": len(s.slot_node),
@@ -73,9 +73,6 @@ def _rung(problem, simnibs) -> dict:
         }
         | {"quadratic_at_interface": int((status[s.at_interface] == 1).sum())},
     }
-    del s, fields
-    _measure.free_pools()
-    return row
 
 
 def _ladder(geometry: str, jitter: float, ctx: _run.Context) -> dict:

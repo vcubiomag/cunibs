@@ -53,7 +53,7 @@ def run(ctx: _run.Context) -> dict:
         roi_center_mm=center,
         coil_frame=frame,
     )
-    values = {
+    return {
         "subject": sid,
         "target": "C3",
         "coil": _data.COIL,
@@ -63,5 +63,3 @@ def run(ctx: _run.Context) -> dict:
         "cog_rms_mm": float(np.sqrt(np.mean(dist**2))),
         "cog_std_mm": {"across": axis_std[:2].tolist(), "depth": float(axis_std[2])},
     }
-    subject.free()
-    return values
