@@ -7,9 +7,10 @@ struct FieldLevel;
 // post-processing that turns a solved potential back into a field.
 
 // Per tetrahedron, its basis functions' gradients (n_tet, 4, 3) in 1/m, volume in m^3 and
-// barycentre in mm.
+// barycentre in mm. One flatter than least_flatness is taken to be that flat.
 void launch_tet_geometry(const double3* nodes_mm, const int4* tet_nodes, float3* g, float* vols,
-                         double3* centers_mm, int n_tet, cudaStream_t stream);
+                         double3* centers_mm, float least_flatness, int n_tet,
+                         cudaStream_t stream);
 
 // The stiffness matrix's values over its pattern indptr/indices, whose rows cover every (i, j) the
 // tetrahedra touch, and unless op is null the forward right-hand side's operator over the same,

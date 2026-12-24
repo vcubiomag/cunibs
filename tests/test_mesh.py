@@ -466,6 +466,16 @@ def test_validate_mesh_reports_a_degenerate_tet_without_a_gpu(tmp_path):
     assert "1 tetrahedron has zero or non-finite volume" in report.errors[0]
 
 
+def test_validate_mesh_warns_of_a_tetrahedron_the_solver_thickens(tmp_path):
+    from cunibs import validate_mesh
+
+    nodes, tets, tags = _head_like()
+    nodes[3] = 1.0, 1.0, 1e-6
+    report = validate_mesh(_write_mesh(tmp_path, nodes, tets, tags))
+    assert report.ok
+    assert any("1 tetrahedron has a flatness below 0.003" in w for w in report.warnings)
+
+
 @pytest.mark.gpu
 def test_validate_mesh_volume_verdict_agrees_with_build_context(tmp_path):
     """Two implementations of one predicate must not drift.

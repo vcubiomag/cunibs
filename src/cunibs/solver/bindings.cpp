@@ -360,17 +360,19 @@ NB_MODULE(_solver_ext, m) {
     m.def(
         "tet_geometry",
         [](const In<Rows3d>& nodes_mm, const In<Tets>& tet_nodes, const TetGradf& g,
-           const f32_1d& vols, const Rows3d& centers_mm, Stream stream) {
+           const f32_1d& vols, const Rows3d& centers_mm, float least_flatness, Stream stream) {
             const std::size_t n_tet = tet_nodes.shape(0);
             require(g.shape(0) == n_tet && vols.shape(0) == n_tet && centers_mm.shape(0) == n_tet,
                     "tet_geometry: g, vols and centers_mm must have one entry per tet");
             launch_tet_geometry(rows<double3>(nodes_mm), rows<int4>(tet_nodes), rows<float3>(g),
-                                vols.data(), rows<double3>(centers_mm), narrow(n_tet), stream);
+                                vols.data(), rows<double3>(centers_mm), least_flatness,
+                                narrow(n_tet), stream);
         },
         native_call, dev("nodes_mm"), dev("tet_nodes"), dev("g"), dev("vols"), dev("centers_mm"),
-        nb::arg("stream"),
+        nb::arg("least_flatness"), nb::arg("stream"),
         "Per tetrahedron, its P1 basis functions' gradients (n_tet, 4, 3) in 1/m, volume in m^3 "
-        "and barycentre in mm, from node coordinates in mm.");
+        "and barycentre in mm, from node coordinates in mm. One flatter than least_flatness is "
+        "taken to be that flat.");
 
     m.def(
         "dadt_block",

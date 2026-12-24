@@ -42,6 +42,21 @@ def test_tet_geometry_reference_tet(cp):
     np.testing.assert_allclose(cp.asnumpy(g[0].sum(0)), [0, 0, 0], atol=1e-9)
 
 
+@pytest.mark.parametrize("height", [1e-9, 1e-4, 0.1])
+def test_a_tetrahedron_is_as_flat_as_the_least_flatness_at_most(cp, height):
+    from cunibs.fem.assembly import tet_geometry
+    from cunibs.mesh import LEAST_FLATNESS
+
+    nodes = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, height]], dtype=np.float64)
+    g, vols, _ = tet_geometry(cp.asarray(nodes), cp.asarray([[0, 1, 2, 3]], dtype=cp.int32))
+    edges = sum(((p - q) ** 2).sum() for i, p in enumerate(nodes) for q in nodes[:i])
+    thinnest = (LEAST_FLATNESS * edges / 12.0) ** 1.5 / 3.0
+    assert float(vols[0]) == pytest.approx(max(height / 6.0, thinnest) * 1e-9)
+    # The products V g, a third of the opposite faces, are what a right-hand side is made of.
+    faces = np.cross(nodes[[2, 3, 1]], nodes[[3, 1, 2]]) / 6.0 * 1e-6
+    np.testing.assert_allclose(cp.asnumpy(vols[0] * g[0, 1:]), faces, rtol=1e-6, atol=1e-13)
+
+
 @pytest.mark.parametrize(
     "nodes",
     [
@@ -172,6 +187,46 @@ def test_a_tissue_that_barely_conducts_costs_no_iterations(cp, patch_subject):
         _, (telemetry,) = solve_potential(prepare_solver(a), b)
         iterations.append(telemetry.iterations)
     assert iterations[1] <= iterations[0] + 3, iterations
+
+
+@pytest.mark.realmesh
+def test_a_flat_tetrahedron_costs_few_iterations(cp, patch_mesh):
+    """Its stiffness, the inverse of its thickness, would be a million times its neighbours'."""
+    from cunibs.fem import build_context
+    from cunibs.fem.potential import solve_potential
+    from cunibs.mesh import HeadMesh
+
+    tets = patch_mesh.tet_nodes
+
+    def volumes(nodes, some):
+        corners = nodes[tets[some]]
+        return np.linalg.det(corners[:, 1:] - corners[:, :1])
+
+    def flattened(e):
+        """The nodes with the first of tetrahedron e moved into the plane of the other three."""
+        nodes = patch_mesh.nodes_mm.copy()
+        apex, p, q, r = nodes[tets[e]]
+        normal = np.cross(q - p, r - p)
+        nodes[tets[e, 0]] -= (1.0 - 1e-7) * ((apex - p) @ normal) / (normal @ normal) * normal
+        return nodes
+
+    def folds_no_other(e):
+        around = np.flatnonzero((tets == tets[e, 0]).any(axis=1))
+        around = around[around != e]
+        left = volumes(flattened(e), around) / volumes(patch_mesh.nodes_mm, around)
+        return left.min() > 0.2
+
+    inside = np.flatnonzero(~np.isin(tets[:, 0], patch_mesh.surf_tris))
+    nodes = flattened(next(e for e in inside if folds_no_other(e)))
+
+    b = cp.asarray(np.random.default_rng(0).standard_normal((len(nodes), 1)))
+    surfaces = patch_mesh.surf_tris, patch_mesh.surf_tags
+    iterations = []
+    for coordinates in (patch_mesh.nodes_mm, nodes):
+        ctx = build_context(HeadMesh(coordinates, tets, patch_mesh.tet_tags, *surfaces))
+        _, (telemetry,) = solve_potential(ctx.solver, b)
+        iterations.append(telemetry.iterations)
+    assert iterations[1] <= 2 * iterations[0], iterations
 
 
 def test_a_solve_is_linear_in_didt(cp, cube_subject, synthetic_coil):

@@ -46,7 +46,7 @@ Use `subject01.msh` for simulation and the files in `eeg_positions/` if you want
 
 ## Mesh validation
 
-`validate_mesh` checks file structure and element geometry before you allocate GPU memory for a solve. It reports errors and warnings separately. A missing scalp surface is a warning because the mesh can be read, but you need that surface to position the coil. Use the segmentation report to assess the anatomical boundaries.
+`validate_mesh` checks file structure and element geometry before you allocate GPU memory for a solve. It reports errors and warnings separately. A missing scalp surface is a warning because the mesh can be read, but you need that surface to position the coil. A tetrahedron whose four nodes lie almost in one plane, with a flatness below 0.003, is a warning too: cuNIBS solves it as if it were that flat. CHARM meshes have none. Use the segmentation report to assess the anatomical boundaries.
 
 ```python
 from cunibs import validate_mesh

@@ -9,6 +9,7 @@ import cupy as cp
 import cupyx.scipy.sparse as csp
 import numpy as np
 
+from cunibs.mesh import LEAST_FLATNESS
 from cunibs.solver import assemble_rows, incident_nodes
 from cunibs.solver import tet_geometry as native_tet_geometry
 
@@ -48,6 +49,12 @@ def tet_geometry(
 
     The gradients and volumes come from fp64 geometry, rounded once to fp32, which is all that
     anything built from them carries.
+
+    A tetrahedron flatter than :data:`~cunibs.mesh.LEAST_FLATNESS` is taken to be that flat. The
+    stiffness of an element grows with the inverse of its thickness, so a meshing fault whose four
+    nodes lie in one plane to within a nanometre outweighs its neighbours a millionfold and says
+    nothing but that the potential is continuous there. It says the same at the least flatness,
+    and the solver converges.
     """
     n_tet = int(tet_nodes.shape[0])
     g = cp.empty((n_tet, 4, 3), dtype=cp.float32)
@@ -59,6 +66,7 @@ def tet_geometry(
         g,
         vols,
         barycenters_mm,
+        LEAST_FLATNESS,
         cp.cuda.get_current_stream().ptr,
     )
     return g, vols, barycenters_mm

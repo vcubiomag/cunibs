@@ -11,15 +11,26 @@ namespace {
 constexpr double kGradScale = 1e3;
 constexpr double kVolumeScale = 1e-9 / 6.0;
 
+// The determinant of a tetrahedron of this flatness, 12 (3 V)^(2/3) over the sum of the squared
+// edges, whose edges from one node are a, b and c.
+__device__ __forceinline__ float determinant_at(float flatness, float3 a, float3 b, float3 c) {
+    const float3 sum = a + b + c;
+    const float edges = 4.0f * (dot(a, a) + dot(b, b) + dot(c, c)) - dot(sum, sum);
+    const float q = flatness / 12.0f * edges;
+    return 2.0f * q * sqrtf(q);
+}
+
 // One thread per tetrahedron. With T the matrix whose rows are the edges n_i - n_0 for i = 1..3,
 // the gradients of the basis functions of nodes 1..3 are the columns of T^-1, the cross products of
 // the edge pairs over the determinant, and node 0's is minus their sum.
 //
 // In fp64 up to the result: a flat tetrahedron's determinant is a small difference of large terms.
+// One that is flatter than least_flatness gets the determinant of that flatness. It then counts as
+// thicker than it is, and the products V g stay what they were. A determinant of zero gives NaN.
 __global__ void tet_geometry_kernel(const double3* __restrict__ nodes_mm,
                                     const int4* __restrict__ tet_nodes, float3* __restrict__ g,
                                     float* __restrict__ vols, double3* __restrict__ centers_mm,
-                                    int n_tet) {
+                                    float least_flatness, int n_tet) {
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n_tet) return;
     const int4 t = tet_nodes[e];
@@ -27,7 +38,11 @@ __global__ void tet_geometry_kernel(const double3* __restrict__ nodes_mm,
     centers_mm[e] = 0.25 * (n0 + n1 + n2 + n3);
     const double3 a = n1 - n0, b = n2 - n0, c = n3 - n0;
     const double3 across = cross(b, c);
-    const double det = dot(a, across), inv = kGradScale / det;
+    const double signed_det = dot(a, across);
+    const float least = determinant_at(least_flatness, narrow(a), narrow(b), narrow(c));
+    const double det =
+        signed_det * fmaxf(1.0f, least / fabsf(static_cast<float>(signed_det)));
+    const double inv = kGradScale / det;
     const double3 g1 = inv * across, g2 = inv * cross(c, a), g3 = inv * cross(a, b);
     float3* const out = g + std::int64_t{4} * e;
     out[0] = narrow(-1.0 * (g1 + g2 + g3));
@@ -77,9 +92,10 @@ __global__ void __launch_bounds__(kBlock)
 }  // namespace
 
 void launch_tet_geometry(const double3* nodes_mm, const int4* tet_nodes, float3* g, float* vols,
-                         double3* centers_mm, int n_tet, cudaStream_t stream) {
+                         double3* centers_mm, float least_flatness, int n_tet,
+                         cudaStream_t stream) {
     launch_threads(n_tet, tet_geometry_kernel, stream, nodes_mm, tet_nodes, g, vols, centers_mm,
-                   n_tet);
+                   least_flatness, n_tet);
 }
 
 void launch_assemble_rows(const float3* g, const float* vc, const int4* tet_nodes, const int* ptr,

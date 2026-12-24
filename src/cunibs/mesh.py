@@ -22,6 +22,10 @@ if TYPE_CHECKING:
 
 SKIN_SURFACE_TAG = 1005
 
+# The flattest a tetrahedron is solved as, measured as in MeshReport. CHARM makes none this flat:
+# the least of 480 million, in 100 heads, is 0.0034.
+LEAST_FLATNESS = 3e-3
+
 type TissueLabel = Literal[
     "white_matter",
     "gray_matter",
@@ -282,7 +286,8 @@ class MeshReport:
     worst scale-free element quality, ``12·(3V)^(2/3) / Σ|edge|²``, which is 1 for a regular
     tetrahedron and tends to 0 as one flattens. Element size is graded across tissues, so the
     smallest tetrahedron of a healthy head mesh is smaller than a degenerate one elsewhere and no
-    volume separates them, while flatness does by orders of magnitude.
+    volume separates them, while flatness does by orders of magnitude. Those flatter than
+    :data:`LEAST_FLATNESS` draw a warning, since the solver takes them to be that flat.
     """
 
     path: Path
@@ -354,6 +359,8 @@ def validate_mesh(mesh_file: str | Path) -> MeshReport:
         errors.append(f"{degenerate} zero or non-finite volume")
     if inverted := counted(vols < 0.0):
         warnings.append(f"{inverted} inverted node order, which the solver accepts")
+    if flat := counted((vols != 0.0) & (flatness < LEAST_FLATNESS)):
+        warnings.append(f"{flat} a flatness below {LEAST_FLATNESS}, and will be solved at that")
 
     tags, counts = np.unique(mesh.tet_tags, return_counts=True)
     tag_counts = dict(zip(tags.tolist(), counts.tolist(), strict=True))
