@@ -50,7 +50,6 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/fem/gradient.cu
   src/cunibs/solver/fem/pattern.cu
   src/cunibs/solver/fem/rhs.cu
-  src/cunibs/solver/fem/draw_stats.cu
   src/cunibs/solver/fem/stiffness.cu
   src/cunibs/solver/fem/reconstruct.cu
   src/cunibs/solver/fem/recovery.cu
@@ -60,7 +59,7 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/fem/adm.cu
   src/cunibs/solver/fem/qtree.cu
   src/cunibs/solver/fem/moments.cu
-  src/cunibs/solver/fem/summary.cu
+  src/cunibs/solver/fem/region_stats.cu
   src/cunibs/solver/fem/seed.cu
   src/cunibs/solver/coil/dadt.cu
   src/cunibs/solver/coil/dadt_element.cu

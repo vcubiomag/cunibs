@@ -10,26 +10,10 @@ struct FieldLevel;
 void launch_p1_gradients(const double* nodes_mm, const int* tet_nodes, double* g, double* vols,
                          int n_tet, cudaStream_t stream);
 
-// One block of k <= kMaxStageBlock conductivity draws, in three passes over the fields. The running
-// moments: sum_e and sumsq_e (n_mom) take every draw's |E| and |E|^2, in draw order, at the
-// elements mom_idx (every element when null). Over the region (n elements, index; gm_pos maps each
-// moment element to its region position or -1; wq the volumes in fixed point, scale units per
-// m^3, summing to total; w in m^3): the weighted quantiles qs[t] for t < nt, the first n_q of them
-// written to out, then the volume at or above frac times quantile qs[anchor] and that volume's
-// centre of gravity. out is (k, n_q + 4). n == 0 does the moments alone. work holds
-// draw_stats_work_size(k, nt, n) bytes. The quantiles are the sorted summary's (summary.cu).
-inline constexpr int kMaxSelectTargets = 16;
-std::size_t draw_stats_work_size(int k, int n_targets, int n);
-void launch_draw_stats(const float* const* fields, int k, int n_mom, const int* mom_idx,
-                       const int* gm_pos, double* sum_e, double* sumsq_e, int n,
-                       const int* index, const std::uint64_t* wq, const double* w,
-                       const double* bary, std::uint64_t total, double scale, const double* qs,
-                       int nt, int n_q, int anchor, double frac, void* work,
-                       std::size_t work_bytes, double* out, cudaStream_t stream);
 // out (k, n_roi): each draw's volume-weighted mean over ROI r, whose elements and weights are
 // [roi_ptr[r], roi_ptr[r + 1]) of elem and weight.
-void launch_roi_means(const float* const* fields, int k, const int* roi_ptr, const int* elem,
-                      const double* weight, int n_roi, double* out, cudaStream_t stream);
+void launch_roi_means(const Pack<const float>& fields, int k, const int* roi_ptr, const int* elem,
+                      const float* weight, int n_roi, float* out, cudaStream_t stream);
 
 // b (n_parts, n_nodes): the RHS of each part's elements, part[e] in [0, n_parts).
 inline constexpr int kMaxRhsParts = 12;
@@ -224,12 +208,12 @@ void launch_adm_reach(const GridGeom& g, const double* origins, const double* ax
                       const unsigned char* profile, int n_rho, int n_h, double h0, double cell,
                       unsigned char* mask, cudaStream_t stream);
 
-// out is (k, n_out) float64 with n_out = kSummaryQuantiles + n_q + n_f: the peak, its element's
-// barycentre, the centre of gravity of the elements at or above cog_frac times quantile qs[anchor],
-// mean and std, then the n_q quantiles qs and the volume at or above fracs[f] times quantile
-// qs[anchor]. fields are k (n_tet,) arrays, float64 when f64 and
-// float32 otherwise, read at index (n,); w and bary are the region's volumes (n,) and barycentres
-// (n, 3). work holds region_summary_work_size(n, k, f64) bytes.
+// Statistics of k fields (n_tet,) over the region of n elements index. w are the elements' volumes
+// in fixed point, scale units per m^3 and summing to total, and bary their barycentres. out
+// is (k, kSummaryQuantiles + n_q + n_f): the peak, its element's barycentre, the centre of gravity
+// of the elements at or above cog_frac times quantile qs[anchor], mean and std, then the
+// volume-weighted quantiles qs and the volume at or above fracs[f] times quantile qs[anchor]. work
+// holds region_stats_work_size(k) bytes.
 inline constexpr int kSummaryPeak = 0;
 inline constexpr int kSummaryPeakLocation = 1;
 inline constexpr int kSummaryCenterOfGravity = 4;
@@ -237,11 +221,16 @@ inline constexpr int kSummaryMean = 7;
 inline constexpr int kSummaryStd = 8;
 inline constexpr int kSummaryQuantiles = 9;
 inline constexpr int kMaxSummaryQuantiles = 16;
-std::size_t region_summary_work_size(int n, int k, bool f64);
-void launch_region_summary(const void* const* fields, bool f64, int k, int n, const int* index,
-                           const double* w, const double* bary, const double* qs, int n_q,
-                           int anchor, const double* fracs, int n_f, double cog_frac, void* work,
-                           std::size_t work_bytes, double* out, cudaStream_t stream);
+std::size_t region_stats_work_size(int k);
+void launch_region_stats(const Pack<const float>& fields, int k, int n, const int* index,
+                         const std::uint32_t* w, const float3* bary, std::uint64_t total,
+                         double scale, const double* qs, int n_q, int anchor, const double* fracs,
+                         int n_f, double cog_frac, void* work, double* out, cudaStream_t stream);
+// Takes k more fields, in order, into the running mean and sum of squared deviations (n,) of the
+// `count` before them, at the elements index, or at every element when it is null.
+void launch_accumulate_moments(const Pack<const float>& fields, int k, const int* index,
+                               int count, float* mean, float* squares, int n,
+                               cudaStream_t stream);
 
 // out (n, k) fp64 = a s^T for fp32 a (n, p) and s (k, p), each entry summed in fp32 in term order.
 void launch_row_dot_f32(const float* a, const float* s, double* out, int n, int p, int k,

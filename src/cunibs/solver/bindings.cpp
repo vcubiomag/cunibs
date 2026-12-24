@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "amg/aggregate.hpp"
@@ -50,7 +51,6 @@ using u8_1d = Dev<uint8_t, -1>;
 using i8_1d = Dev<int8_t, -1>;
 using u8_2d = Dev<uint8_t, -1, -1>;
 using u32_1d = Dev<uint32_t, -1>;
-using u64_1d = Dev<uint64_t, -1>;
 using Rows3d = Dev<double, -1, 3>;
 using Rows3f = Dev<float, -1, 3>;
 using Rows4f = Dev<float, -1, 4>;
@@ -145,10 +145,37 @@ constexpr nb::call_guard<NativeCall> native_call;
 // A device array argument: never converted, since a copy would not be what the kernel writes to.
 auto dev(const char* name) { return nb::arg(name).noconvert(); }
 
+// A device array by its rows, each a value of type V: CUDA's vector of as many entries. A pointer a
+// kernel loads such a vector through must be aligned to it, which a view into an array may not be.
+template <typename V, typename A>
+auto* rows(const A& a) {
+    require(reinterpret_cast<std::uintptr_t>(a.data()) % alignof(V) == 0,
+            "a device array must start aligned to its rows");
+    using Row = std::conditional_t<std::is_const_v<typename A::Scalar>, const V, V>;
+    return reinterpret_cast<Row*>(a.data());
+}
+
+template <typename V, typename A>
+auto* rows(const std::optional<A>& a) {
+    return a ? rows<V>(*a) : nullptr;
+}
+
+// The columns of a stage's block: a list of k arrays, each of n rows.
+template <typename V, typename A>
+auto pack(const std::vector<A>& arrays, int k, std::size_t n, const char* what) {
+    require(arrays.size() == static_cast<std::size_t>(k), what);
+    Pack<std::remove_pointer_t<decltype(rows<V>(arrays[0]))>> out;
+    for (int c = 0; c < k; ++c) {
+        require(arrays[c].shape(0) == n, what);
+        out.column[c] = rows<V>(arrays[c]);
+    }
+    return out;
+}
+
 // The per-placement pointers of a list of k arrays, each `rows` long.
 template <typename Ptr, typename Array>
-std::array<Ptr, kMaxStageBlock> pack(const std::vector<Array>& arrays, int k, std::size_t rows,
-                                     const char* what) {
+std::array<Ptr, kMaxStageBlock> pointers(const std::vector<Array>& arrays, int k,
+                                         std::size_t rows, const char* what) {
     require(arrays.size() == static_cast<std::size_t>(k), what);
     std::array<Ptr, kMaxStageBlock> out{};
     for (int c = 0; c < k; ++c) {
@@ -168,7 +195,7 @@ template <typename Array>
 std::array<float*, kMaxStageBlock> optional_pack(const std::vector<Array>& arrays, int k,
                                                  std::size_t rows, const char* what) {
     if (arrays.empty()) return {};
-    return pack<float*>(arrays, k, rows, what);
+    return pointers<float*>(arrays, k, rows, what);
 }
 
 using GridVec = std::array<double, 3>;
@@ -827,7 +854,7 @@ NB_MODULE(_solver_ext, m) {
                     "hpr_grad: dadt_nodes must be (n_nodes, k or 1, 3)");
             require(work.shape(0) >= hpr_grad_work_size(narrow(n_nodes), k),
                     "hpr_grad: work is smaller than hpr_grad_work_size");
-            const auto out = pack<float*>(e_slots, k, n_slots,
+            const auto out = pointers<float*>(e_slots, k, n_slots,
                                           "hpr_grad: e_slots must be k (n_slots, 3)");
             launch_hpr_grad(v_block.data(), w.data(), pptr.data(), pidx.data(), slot_node.data(),
                             dadt_nodes.data(), static_cast<std::int64_t>(3 * kd), kd == 1 ? 0 : 3,
@@ -853,9 +880,9 @@ NB_MODULE(_solver_ext, m) {
             const int k = block_width(e_in.size(), "recover_nodes: bad list sizes");
             const std::size_t n_slots = ptr.shape(0) - 1;
             require(w.shape(0) == idx.shape(0), "recover_nodes: w must match idx");
-            const auto in = pack<const float*>(e_in, k, e_in[0].shape(0),
+            const auto in = pointers<const float*>(e_in, k, e_in[0].shape(0),
                                                "recover_nodes: e_in must be k (n_tet, 3)");
-            const auto out = pack<float*>(e_slots, k, n_slots,
+            const auto out = pointers<float*>(e_slots, k, n_slots,
                                           "recover_nodes: e_slots must be k (n_slots, 3)");
             launch_recover_nodes(in.data(), w.data(), ptr.data(), idx.data(), out.data(),
                                  narrow(n_slots), k, stream);
@@ -877,7 +904,7 @@ NB_MODULE(_solver_ext, m) {
             require(reinterpret_cast<std::uintptr_t>(slot_of_corner.data()) % 16 == 0,
                     "recover_elements: slot_of_corner must start 16-byte aligned");
             const char* bad = "recover_elements: e_out and magn_out must be k arrays of n_tet";
-            const auto in = pack<const float*>(e_slots, k, e_slots[0].shape(0),
+            const auto in = pointers<const float*>(e_slots, k, e_slots[0].shape(0),
                                                "recover_elements: e_slots must be k (n_slots, 3)");
             const auto eo = optional_pack(e_out, k, n_tet, bad);
             const auto mo = optional_pack(magn_out, k, n_tet, bad);
@@ -1042,94 +1069,66 @@ NB_MODULE(_solver_ext, m) {
     m.attr("SUMMARY_LAYOUT") = nb::make_tuple(kSummaryPeak, kSummaryPeakLocation,
                                               kSummaryCenterOfGravity, kSummaryMean, kSummaryStd,
                                               kSummaryQuantiles);
-    m.def("region_summary_work_size", &region_summary_work_size, nb::arg("n"), nb::arg("k"),
-          nb::arg("f64"), "Bytes of workspace region_summary needs.");
+    m.def("region_stats_work_size", &region_stats_work_size, nb::arg("k"),
+          "Bytes of workspace region_stats needs for k fields.");
     m.def(
-        "region_summary",
-        [](const std::vector<nb::ndarray<nb::ro, nb::ndim<1>, nb::c_contig, nb::device::cuda>>&
-               fields,
-           const In<i32_1d>& index, const In<f64_1d>& w, const In<Rows3d>& bary,
+        "region_stats",
+        [](const std::vector<In<f32_1d>>& fields, const In<i32_1d>& index, const In<u32_1d>& w,
+           const In<Rows3f>& bary, std::uint64_t total, double scale,
            const std::vector<double>& qs, int anchor, const std::vector<double>& fracs,
            double cog_frac, const u8_1d& work, const f64_2d& out, Stream stream) {
-            const int k = block_width(fields.size(), "region_summary: between 1 and 8 fields");
+            const int k = block_width(fields.size(), "region_stats: between 1 and 8 fields");
+            const auto columns =
+                pack<float>(fields, k, fields[0].shape(0), "region_stats: bad field sizes");
             const std::size_t n = index.shape(0);
-            const bool f64 = fields[0].dtype() == nb::dtype<double>();
-            const auto ptrs = pack<const void*>(
-                fields, k, fields[0].shape(0),
-                "region_summary: fields must share one length and be float32 or float64");
-            for (const auto& f : fields) {
-                require(f.dtype() == (f64 ? nb::dtype<double>() : nb::dtype<float>()),
-                        "region_summary: fields must share one length and be float32 or float64");
-            }
             const int n_q = narrow(qs.size());
             const int n_f = narrow(fracs.size());
             require(w.shape(0) == n && bary.shape(0) == n && extent(out) == k &&
-                        extent(out, 1) == kSummaryQuantiles + n_q + n_f,
-                    "region_summary: shape mismatch");
-            launch_region_summary(ptrs.data(), f64, k, narrow(n), index.data(), w.data(),
-                                  bary.data(), qs.data(), n_q, anchor, fracs.data(), n_f,
-                                  cog_frac, work.data(), work.shape(0), out.data(), stream);
+                        extent(out, 1) == kSummaryQuantiles + n_q + n_f &&
+                        work.shape(0) == region_stats_work_size(k),
+                    "region_stats: shape mismatch");
+            launch_region_stats(columns, k, narrow(n), index.data(), w.data(), rows<float3>(bary),
+                                total, scale, qs.data(), n_q, anchor, fracs.data(), n_f, cog_frac,
+                                work.data(), out.data(), stream);
         },
-        native_call, dev("fields"), dev("index"), dev("w"), dev("bary"), nb::arg("qs"),
-        nb::arg("anchor"), nb::arg("fracs"), nb::arg("cog_frac"), dev("work"), dev("out"),
-        nb::arg("stream"),
-        "Volume-weighted metrics of up to 8 float32 or float64 fields over one region. out is "
-        "(k, SUMMARY_LAYOUT[-1] + len(qs) + len(fracs)): the entries SUMMARY_LAYOUT gives offsets "
-        "for, then the quantiles qs, then the volume at or above fracs[f] times quantile "
-        "qs[anchor]. The centre of gravity is taken over the elements at or above cog_frac times "
-        "quantile qs[anchor].");
-
-    m.def("draw_stats_work_size", &draw_stats_work_size, nb::arg("k"), nb::arg("n_targets"),
-          nb::arg("n"), "Bytes of workspace draw_stats needs.");
-    m.def(
-        "draw_stats",
-        [](const std::vector<In<f32_1d>>& fields, std::optional<In<i32_1d>> mom_idx,
-           const In<i32_1d>& gm_pos, const f64_1d& sum_e, const f64_1d& sumsq_e,
-           const In<i32_1d>& index, const In<u64_1d>& wq, const In<f64_1d>& w,
-           const In<Rows3d>& bary, std::uint64_t total, double scale,
-           const std::vector<double>& qs, int n_q, int anchor, double frac, const u8_1d& work,
-           const f64_2d& out, Stream stream) {
-            const int k = block_width(fields.size(), "draw_stats: between 1 and 8 fields");
-            const std::size_t n_mom = sum_e.shape(0);
-            const std::size_t n = index.shape(0);
-            const auto ptrs =
-                pack<const float*>(fields, k, fields[0].shape(0), "draw_stats: bad field sizes");
-            require(sumsq_e.shape(0) == n_mom && gm_pos.shape(0) == n_mom &&
-                        (!mom_idx || mom_idx->shape(0) == n_mom) &&
-                        (mom_idx || n_mom == fields[0].shape(0)),
-                    "draw_stats: sum_e, sumsq_e, gm_pos and mom_idx must share a length");
-            require(wq.shape(0) == n && w.shape(0) == n && bary.shape(0) == n,
-                    "draw_stats: wq, w and bary must be per region element");
-            require(n == 0 || (extent(out) == k && extent(out, 1) == n_q + 4),
-                    "draw_stats: out must be (k, n_q + 4)");
-            launch_draw_stats(ptrs.data(), k, narrow(n_mom), mom_idx ? mom_idx->data() : nullptr,
-                              gm_pos.data(), sum_e.data(), sumsq_e.data(), narrow(n),
-                              index.data(), reinterpret_cast<const std::uint64_t*>(wq.data()),
-                              w.data(), bary.data(), total, scale, qs.data(),
-                              narrow(qs.size()), n_q, anchor, frac, work.data(), work.shape(0),
-                              out.data(), stream);
-        },
-        native_call, dev("fields"), nb::arg("mom_idx").noconvert().none(), dev("gm_pos"), dev("sum_e"),
-        dev("sumsq_e"), dev("index"), dev("wq"), dev("w"), dev("bary"), nb::arg("total"),
-        nb::arg("scale"), nb::arg("qs"), nb::arg("n_q"), nb::arg("anchor"), nb::arg("frac"),
+        native_call, dev("fields"), dev("index"), dev("w"), dev("bary"), nb::arg("total"),
+        nb::arg("scale"), nb::arg("qs"), nb::arg("anchor"), nb::arg("fracs"), nb::arg("cog_frac"),
         dev("work"), dev("out"), nb::arg("stream"),
-        "One block of draws in three passes: the running moments at mom_idx (every element when "
-        "None), then over the region the weighted quantiles qs by radix select, the first n_q "
-        "into out, the volume at or above frac times quantile qs[anchor] and its centre of "
-        "gravity: out is (k, n_q + 4). wq are the region's volumes in fixed point, scale units "
-        "per m^3, summing to total.");
+        "Volume-weighted statistics of up to 8 float32 fields over one region. w are the region's "
+        "volumes in fixed point, scale units per m^3, summing to total. out is (k, "
+        "SUMMARY_LAYOUT[-1] + len(qs) + len(fracs)): the entries SUMMARY_LAYOUT gives offsets for, "
+        "then the quantiles qs, then the volume at or above fracs[f] times quantile qs[anchor]. "
+        "The centre of gravity is taken over the elements at or above cog_frac times that "
+        "quantile.");
+    m.def(
+        "accumulate_moments",
+        [](const std::vector<In<f32_1d>>& fields, const std::optional<In<i32_1d>>& index, int count,
+           const f32_1d& mean, const f32_1d& squares, Stream stream) {
+            const int k = block_width(fields.size(), "accumulate_moments: between 1 and 8 fields");
+            const auto columns =
+                pack<float>(fields, k, fields[0].shape(0), "accumulate_moments: bad field sizes");
+            const std::size_t n = mean.shape(0);
+            require(squares.shape(0) == n && n == (index ? index->shape(0) : fields[0].shape(0)),
+                    "accumulate_moments: mean, squares and index must share a length");
+            launch_accumulate_moments(columns, k, data_or_null(index), count, mean.data(),
+                                      squares.data(), narrow(n), stream);
+        },
+        native_call, dev("fields"), dev("index").none(), nb::arg("count"), dev("mean"),
+        dev("squares"), nb::arg("stream"),
+        "Takes the fields, in order, into the running mean and sum of squared deviations of the "
+        "count before them, at the elements index (every element when None).");
     m.def(
         "roi_means",
         [](const std::vector<In<f32_1d>>& fields, const In<i32_1d>& roi_ptr,
-           const In<i32_1d>& elem, const In<f64_1d>& weight, const f64_2d& out, Stream stream) {
+           const In<i32_1d>& elem, const In<f32_1d>& weight, const f32_2d& out, Stream stream) {
             const int k = block_width(fields.size(), "roi_means: between 1 and 8 fields");
-            const auto ptrs =
-                pack<const float*>(fields, k, fields[0].shape(0), "roi_means: bad field sizes");
+            const auto columns =
+                pack<float>(fields, k, fields[0].shape(0), "roi_means: bad field sizes");
             const int n_roi = narrow(roi_ptr.shape(0)) - 1;
             require(elem.shape(0) == weight.shape(0) && extent(out) == k &&
                         extent(out, 1) == n_roi,
                     "roi_means: out must be (k, n_roi) and elem and weight one length");
-            launch_roi_means(ptrs.data(), k, roi_ptr.data(), elem.data(), weight.data(), n_roi,
+            launch_roi_means(columns, k, roi_ptr.data(), elem.data(), weight.data(), n_roi,
                              out.data(), stream);
         },
         native_call, dev("fields"), dev("roi_ptr"), dev("elem"), dev("weight"), dev("out"),

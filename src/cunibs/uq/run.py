@@ -21,9 +21,9 @@ from cunibs.fem.solve import (
 )
 from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
+    SUMMARY_LAYOUT,
+    accumulate_moments,
     dadt_node_to_element,
-    draw_stats,
-    draw_stats_work_size,
     gram,
     gram_work_size,
     reconstruct_e_nodal_block,
@@ -61,30 +61,12 @@ _SECOND_ORDER_PAIRS = 16
 _BASIS_RTOL = 1e-12
 
 
-# The per-draw percentiles of gray-matter |E| a run records by default: the focality anchor, which
-# SimNIBS also reports as its robust peak.
 # The per-draw statistics probe at most 16 quantiles, one of which may be the focality anchor.
 _MAX_PERCENTILES = 15
 # Per-draw focality is the volume at or above this fraction of the 99.9th percentile, and the
 # per-draw centre of gravity is that volume's, as in the region summary.
 _FOCALITY_FRACTION = metrics.CENTER_OF_GRAVITY_FRACTION
-
-# The per-tetrahedron moments of |E| from the running sums, in one pass and straight to float32,
-# each step rounded on its own so that no contraction moves a digit.
-_moments = cp.ElementwiseKernel(
-    "float64 s, float64 q, float64 n, float64 dof, float64 floor",
-    "float32 mean_out, float32 std_out, float32 cov_out",
-    """
-    const double mean = __ddiv_rn(s, n);
-    const double var = __ddiv_rn(__dsub_rn(q, __ddiv_rn(__dmul_rn(s, s), n)), dof);
-    const double sd = sqrt(var < 0.0 ? 0.0 : var);
-    mean_out = (float)mean;
-    std_out = (float)sd;
-    cov_out = (float)(mean > floor ? __ddiv_rn(sd, mean) : 0.0);
-    """,
-    "cunibs_uq_moments",
-)
-
+_CENTER_OF_GRAVITY, _QUANTILES = SUMMARY_LAYOUT[2], SUMMARY_LAYOUT[5]
 
 # How many blocks of fields the Sobol maps stage before a pass over the coefficients. A pass reads
 # and writes every coefficient, which is most of its memory traffic, so its cost per draw falls
@@ -259,17 +241,6 @@ def _placement_rhs(
         cp.cuda.get_current_stream().ptr,
     )
     return parts[p], parts[:p]
-
-
-def _fixed_point_volumes(vols: cp.ndarray) -> tuple[cp.ndarray, int, float]:
-    """A region's volumes as integers, their exact total, and the integers per m^3.
-
-    The scale keeps the total below 2^62, so every partial sum of them is exact and its double is
-    within a part in 2^52 of it.
-    """
-    scale = 2.0**61 / float(vols.sum())
-    wq = cp.floor(vols * scale).astype(cp.uint64)
-    return wq, int(wq.sum()), scale
 
 
 def _solve_columns(
@@ -666,8 +637,8 @@ def run_conductivity_uq(
             )
         mom_idx = cp.flatnonzero(recovered).astype(cp.int32)
         n_mom = int(mom_idx.shape[0])
-    sum_e = cp.zeros(n_mom, dtype=cp.float64)
-    sumsq_e = cp.zeros(n_mom, dtype=cp.float64)
+    mean = cp.zeros(n_mom, dtype=cp.float32)
+    squares = cp.zeros(n_mom, dtype=cp.float32)
     staged = 0
     if expansion is not None and stage is not None:
         # The constant term carries no variance, so the maps keep no coefficient for it.
@@ -675,26 +646,9 @@ def run_conductivity_uq(
         map_coef = cp.zeros((weights.shape[0], n_mom), dtype=cp.float32)
         stage_weights = cp.empty((weights.shape[0], stage.shape[0]), dtype=cp.float32)
         no_index = cp.empty(0, dtype=cp.int32)
-    position = cp.full(n_tet, -1, dtype=cp.int32)
-    position[gm.index] = cp.arange(int(gm.index.shape[0]), dtype=cp.int32)
-    gm_pos = position if mom_idx is None else position[mom_idx]
-    del position
-    wq, total_wq, scale = (
-        _fixed_point_volumes(gm.vols)
-        if not gm.empty
-        else (
-            cp.empty(0, dtype=cp.uint64),
-            0,
-            1.0,
-        )
-    )
-    stats = cp.empty((width, n_pct + 4), dtype=cp.float64)
-    stats_work = cp.empty(
-        draw_stats_work_size(width, len(qs), int(gm.index.shape[0])), dtype=cp.uint8
-    )
     rois = metrics.pack_rois(record_rois)
     roi_names = rois.names
-    roi_out = cp.empty((width, len(roi_names)), dtype=cp.float64)
+    roi_out = cp.empty((width, len(roi_names)), dtype=cp.float32)
     roi_s = cp.empty((n_draws, len(roi_names)), dtype=cp.float64)
     pct_s = cp.empty((n_draws, len(percentiles)), dtype=cp.float64)
     foc_s = cp.empty(n_draws, dtype=cp.float64)
@@ -781,30 +735,8 @@ def run_conductivity_uq(
                 tissues=tissues,
             )
 
-        # The block's moments and per-draw statistics in three passes over its fields, all on
-        # the device.
         fields = magn_stat[: len(block)]
-        out = stats[: len(block)]
-        draw_stats(
-            fields,
-            mom_idx,
-            gm_pos,
-            sum_e,
-            sumsq_e,
-            gm.index,
-            wq,
-            gm.vols,
-            gm.barycenters_mm,
-            total_wq,
-            scale,
-            list(qs),
-            n_pct,
-            anchor,
-            _FOCALITY_FRACTION,
-            stats_work,
-            out,
-            stream,
-        )
+        accumulate_moments(fields, mom_idx, start, mean, squares, stream)
         drawn = schedule_dev[start : start + len(block)]
         if stage is not None:
             stage_weights[:, staged : staged + len(block)] = weights[:, drawn]
@@ -823,26 +755,24 @@ def run_conductivity_uq(
                 )
                 staged = 0
         if not gm.empty:
-            pct_s[drawn] = out[:, :n_pct]
-            foc_s[drawn] = out[:, n_pct]
-            cog_s[drawn] = out[:, n_pct + 1 :]
+            table = gm.summary_table(fields, qs, anchor, [_FOCALITY_FRACTION])
+            pct_s[drawn] = table[:, _QUANTILES : _QUANTILES + n_pct]
+            foc_s[drawn] = table[:, _QUANTILES + len(qs)]
+            cog_s[drawn] = table[:, _CENTER_OF_GRAVITY : _CENTER_OF_GRAVITY + 3]
         if roi_names:
             metrics.roi_means(fields, rois, roi_out[: len(block)])
             roi_s[drawn] = roi_out[: len(block)]
 
     del b_blk, x_blk, v_blk, e_bufs, magns, rec, magn_stat
-    # max(sum_e / n) is max(sum_e) / n exactly: dividing by a positive n rounds monotonically.
-    floor = 1e-12 * (float(sum_e.max()) / n_draws) if n_mom else 0.0
-    moments = [cp.empty(n_mom, dtype=cp.float32) for _ in range(3)]
-    _moments(sum_e, sumsq_e, float(n_draws), float(max(n_draws - 1, 1)), floor, *moments)
+    std = cp.sqrt(squares / max(n_draws - 1, 1))
+    floor = 1e-12 * float(mean.max()) if n_mom else 0.0
+    cov = cp.where(mean > floor, std / mean, cp.float32(0.0))
     if mom_idx is not None:
         # Elements outside the recovered tissues hold zero, as their fields did.
         full = [cp.zeros(n_tet, dtype=cp.float32) for _ in range(3)]
-        for dst, src in zip(full, moments, strict=True):
+        for dst, src in zip(full, (mean, std, cov), strict=True):
             dst[mom_idx] = src
-        moments = full
-    mean, std, cov = moments
-    del moments
+        mean, std, cov = full
     maps = None
     if expansion is not None and stage is not None:
         del stage

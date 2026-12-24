@@ -14,8 +14,8 @@ from cunibs.mesh import VOLUME_KEY_TO_LABEL, TissueLabel
 from cunibs.solver import (
     MAX_STAGE_BLOCK,
     SUMMARY_LAYOUT,
-    region_summary,
-    region_summary_work_size,
+    region_stats,
+    region_stats_work_size,
 )
 from cunibs.solver import roi_means as _roi_means
 
@@ -69,7 +69,7 @@ class RoiSet(NamedTuple):
     names: tuple[str, ...]
     ptr: cp.ndarray  # (n_roi + 1,) int32
     elem: cp.ndarray  # int32
-    weight: cp.ndarray  # float64
+    weight: cp.ndarray  # float32
 
 
 def pack_rois(rois: Mapping[str, ResolvedTarget]) -> RoiSet:
@@ -84,8 +84,8 @@ def pack_rois(rois: Mapping[str, ResolvedTarget]) -> RoiSet:
             or [cp.empty(0, dtype=cp.int32)]
         ),
         cp.concatenate(
-            [cp.asarray(t.weights, dtype=cp.float64) for t in targets]
-            or [cp.empty(0, dtype=cp.float64)]
+            [cp.asarray(t.weights, dtype=cp.float32) for t in targets]
+            or [cp.empty(0, dtype=cp.float32)]
         ),
     )
 
@@ -93,13 +93,13 @@ def pack_rois(rois: Mapping[str, ResolvedTarget]) -> RoiSet:
 def roi_means(
     fields: Sequence[cp.ndarray], rois: RoiSet, out: cp.ndarray | None = None
 ) -> cp.ndarray:
-    """Each fp32 field's volume-weighted mean |E| over each ROI, ``(len(fields), n_roi)`` fp64.
+    """Each fp32 field's volume-weighted mean |E| over each ROI, ``(len(fields), n_roi)`` fp32.
 
     Every mean is summed in a fixed order, so it does not depend on the fields it shares the call
     with.
     """
     if out is None:
-        out = cp.empty((len(fields), len(rois.names)), dtype=cp.float64)
+        out = cp.empty((len(fields), len(rois.names)), dtype=cp.float32)
     _roi_means(fields, rois.ptr, rois.elem, rois.weight, out, cp.cuda.get_current_stream().ptr)
     return out
 
@@ -129,21 +129,15 @@ def weighted_quantiles(
 ) -> npt.NDArray[np.floating]:
     """Volume-weighted quantiles of host arrays (``qs`` in [0, 1]).
 
-    For a device field, use :meth:`RegionSlice.summary_table`, which takes the same ``qs``.
+    Each is the smallest value that, with everything below it, holds that share of the weight. For
+    a device field, use :meth:`RegionSlice.summary_table`, which takes the same ``qs``.
     """
     if values.size == 0:
         raise ValueError("Quantiles of a region with no elements are undefined.")
-    # Stable so that ties in |E|, of which a million tetrahedra have tens of thousands, always
-    # send the same weight to the same slot of the prefix sum.
-    order = np.argsort(values, kind="stable")
-    v = values[order]
-    w = weights[order]
-    # In float64 throughout: in float32 a tail quantile like 0.999 lands ~1e-8 off, and where the
-    # tail is steep that moves a focality threshold enough to flip elements across it.
-    cw = np.cumsum(w, dtype=np.float64)
-    # Midpoint positions prevent a single element from spanning its full weight interval.
-    pos = (cw - 0.5 * w) / cw[-1]
-    return np.interp(np.asarray(qs, dtype=np.float64), pos, v)
+    # NumPy takes a scalar q in the values' precision, where 0.999 lands 1e-8 off, and an array's in
+    # its own.
+    probabilities = np.asarray(qs, dtype=np.float64)
+    return np.quantile(values, probabilities, weights=weights, method="inverted_cdf")
 
 
 def check_percentiles(percentiles: Sequence[float]) -> None:
@@ -198,8 +192,8 @@ class RegionSlice:
     mesh the gray matter slice is 1.16M elements.
 
     Build with :func:`region_slice`, outside any scratch allocator whose lifetime is shorter
-    than the sweep. Volumes and barycentres are float64; a device slice's index is int32, the
-    layout the native summary reads.
+    than the sweep. A device slice's index is int32 and its barycentres float32, the layout the
+    native summary reads.
     """
 
     region: Region
@@ -208,6 +202,10 @@ class RegionSlice:
     barycenters_mm: ArrayT
     volume_m3: float
     n_mesh_elements: int
+    # The volumes as uint32 multiples of 1 / units_per_m3, whose sums are exact in any order.
+    fixed_vols: ArrayT
+    fixed_total: int
+    units_per_m3: float
 
     def _check_lengths(self, fields: Sequence[ArrayT]) -> None:
         # The device gather does not bounds-check, so a short field would read past its array.
@@ -323,28 +321,29 @@ class RegionSlice:
         Columns follow ``cunibs.solver.SUMMARY_LAYOUT``: quantiles ``qs`` (in [0, 1]) start at its
         last offset, then the volumes at or above each fraction of quantile ``qs[anchor]``. The
         centre of gravity is over the elements at or above :data:`CENTER_OF_GRAVITY_FRACTION` of
-        that quantile.
-        Nothing is copied to the host, so a caller can keep the table on the device.
+        that quantile. Fields are read as float32. Nothing is copied to the host, so a caller can
+        keep the table on the device.
         """
         _check_fractions(focality_fracs)
         if not self.on_device:
             raise ValueError("summary_table needs a slice built from device arrays")
         self._check_lengths(fields)
-        index, w, bary = self.index, self.vols, self.barycenters_mm
         stream = cp.cuda.get_current_stream().ptr
         rows = []
         for start in range(0, len(fields), MAX_STAGE_BLOCK):
-            chunk = [cp.ascontiguousarray(f) for f in fields[start : start + MAX_STAGE_BLOCK]]
-            f64 = chunk[0].dtype == cp.float64
+            chunk = [
+                cp.ascontiguousarray(f, dtype=cp.float32)
+                for f in fields[start : start + MAX_STAGE_BLOCK]
+            ]
             out = cp.empty((len(chunk), _QUANTILES + len(qs) + len(focality_fracs)))
-            work = cp.empty(
-                region_summary_work_size(int(index.shape[0]), len(chunk), f64), dtype=cp.uint8
-            )
-            region_summary(
+            work = cp.empty(region_stats_work_size(len(chunk)), dtype=cp.uint8)
+            region_stats(
                 chunk,
-                index,
-                w,
-                bary,
+                self.index,
+                self.fixed_vols,
+                self.barycenters_mm,
+                self.fixed_total,
+                self.units_per_m3,
                 list(qs),
                 anchor,
                 list(focality_fracs),
@@ -375,13 +374,22 @@ def region_slice(
     if xp is cp:
         index = index.astype(cp.int32)
     v = xp.ascontiguousarray(vols[index], dtype=xp.float64)
+    largest = float(v.max()) if v.size else 0.0
+    # A warp's 32 volumes sum to less than 2^32.
+    units = (2.0**27 - 1.0) / largest if largest else 1.0
+    fixed = xp.rint(v * units).astype(xp.uint32)
     return RegionSlice(
         region=region,
         index=index,
         vols=v,
-        barycenters_mm=xp.ascontiguousarray(barycenters_mm[index], dtype=xp.float64),
+        barycenters_mm=xp.ascontiguousarray(
+            barycenters_mm[index], dtype=xp.float32 if xp is cp else xp.float64
+        ),
         volume_m3=float(v.sum()),
         n_mesh_elements=tet_tags.shape[0],
+        fixed_vols=fixed,
+        fixed_total=int(fixed.sum()),
+        units_per_m3=units,
     )
 
 

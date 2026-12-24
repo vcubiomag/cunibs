@@ -104,22 +104,10 @@ def test_region_mask_covers_every_volume_label():
         np.testing.assert_array_equal(tags[mask], [tag])
 
 
-def test_weighted_quantiles_matches_hazen_under_uniform_weights():
-    """Equal weights reduce the estimator to the Hazen plotting position, (i + 0.5) / n."""
-    rng = np.random.default_rng(0)
-    values = rng.random(1001)
-    qs = np.array([0.01, 0.1, 0.5, 0.95, 0.99, 0.999])
-    got = metrics.weighted_quantiles(values, np.ones_like(values), qs)
-    np.testing.assert_allclose(got, np.quantile(values, qs, method="hazen"), atol=1e-9)
-
-
-def test_weighted_quantiles_respects_weights():
-    """A 9:1 weight split pulls the median almost all the way onto the heavy value."""
-    values = np.array([1.0, 2.0])
-    light = metrics.weighted_quantiles(values, np.array([1.0, 9.0]), np.array([0.5]))
-    heavy = metrics.weighted_quantiles(values, np.array([9.0, 1.0]), np.array([0.5]))
-    assert float(light[0]) > 1.8
-    assert float(heavy[0]) < 1.2
+def test_a_weighted_quantile_is_the_smallest_value_that_holds_its_share():
+    values, weights = np.array([3.0, 1.0, 2.0]), np.array([5.0, 1.0, 4.0])
+    got = metrics.weighted_quantiles(values, weights, [0.0, 0.1, 0.11, 0.5, 0.51, 1.0])
+    np.testing.assert_array_equal(got, [1.0, 1.0, 2.0, 2.0, 3.0, 3.0])
 
 
 def test_weighted_quantiles_is_scale_invariant_in_weights():
@@ -202,48 +190,10 @@ def test_distribution_percentiles_are_monotone():
     assert d["p50"] <= d["p95"] <= d["p99"] <= d["p99.9"]
 
 
-@pytest.mark.gpu
-def test_metrics_cupy_numpy_parity(cp):
-    """``cp.get_array_module`` dispatch must give identical results on host and device."""
-    rng = np.random.default_rng(3)
-    magn = rng.random(400) + 0.1
-    vols = rng.random(400) + 0.1
-    bary = rng.standard_normal((400, 3))
-    tags = rng.choice(np.array([2, 3, 5], np.int32), 400)
-
-    host = metrics.compute_metrics(magn, vols, bary, tags, region="gray_matter")
-    dev = metrics.compute_metrics(
-        cp.asarray(magn),
-        cp.asarray(vols),
-        cp.asarray(bary),
-        cp.asarray(tags),
-        region="gray_matter",
-    )
-    assert host["region"] == dev["region"]
-    for key in ("peak_magnE", "region_volume_m3"):
-        assert host[key] == pytest.approx(dev[key], rel=1e-12)
-    for key in ("peak_location_mm", "center_of_gravity_mm"):
-        np.testing.assert_allclose(host[key], dev[key], rtol=1e-12)
-    for key, value in host["distribution"].items():
-        assert value == pytest.approx(dev["distribution"][key], rel=1e-12), key
-    for key, value in host["focality_m3"].items():
-        assert value == pytest.approx(dev["focality_m3"][key], rel=1e-12), key
-
-
-def test_tail_percentiles_use_the_exact_probability_for_float32_fields():
-    """p99.9 is the quantile at 0.999, not at float32(0.999), which sits 1.3e-8 above it."""
-    rng = np.random.default_rng(7)
-    magn = np.sort(rng.pareto(1.5, 200_000)).astype(np.float32)
-    vols = rng.random(200_000).astype(np.float32) + 0.1
-    mask = np.ones(magn.size, dtype=bool)
-    exact = metrics.weighted_quantiles(magn, vols, np.array([99.9 / 100.0]))[0]
-    float32_q = np.array([np.float32(99.9 / 100.0)], dtype=np.float64)
-    rounded = metrics.weighted_quantiles(magn, vols, float32_q)[0]
-    assert exact != rounded, "the tail must be steep enough to tell the two apart"
-    tags = np.full(magn.size, 2, np.int32)
-    d = metrics.compute_metrics(magn, vols, np.zeros((magn.size, 3)), tags)["distribution"]
-    assert d["p99.9"] == exact
-    assert metrics.percentile_magnitude(magn, vols, mask, 99.9) == exact
+def test_a_tail_quantile_keeps_its_exact_probability_for_float32_values():
+    """float32(0.999) sits 1.3e-8 above 0.999, past the value that holds exactly that share."""
+    values, weights = np.arange(1000, dtype=np.float32), np.ones(1000, dtype=np.float32)
+    assert metrics.weighted_quantiles(values, weights, [0.999]) == 998.0
 
 
 def _same_summary(a, b):
@@ -274,21 +224,27 @@ def test_a_block_summary_is_each_field_summarised_alone(cp):
             _same_summary(a, b)
 
 
+def _pareto(rng, n):
+    return rng.pareto(2.0, n) + 0.01
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize(
-    "options",
+    ("field", "options"),
     [
-        {},
+        (_pareto, {}),
         # Without 99.9 among the percentiles, the focality anchor has to be probed on its own.
-        {"percentiles": (50.0,), "focality_fracs": (0.3,)},
-        {"percentiles": (100.0, 0.0), "focality_fracs": (0.2, 1.0)},
+        (_pareto, {"percentiles": (50.0,), "focality_fracs": (0.3,)}),
+        (_pareto, {"percentiles": (100.0, 0.0), "focality_fracs": (0.2, 1.0)}),
+        (lambda rng, n: np.round(rng.random(n) * 4), {"percentiles": (10.0, 50.0, 90.0, 99.9)}),
+        (lambda _, n: np.full(n, 1.5), {"percentiles": (0.0, 50.0, 100.0)}),
     ],
-    ids=["default", "no_anchor", "extremes"],
+    ids=["default", "no_anchor", "extremes", "ties", "constant"],
 )
-def test_a_float32_device_summary_matches_the_host_path(cp, options):
+def test_a_device_summary_matches_the_host_path(cp, field, options):
     rng = np.random.default_rng(9)
     n = 20_000
-    magn = (rng.pareto(2.0, n) + 0.01).astype(np.float32)
+    magn = field(rng, n).astype(np.float32)
     vols = (rng.random(n) + 0.1).astype(np.float32)
     bary = rng.standard_normal((n, 3))
     tags = rng.choice(np.array([2, 3], np.int32), n)
@@ -299,7 +255,7 @@ def test_a_float32_device_summary_matches_the_host_path(cp, options):
     assert dev["distribution"].keys() == host["distribution"].keys()
     assert dev["focality_m3"].keys() == host["focality_m3"].keys()
     assert dev["peak_magnE"] == host["peak_magnE"]
-    np.testing.assert_array_equal(dev["peak_location_mm"], host["peak_location_mm"])
+    np.testing.assert_allclose(dev["peak_location_mm"], host["peak_location_mm"], rtol=1e-6)
     np.testing.assert_allclose(
         dev["center_of_gravity_mm"], host["center_of_gravity_mm"], rtol=1e-6
     )

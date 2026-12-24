@@ -199,7 +199,8 @@ def test_uq_homogeneous_has_no_sensitivity(cube_subject, synthetic_coil, pose):
 def test_uq_two_tissue_std_is_the_spread_of_the_draws(
     cp, two_tissue_subject, synthetic_coil, pose
 ):
-    """An element's std map is the sample deviation of that element's own per-draw field."""
+    """An element's std map is the sample deviation of that element's own per-draw field, to a
+    step of the fp32 the field is held in."""
     subj = two_tissue_subject
     roi = subj.roi([50.0, 50.0, 80.0])
     n = 48
@@ -209,7 +210,8 @@ def test_uq_two_tissue_std_is_the_spread_of_the_draws(
     (e,) = cp.asnumpy(roi.elem_idx)
     samples = r.roi_samples["e"]
     assert samples.std() > 1e-3 * samples.mean(), "the conductivity ratio should move |E|"
-    assert r.std_magnE[e] == pytest.approx(np.std(samples, ddof=1), rel=1e-6)
+    step = float(np.spacing(np.float32(samples.mean())))
+    assert r.std_magnE[e] == pytest.approx(np.std(samples, ddof=1), abs=step)
 
 
 def test_uq_deterministic_seed(two_tissue_subject, synthetic_coil, pose):
@@ -278,7 +280,7 @@ def test_uq_of_a_zero_field_is_zero(cp, two_tissue_subject, recovery, synthetic_
     assert not r.percentile_samples["p99.9"].any()
     # Every element is at or above half of a zero anchor, so the focality is all of gray matter
     # and its field-weighted centroid has no weight.
-    np.testing.assert_allclose(r.focality_samples, r.mean_field["region_volume_m3"], rtol=1e-12)
+    np.testing.assert_allclose(r.focality_samples, r.mean_field["region_volume_m3"], rtol=1e-6)
     assert np.isnan(r.center_of_gravity_samples).all()
 
 

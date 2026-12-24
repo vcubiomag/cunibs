@@ -15,10 +15,9 @@
 // Host-side pieces every translation unit in this directory needs. Safe to include from
 // .cpp as well as .cu; anything with __device__ code belongs in device_math.cuh instead.
 
-// A reduction whose association order is unspecified cannot stand in for one of these kernels:
-// results are required to be bit-reproducible, so every floating-point summation tree is written
-// out here. Library calls are confined to integer work (scans, sorts, compaction) and to minima
-// over a total order, which no order of combination can change.
+// Results are bit-reproducible from run to run, so every floating-point sum is taken in one order:
+// by a thread, over a warp's shuffles or in a cub::BlockReduce. Atomics and CUB's device-wide
+// calls, which promise no order, serve integers and minima over a total order.
 
 // mu0 / 4 pi in T m / A.
 constexpr double kMu0Over4Pi = 1e-7;
@@ -33,9 +32,15 @@ constexpr unsigned kFullWarp = 0xffffffffu;
 static_assert(kBlock % kWarp == 0, "a block must be a whole number of warps");
 
 // Widest block of the per-placement stages: the shared mesh arrays are read once per block of up
-// to this many placements. Per-placement arrays stay separate contiguous buffers, passed as
-// pointer packs, so a placement's result layout does not depend on its block.
+// to this many placements. Per-placement arrays stay separate contiguous buffers, passed as a pack
+// of pointers, so a placement's result layout does not depend on its block.
 constexpr int kMaxStageBlock = 8;
+
+template <typename T>
+struct Pack {
+    T* column[kMaxStageBlock] = {};
+    __host__ __device__ T* operator[](int c) const { return column[c]; }
+};
 
 // Compiled widths of the k-RHS CG and V-cycle kernels, increasing. The bindings export it, so the
 // Python layer derives its BLOCK_SIZES from it.

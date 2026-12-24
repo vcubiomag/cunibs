@@ -278,8 +278,7 @@ def test_record_rois_matches_a_reduction_of_the_retained_field(
     """An ROI scalar must be the same number a retained array would have given.
 
     Recording ROIs on the forward path avoids keeping a per-tetrahedron array to extract a few
-    numbers from; it does not approximate the reduction, so the two must agree exactly. A host
-    sum associates differently, so it can only agree to rounding.
+    numbers from; it does not approximate the reduction, so the two agree to fp32 rounding.
     """
 
     cortex = _cortex_under(patch_subject, patch_placement)
@@ -298,7 +297,7 @@ def test_record_rois_matches_a_reduction_of_the_retained_field(
         idx = cp.asnumpy(target.elem_idx)
         w = cp.asnumpy(target.weights)
         host = float((result.magnE[idx].astype(np.float64) * w).sum())
-        assert result.roi_means[name] == pytest.approx(host, rel=1e-14)
+        assert result.roi_means[name] == pytest.approx(host, rel=1e-6)
 
     # Recording an ROI must not require retaining anything, whichever tissues it reaches. NaN in
     # the pool stops an element the recovery skipped reading back the run above's value.

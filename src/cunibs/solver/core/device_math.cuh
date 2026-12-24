@@ -1,6 +1,7 @@
 #pragma once
 #include "core/common.hpp"
 
+#include <cub/block/block_reduce.cuh>
 #include <cuda/std/array>
 #include <cuda/std/limits>
 #include <cuda/std/mdspan>
@@ -176,6 +177,26 @@ __device__ __forceinline__ void warp_reduce_sum(cuda::std::array<T, K>& sum) {
             sum[c] += __shfl_down_sync(kFullWarp, sum[c], off, WIDTH);
         }
     }
+}
+
+struct SumEach {
+    template <typename T, cuda::std::size_t N>
+    __device__ __forceinline__ cuda::std::array<T, N> operator()(
+        cuda::std::array<T, N> a, const cuda::std::array<T, N>& b) const {
+#pragma unroll
+        for (cuda::std::size_t i = 0; i < N; ++i) a[i] += b[i];
+        return a;
+    }
+};
+
+// The fold of a value per thread of a block of Threads, left in thread 0. CUB combines the threads
+// in one order, so a floating-point sum has one value. A kernel that folds one type under one
+// operator twice synchronises in between, since both use the same storage.
+template <int Threads = kBlock, typename T, typename Op>
+__device__ __forceinline__ T block_fold(const T& v, Op op) {
+    using Reduce = cub::BlockReduce<T, Threads>;
+    __shared__ typename Reduce::TempStorage temp;
+    return Reduce(temp).Reduce(v, op);
 }
 
 // Move the K contiguous values of one row of a (n, K) row-major operand as vector accesses.
