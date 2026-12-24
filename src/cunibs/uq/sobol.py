@@ -82,21 +82,17 @@ def n_terms(n_tissues: int, degree: int) -> int:
 
 
 def _orders(n_tissues: int, degree: int, norm: float = 1.0) -> npt.NDArray[np.int64]:
-    """``(M, P)``: the polynomial orders of the terms whose ``norm``-norm is at most ``degree``,
-    ordered by total degree so a lower degree's terms come first. A norm of one keeps every term
-    of that total degree."""
-    # The bound is met with equality by a single tissue's highest term, which rounding must keep.
-    bound = degree**norm * (1.0 + 1e-12)
-    return np.array(
-        sorted(
-            (
-                o
-                for o in itertools.product(range(degree + 1), repeat=n_tissues)
-                if sum(o) <= degree and sum(v**norm for v in o) <= bound
-            ),
-            key=lambda o: (sum(o), o),
-        )
+    """``(M, P)``: the polynomial orders of the terms of total degree at most ``degree`` whose
+    ``norm``-norm is too, those of a lower degree first. A norm of one keeps every term."""
+    orders = np.array(
+        [
+            [term.count(j) for j in range(n_tissues)]
+            for d in range(degree + 1)
+            for term in itertools.combinations_with_replacement(range(n_tissues), d)
+        ]
     )
+    # The bound is met with equality by a single tissue's highest term, which rounding must keep.
+    return orders[(orders**norm).sum(axis=1) <= degree**norm * (1.0 + 1e-12)]
 
 
 def _jacobi(
