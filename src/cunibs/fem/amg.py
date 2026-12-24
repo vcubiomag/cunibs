@@ -71,7 +71,7 @@ def _prolongator(
     since A 1 = 0. Every Galerkin operator therefore has rows that sum to zero too.
     """
     n = a.shape[0]
-    row = cp.repeat(cp.arange(n, dtype=cp.int32), cp.diff(a.indptr))
+    row = a.tocoo(copy=False).row
     values = (a.indices == row) - cp.float32(_SA_DAMPING) * dinv[row] * a.data
     smooth = csp.csr_matrix((values, a.indices, a.indptr), shape=a.shape)
     tentative = csp.csr_matrix(
