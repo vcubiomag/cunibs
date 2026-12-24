@@ -67,7 +67,7 @@ For Ernie the script prints:
 
 ```
 Estimated target score: 1.349 V/m
-CoilPose(center_mm=[-64.9 ,  14.83,  69.13], clearance_mm=4.001, tilt_deg=1.44)
+CoilPose(center_mm=[-64.84,  14.93,  69.18], clearance_mm=4.000, tilt_deg=1.24)
 Forward estimate of the same objective: 1.349 V/m
 ```
 
@@ -78,7 +78,7 @@ The search considers coil positions whose hotspot, the point of strongest field 
 `adm.optimize` scores a grid of scalp centres. It holds the coil along the scalp normal at each centre with its origin `distance_mm` from the scalp, without tilt or a casing check, the same frames SimNIBS uses. It returns the best handle angle and score at every centre, which shows how the score varies over the scalp.
 
 <StudyFigure name="candidate-grid" alt="Seen from above, a disc of dots on the scalp around a central cross. The dots are shaded from light to dark by score. The best dot is circled, with an arrow showing the best handle direction. Labels mark radius_mm, spacing_mm, and a low to high score scale.">
-  `head.scalp_grid` places candidate centres within `radius_mm` of the point you give, `spacing_mm` apart. The search finds the best handle angle at each centre and keeps the best centre.
+  `head.scalp_grid` places candidate centres on the scalp within `radius_mm` of the point you give, `spacing_mm` apart. The search finds the best handle angle at each centre and keeps the best centre.
 </StudyFigure>
 
 ```python
@@ -101,7 +101,7 @@ with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
     search = adm.optimize(
         subject, coil, target, candidates, distance_mm=4.0, didt=didt
     )
-    print(f"{len(candidates)} candidates, median spacing {candidates.achieved_spacing_mm:.2f} mm")
+    print(f"{len(candidates)} candidates")
     print(f"Estimated target score: {search.best_objective:.3f} V/m")
     print("Best scalp centre (mm):", search.best_center_mm)
     print("Best handle point (mm):", search.best_handle_mm)
@@ -120,11 +120,11 @@ with Subject.from_mesh("m2m_ernie/ernie.msh") as subject:
 For Ernie the script prints:
 
 ```
-328 candidates, median spacing 1.71 mm
+317 candidates
 Estimated target score: 1.300 V/m
-Best scalp centre (mm): [-62.54000352  13.71118623  67.33576454]
-Best handle point (mm): [-55.80076491  63.09161308  63.31629852]
-Forward estimate of the same objective: 1.300 V/m
+Best scalp centre (mm): [-61.84522629  15.01213646  67.85392761]
+Best handle point (mm): [-54.64472572  64.36017363  64.25892847]
+Forward estimate of the same objective: 1.301 V/m
 ```
 
 The forward simulation confirms the estimated score. `search.best_pose` is a `CoilPose` in the grid's frame. The grid's frames do not tilt and keep the coil origin, not the casing, 4 mm from the scalp, so its best score here, 1.300 V/m, differs from the 1.349 V/m that `subject.target` finds.
@@ -137,7 +137,7 @@ The estimated score of any pose should match a forward simulation of that pose. 
     from cunibs.placement import scalp_normal_poses
 
     recip = adm.build_reciprocity(subject, target)
-    centers = candidates.centers_mm[::50]
+    centers = candidates[::50]
     toward_cz = np.broadcast_to(subject.electrodes["Cz"], centers.shape)
     poses = scalp_normal_poses(subject, centers, toward_cz, distance_mm=4.0)
     estimates = np.linalg.norm(adm.evaluate(recip, coil, poses, didt=didt), axis=1)
@@ -150,16 +150,16 @@ The estimated score of any pose should match a forward simulation of that pose. 
 For Ernie it prints:
 
 ```
-estimate 0.96345 V/m, forward simulation 0.96359 V/m
-estimate 0.74094 V/m, forward simulation 0.74093 V/m
-estimate 0.96415 V/m, forward simulation 0.96422 V/m
-estimate 1.01381 V/m, forward simulation 1.01372 V/m
-estimate 0.88739 V/m, forward simulation 0.88748 V/m
-estimate 0.95660 V/m, forward simulation 0.95677 V/m
-estimate 0.96607 V/m, forward simulation 0.96620 V/m
+estimate 0.91997 V/m, forward simulation 0.91997 V/m
+estimate 0.96056 V/m, forward simulation 0.96057 V/m
+estimate 1.02694 V/m, forward simulation 1.02695 V/m
+estimate 0.83605 V/m, forward simulation 0.83605 V/m
+estimate 1.00705 V/m, forward simulation 1.00707 V/m
+estimate 0.92713 V/m, forward simulation 0.92712 V/m
+estimate 0.91335 V/m, forward simulation 0.91335 V/m
 ```
 
-The estimates agree with the forward simulations to within 0.02%, much less than the differences between candidates.
+The estimates agree with the forward simulations to within 0.005%, much less than the differences between candidates.
 
 :::note[How the score is calculated]
 For a magnitude target, the search averages the raw electric field vectors over the ROI and then measures the length of the mean vector. Opposing directions can cancel in that average. A directional target uses the signed component of the mean vector along `Target(direction=...)`. Forward simulation with `record_rois` reports the mean of local field magnitudes.
@@ -167,22 +167,18 @@ For a magnitude target, the search averages the raw electric field vectors over 
 
 ## Spatial distribution of candidate scores
 
-Add this code after the subject block of the grid example to plot the scalp candidates and winning handle on the main plane of the search patch. The colour at each centre shows its highest score across the searched rotations. This step uses Matplotlib.
+Add this code after the subject block of the grid example to plot the scalp candidates in the axes of the best coil pose, whose y axis runs along the handle. The colour at each centre shows its highest score across the searched rotations. This step uses Matplotlib.
 
 ```python
 import matplotlib.pyplot as plt
-import numpy as np
 
-origin = search.best_center_mm
-offsets = search.centers_mm - origin
-_, _, axes = np.linalg.svd(offsets, full_matrices=False)
-xy = offsets @ axes[:2].T
-handle_xy = (search.best_handle_mm - origin) @ axes[:2].T
+offsets = search.centers_mm - search.best_center_mm
+x, y = (offsets @ search.best_pose.rotation[:, :2]).T
 
 fig, ax = plt.subplots(layout="constrained")
-points = ax.scatter(xy[:, 0], xy[:, 1], c=search.center_objective)
-ax.quiver(0, 0, *(0.1 * handle_xy), angles="xy", scale_units="xy", scale=1, color="black")
-ax.set(xlabel="Patch axis 1 (mm)", ylabel="Patch axis 2 (mm)", aspect="equal")
+points = ax.scatter(x, y, c=search.center_objective)
+ax.quiver(0, 0, 0, 5, angles="xy", scale_units="xy", scale=1, color="black")
+ax.set(xlabel="Coil x (mm)", ylabel="Coil y, along the handle (mm)", aspect="equal")
 fig.colorbar(points, label="Target score (V/m)")
 fig.savefig("placement_search.png", dpi=180)
 ```
@@ -191,4 +187,4 @@ fig.savefig("placement_search.png", dpi=180)
   The search patch for Ernie. Scores are highest near the middle and fall toward the edge of the patch.
 </StudyFigure>
 
-The two patch axes are local to this plot. Record `best_center_mm` and `best_handle_mm` for comparisons across searches. See the [optimization API](../../reference/optimization/) for how to reuse a reciprocity field.
+These axes belong to this search's best pose. Record `best_center_mm` and `best_handle_mm` for comparisons across searches. See the [optimization API](../../reference/optimization/) for how to reuse a reciprocity field.

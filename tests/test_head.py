@@ -198,71 +198,39 @@ def test_find_cap_names_what_is_available(tmp_path):
 
 @pytest.mark.gpu
 @pytest.mark.realmesh
-def test_scalp_grid_candidates_lie_on_the_scalp_inside_the_radius(patch_subject, patch_top_mm):
-    """Both properties together are why there is no second clip.
+def test_scalp_grid_covers_the_disc_on_the_scalp_at_the_spacing(patch_subject, patch_top_mm):
+    from cunibs.head import project_to_scalp, scalp_grid
 
-    A tangent-plane raster projected onto a curved head lands outside the requested radius and off
-    the surface, which is what forces the usual construction to discard twice. Sampling the scalp
-    means the radius test is the disc and the candidates are already where they belong.
-    """
-    from cunibs.head import scalp_grid
-    from cunibs.head.geometry import project_to_scalp
+    radius, spacing = 12.0, 1.5
+    grid = scalp_grid(patch_subject, patch_top_mm, radius_mm=radius, spacing_mm=spacing)
+    center = project_to_scalp(patch_subject, patch_top_mm)[0]
+    offset = np.linalg.norm(grid - center, axis=1)
+    assert offset.min() < 1e-4
+    assert len(grid) == sum(
+        i * i + j * j <= (radius / spacing) ** 2 for i in range(-8, 9) for j in range(-8, 9)
+    )
 
-    ctx = patch_subject.context
-    grid = scalp_grid(ctx, patch_top_mm, radius_mm=12.0, spacing_mm=3.0)
-    assert len(grid) > 4
+    on_scalp = project_to_scalp(patch_subject, grid)[0]
+    np.testing.assert_allclose(on_scalp, grid, atol=1e-4)
 
-    offset = np.linalg.norm(grid.centers_mm - grid.center_mm, axis=1)
-    assert offset.max() <= 12.0 + 1e-9
-
-    projected, _ = project_to_scalp(patch_subject, grid.centers_mm)
-    assert isinstance(projected, np.ndarray)
-    assert np.abs(projected - grid.centers_mm).max() < 5e-5
-
-
-@pytest.mark.gpu
-@pytest.mark.realmesh
-def test_scalp_grid_spacing_tracks_the_request(patch_subject, patch_top_mm):
-    """A coarser request must return fewer, further-apart candidates, not the same set."""
-    from cunibs.head import scalp_grid
-
-    ctx = patch_subject.context
-    fine = scalp_grid(ctx, patch_top_mm, radius_mm=12.0, spacing_mm=1.5)
-    coarse = scalp_grid(ctx, patch_top_mm, radius_mm=12.0, spacing_mm=4.0)
-    assert len(fine) > len(coarse)
-    assert fine.achieved_spacing_mm < coarse.achieved_spacing_mm
+    apart = np.linalg.norm(grid[:, None] - grid[None], axis=2)
+    np.fill_diagonal(apart, np.inf)
+    np.testing.assert_allclose(np.median(apart.min(axis=1)), spacing, rtol=0.1)
+    assert radius - spacing < offset.max() < 1.1 * radius
 
 
 @pytest.mark.gpu
 @pytest.mark.realmesh
-def test_scalp_grid_subdivides_past_the_facet_size(patch_subject, patch_top_mm):
-    """The mesh's own facets are the floor, and subdividing them is what lifts it.
-
-    Without this a request finer than the scalp triangles would silently return one candidate per
-    facet, so a coarse mesh would cap the search resolution.
-    """
-    from cunibs.head import scalp_grid
-
-    ctx = patch_subject.context
-    grid = scalp_grid(ctx, patch_top_mm, radius_mm=12.0, spacing_mm=0.5)
-    assert len(grid) > grid.n_source_triangles
-    assert grid.achieved_spacing_mm < 1.0
-
-
-@pytest.mark.gpu
-@pytest.mark.realmesh
-def test_scalp_grid_feeds_optimize_directly(patch_subject, patch_mesh, d70_coil, patch_top_mm):
-    """It exists to be passed to a search, so it has to be accepted as centers_mm unchanged."""
+def test_scalp_grid_is_a_searchs_candidates(patch_subject, patch_mesh, d70_coil, patch_top_mm):
     from cunibs.adm import Target, optimize
     from cunibs.head import scalp_grid
 
     gm = patch_mesh.tet_barycenters_mm[patch_mesh.tet_tags == 2]
     target = gm[np.argmax(gm[:, 2])] - np.array([0.0, 0.0, 4.0])
 
-    ctx = patch_subject.context
-    grid = scalp_grid(ctx, patch_top_mm, radius_mm=8.0, spacing_mm=4.0)
-    result = optimize(ctx, d70_coil, Target(target, region="gray_matter"), grid)
-    assert result.centers_mm.shape[0] == len(grid)
+    grid = scalp_grid(patch_subject, patch_top_mm, radius_mm=8.0, spacing_mm=4.0)
+    result = optimize(patch_subject, d70_coil, Target(target, region="gray_matter"), grid)
+    assert result.centers_mm.shape == grid.shape
     assert np.isfinite(result.best_objective) and result.best_objective > 0.0
 
 

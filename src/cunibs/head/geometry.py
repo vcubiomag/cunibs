@@ -1,4 +1,5 @@
-"""Derived scalp geometry: how far the cortex is, and how thick the layers between are.
+"""Derived scalp geometry: how far the cortex is, how thick the layers between are, and which
+scalp points a placement search tries.
 
 Distances are measured against the tissue surfaces CHARM writes into the mesh (tags 1001-1010),
 so a depth is an intersection with the same geometry the solver discretises. It is measured from
@@ -12,8 +13,9 @@ from typing import TYPE_CHECKING
 import cupy as cp
 import numpy as np
 
+from cunibs._common import as_point
 from cunibs.fem.context import context_of
-from cunibs.fem.placement import compute_coil_transforms, scalp_points
+from cunibs.fem.placement import compute_coil_transforms, scalp_points, unit_across
 from cunibs.mesh import select_surface
 from cunibs.metrics import region_tag
 from cunibs.solver import ray_first_hit
@@ -63,6 +65,32 @@ def project_to_scalp(
     """
     at, normal = scalp_points(context_of(subject), points_mm)
     return at, -normal
+
+
+def scalp_grid(
+    subject: Subject | SolverContext,
+    center_mm: npt.ArrayLike,
+    radius_mm: float = 20.0,
+    spacing_mm: float = 2.0,
+) -> npt.NDArray[np.float64]:
+    """Scalp points ``(N, 3)`` in mm about ``center_mm``, the centres of a placement search.
+
+    They are the points of a square lattice, ``spacing_mm`` apart and within ``radius_mm``, each
+    moved to the scalp point nearest it. The lattice lies in the plane that touches the scalp at
+    the point nearest ``center_mm``, which is one of its points.
+    """
+    if not (radius_mm > 0.0 and spacing_mm > 0.0):
+        raise ValueError("radius_mm and spacing_mm must be positive.")
+    ctx = context_of(subject)
+    center, normal = scalp_points(ctx, as_point(center_mm))
+    n = int(radius_mm / spacing_mm)
+    steps = spacing_mm * np.arange(-n, n + 1)
+    lattice = np.stack(np.meshgrid(steps, steps, indexing="ij"), axis=-1).reshape(-1, 2)
+    lattice = lattice[np.hypot(*lattice.T) <= radius_mm]
+    across = unit_across(normal)
+    return scalp_points(
+        ctx, center + lattice @ np.concatenate([across, np.cross(normal, across)])
+    )[0]
 
 
 def depth_to_surface_mm(

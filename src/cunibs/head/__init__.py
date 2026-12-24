@@ -4,7 +4,6 @@ Where the cortex is under a scalp point, what a 10-20 label resolves to, and whi
 positions a placement search should cover.
 """
 
-from cunibs.head.candidates import ScalpGrid, scalp_grid
 from cunibs.head.eeg import (
     DEFAULT_CAP,
     find_cap,
@@ -15,13 +14,13 @@ from cunibs.head.eeg import (
 from cunibs.head.geometry import (
     depth_to_surface_mm,
     project_to_scalp,
+    scalp_grid,
     tissue_depths_mm,
     tissue_thickness_mm,
 )
 
 __all__ = [
     "DEFAULT_CAP",
-    "ScalpGrid",
     "depth_to_surface_mm",
     "find_cap",
     "project_to_scalp",

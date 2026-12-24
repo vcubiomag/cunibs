@@ -110,14 +110,12 @@ def draw_histogram(p: Palette, samples: np.ndarray) -> None:
     save(fig, "example-uq-histogram", p)
 
 
-def draw_search(p: Palette, xy: np.ndarray, score: np.ndarray, handle_xy: np.ndarray) -> None:
+def draw_search(p: Palette, x: np.ndarray, y: np.ndarray, score: np.ndarray) -> None:
     fig, ax = plt.subplots(figsize=(5.8, 4.4), layout="constrained")
-    points = ax.scatter(
-        xy[:, 0], xy[:, 1], c=score, cmap=score_colormap(p), s=26, edgecolors="none"
-    )
+    points = ax.scatter(x, y, c=score, cmap=score_colormap(p), s=26, edgecolors="none")
     ax.scatter([0], [0], s=150, facecolors="none", edgecolors=p.ink, linewidths=1.2)
-    arrow(ax, (0, 0), 6 * handle_xy / np.linalg.norm(handle_xy), p.ink, lw=1.5)
-    ax.set(aspect="equal", xlabel="Patch axis 1 (mm)", ylabel="Patch axis 2 (mm)")
+    arrow(ax, (0, 0), (0, 6), p.ink, lw=1.5)
+    ax.set(aspect="equal", xlabel="Coil x (mm)", ylabel="Coil y, along the handle (mm)")
     bar = fig.colorbar(points, fraction=0.05, pad=0.02, shrink=0.85, label="Target score (V/m)")
     bar.outline.set_linewidth(0.5)
     save(fig, "example-placement-search", p)
@@ -195,9 +193,7 @@ def main() -> None:
             "Depth below the cortical point (mm)", "Mean field magnitude (V/m)",
         )  # fmt: skip
         draw_histogram(palette, left["conductivity-uncertainty"]["samples"])
-        draw_search(
-            palette, search["xy"], search["search"].center_objective, search["handle_xy"]
-        )
+        draw_search(palette, search["x"], search["y"], search["search"].center_objective)
         draw_field_map(palette, *surface)
 
 

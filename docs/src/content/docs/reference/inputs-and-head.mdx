@@ -55,6 +55,6 @@ These functions are in `cunibs.head`. Functions that operate on geometry accept 
 | `depth_to_surface_mm(subject, points_mm, region="gray_matter")` | Distances to the first intersection with the named surface along the inward normal. |
 | `tissue_depths_mm(subject, points_mm, regions)` | A dictionary of surface distances from the same projections and normals. |
 | `tissue_thickness_mm(subject, points_mm, outer, inner)` | Difference between the inward distances to two surfaces. Give the surface reached first as `outer`. |
-| `scalp_grid(subject, center_mm, radius_mm=20.0, spacing_mm=2.0)` | A `ScalpGrid` with candidate centres, the projected centre, and requested and achieved spacing. |
+| `scalp_grid(subject, center_mm, radius_mm=20.0, spacing_mm=2.0)` | Scalp points in mm, shape `(n_points, 3)`, on a square grid about the point nearest `center_mm`. |
 
-`DEFAULT_CAP` is `"EEG10-10_UI_Jurak_2007"`. Depth measurements return `NaN` when the inward ray misses a surface. A surface tag missing from the mesh raises `KeyError`. The achieved candidate spacing is the median nearest-neighbour distance. Use the grid directly as the candidate input to `adm.optimize`.
+`DEFAULT_CAP` is `"EEG10-10_UI_Jurak_2007"`. Depth measurements return `NaN` when the inward ray misses a surface. A surface tag missing from the mesh raises `KeyError`. Pass the points of `scalp_grid` to `adm.optimize` as its candidate centres.

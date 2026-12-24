@@ -49,7 +49,7 @@ def optimize(
 
 ### Parameters
 
-- `centers_mm` takes an `(n_centres, 3)` array or a `head.ScalpGrid`.
+- `centers_mm` is an `(n_centres, 3)` array of points in mm, such as the result of `head.scalp_grid`.
 - `distance_mm` is the nonnegative offset of the coil origin from the scalp, along the outward normal. The coil is held along the normal at each centre, without tilt or a casing check. `didt` is the current slope in A/s.
 - `n_samples` is the positive odd number of handle angles sampled at each centre. A Fourier interpolant uses those samples to estimate the field on an angle grid. `resolution` is the size of that grid and must be at least 2 and at least `n_samples`.
 
