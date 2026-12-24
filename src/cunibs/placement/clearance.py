@@ -9,12 +9,11 @@ triangle against scalp triangle.
 
 from __future__ import annotations
 
-import warnings
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
+from cunibs._common import warn
 from cunibs.placement.contact import (
     CERTIFY_TOL_MM,
     MAX_REACH_MM,
@@ -36,8 +35,6 @@ if TYPE_CHECKING:
 
 # A casing closer to the scalp than this touches it.
 TOUCH_MM = CERTIFY_TOL_MM
-# The warning names the caller's line, outside the library.
-_PACKAGE_DIR = str(Path(__file__).resolve().parents[1])
 
 
 def _axis_frame(matrix: npt.NDArray[np.float64]) -> PressFrame:
@@ -125,11 +122,10 @@ def warn_if_intersecting(ctx: SolverContext, coil: Coil, poses: Sequence[CoilPos
         if depth < 0.0
         else f"touches the scalp ({depth:.3f} mm)"
     )
-    warnings.warn(
+    warn(
         f"{bad.size} of {len(poses)} coil poses put the {coil.name or 'coil'} casing on or in "
         f"the scalp; pose {unchecked[worst]} {how}. The field is computed for the pose as "
         "given. Subject.seat moves a pose out along its own axis to a clearance, and "
         "Subject.clearance measures one.",
         CoilIntersectsHeadWarning,
-        skip_file_prefixes=(_PACKAGE_DIR,),
     )

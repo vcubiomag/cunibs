@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -10,6 +9,7 @@ import cupy as cp
 import numpy as np
 import numpy.typing as npt
 
+from cunibs._common import warn
 from cunibs.uq.prior import SATURNINO_2019, Prior, as_tissue_tag
 
 if TYPE_CHECKING:
@@ -57,10 +57,9 @@ class ConductivityUQConfig:
                 f"(it holds {sorted(present)})."
             )
         if missing:
-            warnings.warn(
+            warn(
                 f"Skipping tissues {missing}: the prior varies them but the mesh holds none of "
-                f"their elements (it holds {sorted(present)}).",
-                stacklevel=2,
+                f"their elements (it holds {sorted(present)})."
             )
 
         # Each column comes from its own tissue's stream, so a tissue's draws do not depend on
@@ -150,9 +149,8 @@ class ConductivityDraws:
                 "These draws came from a ConductivityUQConfig for another mesh. Draw them for this "
                 "mesh with config.draw(), which keeps the tissues aligned across meshes."
             )
-        warnings.warn(
+        warn(
             f"Skipping tissues {sorted(set(self.tags) - present)}: the draws vary them but the "
-            f"mesh holds none of their elements (it holds {sorted(present)}).",
-            stacklevel=2,
+            f"mesh holds none of their elements (it holds {sorted(present)})."
         )
         return ConductivityDraws({self.tags[j]: self.sigma[:, j] for j in keep})

@@ -484,8 +484,9 @@ def test_uq_skips_a_named_tissue_the_mesh_does_not_hold(
     with_absent = ConductivityUQConfig(
         gray.replace(**{_label(absent): uq.Uniform(0.1, 0.2)}), 4
     )
-    with pytest.warns(UserWarning, match="Skipping tissues"):
+    with pytest.warns(UserWarning, match="Skipping tissues") as record:
         skipped = subj.simulate_conductivity_uq(d70_coil, patch_placement, with_absent, 1e6)
+    assert record[0].filename == __file__
     alone = subj.simulate_conductivity_uq(
         d70_coil, patch_placement, ConductivityUQConfig(gray, 4), 1e6
     )

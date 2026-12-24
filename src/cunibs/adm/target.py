@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -10,7 +9,7 @@ import cupy as cp
 import numpy as np
 import numpy.typing as npt
 
-from cunibs._common import as_point
+from cunibs._common import as_point, warn
 from cunibs.fem.context import context_of
 from cunibs.metrics import Region, region_mask
 from cunibs.solver import roi_means
@@ -169,12 +168,11 @@ def resolve_target(
     reach_mm = cp.linalg.norm(corners, axis=1).max()
     offset_mm = max(float(cp.sqrt(d2[at]) - reach_mm), 0.0)
     if offset_mm > FAR_FROM_REGION_MM:
-        warnings.warn(
+        warn(
             f"The target at {np.array2string(target.position_mm, precision=1)} mm lies "
             f"{offset_mm:.1f} mm outside {target.region}, so the ROI is the nearest "
             f"{target.region} instead. Check that the point is in mesh coordinates and that the "
-            "region is the tissue it lies in.",
-            stacklevel=2,
+            "region is the tissue it lies in."
         )
 
     vols = ctx.vols[sel].astype(cp.float64)

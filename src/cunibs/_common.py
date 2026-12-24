@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import functools
+import warnings
 import weakref
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +53,11 @@ def shared_on_host(array: cp.ndarray) -> npt.NDArray[Any]:
     out = cp.asnumpy(array)
     out.flags.writeable = False
     return out
+
+
+def warn(message: str, category: type[Warning] = UserWarning) -> None:
+    """Warn at the line outside the library that the call came from."""
+    warnings.warn(message, category, skip_file_prefixes=(str(Path(__file__).parent),))
 
 
 def check_didt(didt: float) -> None:
