@@ -89,7 +89,7 @@ __global__ void __launch_bounds__(kBlock)
                        FieldWork* __restrict__ work) {
     const int i = blockIdx.x * kBlock + threadIdx.x;
     const bool in = i < n;
-    const int e = in ? index[i] : 0;
+    const int e = index[in ? i : 0];
     const unsigned wi = in ? w[i] : 0u;
     for (int c = 0; c < k; ++c) {
         const u64 key = static_cast<u64>(ordered(f[c][e])) << 1;
