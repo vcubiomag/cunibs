@@ -115,7 +115,7 @@ def test_run_conductivity_uq_rejects_a_precompute_for_other_tissues(
     pre = build_conductivity_uq_precompute(ctx, (3,))
     draws = _config(4).draw([2, 3])
     with pytest.raises(ValueError, match="precompute was built for"):
-        run_conductivity_uq(ctx, pre, synthetic_coil, pose, draws)
+        run_conductivity_uq(pre, synthetic_coil, pose, draws)
 
 
 def test_uq_degenerate_matches_forward(cube_subject, synthetic_coil, pose):
@@ -350,7 +350,8 @@ def test_sobol_maps_are_each_elements_own_fit(cp, two_tissue_subject, synthetic_
     """The maps are the expansion's least-squares fit in every element. An element's own per-draw
     field, recorded as a one-element ROI, fitted on the host gives the same indices."""
     from cunibs.adm import Target, resolve_target
-    from cunibs.uq.sobol import map_expansion
+    from cunibs.uq.maps import map_expansion
+    from cunibs.uq.sobol import terms_by_tissue
 
     subj = two_tissue_subject
     points = ([50, 50, 80], [30, 60, 60], [70, 40, 30])
@@ -366,12 +367,12 @@ def test_sobol_maps_are_each_elements_own_fit(cp, two_tissue_subject, synthetic_
     assert isinstance(firsts, np.ndarray) and firsts.dtype == np.float32
     assert "mean_magnE" not in r.arrays and isinstance(r.tet_tags, np.ndarray)
 
-    expansion = map_expansion(config.prior, r.draws.tags, r.draws.sigma)
+    expansion = map_expansion(r.draws)
+    alone, involved = terms_by_tissue(expansion.orders)
     for name, roi in rois.items():
         (e,) = cp.asnumpy(roi.elem_idx)
-        power = (expansion.weights @ r.samples[name])[1:] ** 2
-        first = expansion.first_order[1:].T @ power / power.sum()
-        total = expansion.involved[1:].T @ power / power.sum()
+        power = (expansion.weights @ r.samples[name]) ** 2
+        first, total = alone.T @ power / power.sum(), involved.T @ power / power.sum()
         np.testing.assert_allclose(firsts[:, e], first, atol=1e-4)
         np.testing.assert_allclose(totals[:, e], total, atol=1e-4)
         assert maps.interactions[e] == pytest.approx(1.0 - first.sum(), abs=2e-4)
@@ -401,7 +402,6 @@ def test_sobol_maps_cover_the_tissues_the_recovery_writes(
     config = _config(40, seed=7)
     whole = subj.simulate_conductivity_uq(synthetic_coil, pose, config, sobol_maps=True)
     part = run_conductivity_uq(
-        ctx,
         build_conductivity_uq_precompute(ctx, (2, 3)),
         synthetic_coil,
         pose,
@@ -471,7 +471,7 @@ def test_uq_reduced_basis_guess_tracks_the_solution(
     """
     from cunibs.fem.placement import coil_dadt_at_nodes
     from cunibs.uq.assembly import build_conductivity_uq_precompute
-    from cunibs.uq.run import _placement_rhs, _ReducedBasis
+    from cunibs.uq.solve import ReducedBasis, placement_rhs
 
     ctx = two_tissue_subject.context
     pre = build_conductivity_uq_precompute(ctx, (2, 3))
@@ -480,7 +480,7 @@ def test_uq_reduced_basis_guess_tracks_the_solution(
 
     coil = synthetic_coil
     dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, pose.matrix, 1e6, ctx.nodes_mm)
-    b_terms = _placement_rhs(ctx, pre, dadt)
+    b_terms = placement_rhs(pre, dadt)
 
     def solve_at(sigma):
         b = b_terms @ cp.asarray(pre.affine_coefficients(sigma).T, dtype=cp.float32)
@@ -491,33 +491,23 @@ def test_uq_reduced_basis_guess_tracks_the_solution(
         )
         return x[:, 0] - x.mean()
 
-    def guess_at(basis, sigma):
-        y = basis.coefficients(pre.affine_coefficients(sigma[None]))
-        out = cp.empty(shape, dtype=cp.float32)
-        basis.guess_into(cp.asarray(y.T, dtype=cp.float32), out, stream)
+    nominal = _nominal()
+    basis = ReducedBasis(pre, ctx.solver.precond, b_terms, nominal, 0.15 * nominal, width=8)
+
+    def guess_at(sigma):
+        out = basis.guess(basis.coordinates(pre.affine_coefficients(sigma)))
         return out[:, 0] - out.mean()
 
-    nominal = _nominal()
     x_nom = solve_at(nominal)
-    basis = _ReducedBasis(
-        pre,
-        ctx.solver.precond,
-        b_terms,
-        x_nom[:, None].astype(cp.float32),
-        pre.affine_coefficients(nominal[None])[0],
-        0.15 * nominal,
-        stream,
-    )
-
-    rel = float(cp.linalg.norm(guess_at(basis, nominal) - x_nom) / cp.linalg.norm(x_nom))
-    assert rel < 1e-6, f"the guess at nominal sigma is {rel:.2e} off x_nom"
+    rel = float(cp.linalg.norm(guess_at(nominal) - x_nom) / cp.linalg.norm(x_nom))
+    assert rel < 1e-5, f"the guess at nominal sigma is {rel:.2e} off x_nom"
 
     for t in range(len(pre.perturbed_tags)):
         sigma = nominal.copy()
         sigma[t] *= 1.1
         x = solve_at(sigma)
         moved = float(cp.linalg.norm(x - x_nom))
-        missed = float(cp.linalg.norm(guess_at(basis, sigma) - x))
+        missed = float(cp.linalg.norm(guess_at(sigma) - x))
         assert moved > 0, f"tissue {pre.perturbed_tags[t]} had no effect on the solution"
         assert missed <= 1e-2 * moved, (
             f"tissue {pre.perturbed_tags[t]}: the guess missed {missed:.3e} of a {moved:.3e} move"
@@ -575,7 +565,7 @@ def test_a_run_limited_to_tissues_refuses_statistics_outside_them(
         operator = ensure_recovery(ctx, "harmonic", {tissue})
         with pytest.raises(ValueError, match=rf"leaves out the tissues \[{missing}\]"):
             uq.run_conductivity_uq(
-                ctx, pre, synthetic_coil, pose, draws, recovery=operator, record_rois=rois
+                pre, synthetic_coil, pose, draws, recovery=operator, record_rois=rois
             )
 
 

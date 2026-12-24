@@ -82,7 +82,7 @@ def run(ctx: _run.Context) -> dict:
 
     def ensemble(config):
         run_conductivity_uq(
-            subject.context, pre, coil, placement, config.draw(mesh_tags),
+            pre, coil, placement, config.draw(mesh_tags),
             didt=_data.DIDT, record_rois={"roi": roi}, recovery=operator,
         )  # fmt: skip
 

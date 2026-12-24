@@ -97,12 +97,17 @@ def prepare_solver(
     return PotentialSolver(precond, pcg, tolerance, max_iters)
 
 
+def block_width(k: int) -> int:
+    """The narrowest compiled solve width that holds ``k`` columns."""
+    return next(width for width in BLOCK_SIZES if width >= k)
+
+
 def _pad_block(B: cp.ndarray, k: int) -> cp.ndarray:
     """An (n, k) block in fp32, padded to a compiled solve width by replicating a column.
 
     A replicated column costs bandwidth but no extra matrix reads.
     """
-    k_pad = next(s for s in BLOCK_SIZES if s >= k)
+    k_pad = block_width(k)
     if k_pad == k:
         return cp.ascontiguousarray(B, dtype=cp.float32)
     padded = cp.empty((int(B.shape[0]), k_pad), dtype=cp.float32)

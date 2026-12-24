@@ -8,8 +8,7 @@ total index the share of every term that involves it, and what the first-order i
 one is the share interactions carry.
 
 A per-draw output is fitted after the run, from its stored draws. The field in every element is
-not stored, so its expansion is fixed before the run: its coefficients are then a weighted sum of
-the draws' fields, which the run accumulates (:func:`map_expansion`).
+fitted during it (:mod:`cunibs.uq.maps`).
 """
 
 from __future__ import annotations
@@ -25,17 +24,12 @@ import numpy.typing as npt
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from cunibs.uq.config import ConductivityDraws, ConductivityUQConfig
     from cunibs.uq.prior import Prior
 
 # The highest total degree tried, and how many draws each term of an expansion needs behind it.
 MAX_DEGREE = 5
 OVERSAMPLING = 3
-# A map's expansion holds a coefficient per element and term, so it keeps the terms of degree at
-# most MAP_DEGREE whose orders' q-norm is at most the degree (hyperbolic truncation, Blatman and
-# Sudret 2011). At degree 3 and this q those are each tissue's own terms and the products of two
-# tissues' linear terms: 34 terms for six tissues where the total degree has 84.
-MAP_DEGREE = 3
-MAP_NORM = 0.75
 
 
 @dataclass(frozen=True, eq=False)
@@ -69,6 +63,17 @@ class SobolFit:
     @property
     def interactions_replicates(self) -> npt.NDArray[np.float64]:
         return 1.0 - self.first_replicates.sum(axis=1)
+
+
+def config_of(draws: ConductivityDraws) -> ConductivityUQConfig:
+    """The configuration ``draws`` came from, which draws the tissues independently, as the indices
+    assume."""
+    if draws.config is None:
+        raise ValueError(
+            "Sobol indices need draws from a ConductivityUQConfig, whose tissues are "
+            "independent; these draws were supplied directly."
+        )
+    return draws.config
 
 
 def n_terms(n_tissues: int, degree: int) -> int:
@@ -121,7 +126,7 @@ def _jacobi(
     return np.stack(p)
 
 
-def _basis(
+def design_matrix(
     prior: Prior,
     tags: Sequence[int],
     sigma: npt.NDArray[np.float64],
@@ -142,16 +147,24 @@ def _basis(
     return psi, orders
 
 
+def terms_by_tissue(
+    orders: npt.NDArray[np.int64],
+) -> tuple[npt.NDArray[np.bool_], npt.NDArray[np.bool_]]:
+    """``(alone, involved)``, each ``(M, P)``: which terms are in each tissue only, and which
+    involve it at all."""
+    involved = orders > 0
+    return involved & (involved.sum(axis=1, keepdims=True) == 1), involved
+
+
 def _shares(
     coef: npt.NDArray[np.float64], orders: npt.NDArray[np.int64]
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     """``(first, total)``, each ``(P, K)``, from ``(M, K)`` coefficients."""
     power = coef[1:] ** 2
-    used = orders[1:] > 0
-    alone = used & (used.sum(axis=1, keepdims=True) == 1)
+    alone, involved = terms_by_tissue(orders[1:])
     variance = power.sum(axis=0)
     variance[variance == 0.0] = 1.0
-    return alone.T @ power / variance, used.T @ power / variance
+    return alone.T @ power / variance, involved.T @ power / variance
 
 
 def fit_sobol(
@@ -192,7 +205,7 @@ def fit_sobol(
             f"Sobol indices over {p} tissues need at least {OVERSAMPLING * n_terms(p, 1)} "
             f"draws, got {n}."
         )
-    psi, orders = _basis(prior, tags, sigma, degrees[-1])
+    psi, orders = design_matrix(prior, tags, sigma, degrees[-1])
 
     k = y.shape[1]
     scatter = ((y - y.mean(axis=0)) ** 2).sum(axis=0)
@@ -231,45 +244,3 @@ def fit_sobol(
                 coef = np.linalg.lstsq(gram, moment, rcond=None)[0]
             first_b[b][:, at], total_b[b][:, at] = _shares(coef, orders[:m])
     return SobolFit(tags, degree, first, total, r2, first_b, total_b)
-
-
-@dataclass(frozen=True, eq=False)
-class MapExpansion:
-    """The expansion a run fits to the field in every element.
-
-    ``weights`` is ``(M, n)``: an element's ``M`` coefficients are ``weights`` times its field at
-    the ``n`` draws, the least-squares fit of the expansion whose terms have the orders ``orders``
-    ``(M, P)``.
-    """
-
-    weights: npt.NDArray[np.float64]
-    orders: npt.NDArray[np.int64]
-
-    @property
-    def involved(self) -> npt.NDArray[np.bool_]:
-        """``(M, P)``: the terms that involve each tissue."""
-        return self.orders > 0
-
-    @property
-    def first_order(self) -> npt.NDArray[np.bool_]:
-        """``(M, P)``: the terms that involve each tissue alone."""
-        used = self.involved
-        return used & (used.sum(axis=1, keepdims=True) == 1)
-
-
-def map_expansion(prior: Prior, tags: Sequence[int], sigma: npt.ArrayLike) -> MapExpansion:
-    """The expansion for per-element Sobol maps over the draws ``sigma`` ``(n, P)``: degree
-    :data:`MAP_DEGREE`, truncated at :data:`MAP_NORM`. The degree is fixed, since no element's
-    draws are kept to choose it on, so the draws must number :data:`OVERSAMPLING` times its
-    terms."""
-    tags = tuple(int(t) for t in tags)
-    sigma = np.asarray(sigma, dtype=np.float64)
-    n, p = sigma.shape
-    psi, orders = _basis(prior, tags, sigma, MAP_DEGREE, MAP_NORM)
-    if OVERSAMPLING * len(orders) > n:
-        raise ValueError(
-            f"Sobol maps over {p} tissues need at least {OVERSAMPLING * len(orders)} draws, "
-            f"got {n}."
-        )
-    q, r = np.linalg.qr(psi)
-    return MapExpansion(np.linalg.solve(r, q.T), orders)

@@ -125,24 +125,25 @@ def test_sobol_splits_main_effects_and_interactions_by_variance():
 def test_the_map_expansion_keeps_main_effects_and_pairwise_products():
     """The same y = x1 + x2^2 + x1 x3 lies in the map expansion, whose coefficients are a fixed
     weighting of the draws' outputs."""
-    from cunibs.uq.sobol import map_expansion
+    from cunibs.uq.maps import map_expansion
+    from cunibs.uq.sobol import terms_by_tissue
 
     sigma = _uniform_draws(400, 3, seed=3)
     x = _standard(sigma)
-    expansion = map_expansion(_config(3).prior, (1, 2, 3), sigma)
-    orders = expansion.orders
-    # The constant, three terms a tissue, and one product a pair.
-    assert len(orders) == 1 + 3 * 3 + 3
+    weights, orders = map_expansion(_result(sigma, config=_config(3)).draws)
+    # Three terms a tissue, and one product a pair.
+    assert len(orders) == 3 * 3 + 3
     assert orders.sum(axis=1).max() == 3
     assert orders[(orders > 0).sum(axis=1) == 2].max() == 1
-    power = (expansion.weights @ (x[:, 0] + x[:, 1] ** 2 + x[:, 0] * x[:, 2]))[1:] ** 2
-    first = expansion.first_order[1:].T @ power / power.sum()
-    total = expansion.involved[1:].T @ power / power.sum()
-    np.testing.assert_allclose(first, [15 / 24, 4 / 24, 0], atol=1e-9)
-    np.testing.assert_allclose(total, [20 / 24, 4 / 24, 5 / 24], atol=1e-9)
+    power = (weights @ (x[:, 0] + x[:, 1] ** 2 + x[:, 0] * x[:, 2])) ** 2
+    alone, involved = terms_by_tissue(orders)
+    np.testing.assert_allclose(alone.T @ power / power.sum(), [15 / 24, 4 / 24, 0], atol=1e-9)
+    np.testing.assert_allclose(
+        involved.T @ power / power.sum(), [20 / 24, 4 / 24, 5 / 24], atol=1e-9
+    )
 
     with pytest.raises(ValueError, match="at least 39 draws, got 38"):
-        map_expansion(_config(3).prior, (1, 2, 3), sigma[:38])
+        map_expansion(_result(sigma[:38], config=_config(3)).draws)
 
 
 def test_sobol_weighs_the_polynomials_by_a_beta_prior():

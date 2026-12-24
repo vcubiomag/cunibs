@@ -57,8 +57,7 @@ from cunibs.uq import (
     build_conductivity_uq_precompute,
     run_conductivity_uq,
 )
-from cunibs.uq.result import check_output_names
-from cunibs.uq.run import check_percentiles
+from cunibs.uq.result import check_outputs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -868,7 +867,6 @@ class Subject:
         """
         if not sites:
             return
-        ctx = self.context
         draws = self._conductivity_draws(conductivity)
         pre = self._conductivity_uq_precompute(draws.tags)
         temp_pool = scratch_pool()
@@ -882,7 +880,6 @@ class Subject:
         ) -> ConductivityUQResult:
             with library_memory_errors(), cp.cuda.using_allocator(temp_pool.malloc):
                 return run_conductivity_uq(
-                    ctx,
                     pre,
                     coil,
                     site,
@@ -969,8 +966,7 @@ class Subject:
             )
         recovery = validate_recovery(recovery)
         check_didt(didt)
-        check_output_names(record_rois)
-        percentiles = check_percentiles(percentiles)
+        check_outputs(percentiles, record_rois)
         return self._iter_uq_reduced(
             coil,
             sites,

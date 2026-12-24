@@ -65,9 +65,7 @@ class SweepBasis:
 
     def seed(self, b: cp.ndarray) -> cp.ndarray:
         """``q q^T b`` for an fp32 right-hand-side block (n_nodes, k), k up to 8."""
-        x0 = cp.empty(b.shape, dtype=cp.float32)
-        basis_expand(self.q, project_onto(self.q, b), x0, cp.cuda.get_current_stream().ptr)
-        return x0
+        return expand_in(self.q, project_onto(self.q, b))
 
 
 def project_onto(q: cp.ndarray, b: cp.ndarray) -> cp.ndarray:
@@ -83,6 +81,14 @@ def project_onto(q: cp.ndarray, b: cp.ndarray) -> cp.ndarray:
         return y
 
     return by_blocks(project, b)
+
+
+def expand_in(q: cp.ndarray, y: cp.ndarray) -> cp.ndarray:
+    """``q y`` in fp32 for ``q`` (n, m) and ``y`` (m, k), k up to 8, a column's digits its own
+    whatever the others are."""
+    out = cp.empty((q.shape[0], y.shape[1]), dtype=cp.float32)
+    basis_expand(q, y, out, cp.cuda.get_current_stream().ptr)
+    return out
 
 
 def _cap_points(ctx: SolverContext, count: int) -> np.ndarray:

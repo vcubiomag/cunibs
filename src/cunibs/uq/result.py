@@ -16,10 +16,10 @@ from cunibs.mesh import VOLUME_KEY_TO_LABEL
 from cunibs.results import Kept, Result
 from cunibs.uq.config import ConductivityDraws, ConductivityUQConfig
 from cunibs.uq.prior import Beta, Prior, tissue_name
-from cunibs.uq.sobol import fit_sobol
+from cunibs.uq.sobol import config_of, fit_sobol
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Sequence
 
     import numpy.typing as npt
 
@@ -30,9 +30,18 @@ _PERCENTILE_NAME = re.compile(r"p\d+(\.\d+)?")
 _UNITS = {"focality": "m^3", "center_of_gravity": "mm"}
 
 
-def check_output_names(names: Iterable[str]) -> None:
-    """Reject ROI names that collide with a per-draw output's name."""
-    for name in names:
+def percentile_name(percentile: float) -> str:
+    """The name of the per-draw output that holds ``percentile``."""
+    return f"p{percentile:g}"
+
+
+def check_outputs(percentiles: Sequence[float], roi_names: Iterable[str]) -> None:
+    """Reject percentiles and ROI names that do not each name a per-draw output of their own."""
+    metrics.check_percentiles(percentiles)
+    names = [percentile_name(p) for p in percentiles]
+    if not names or len(set(names)) < len(names):
+        raise ValueError(f"percentiles must name at least one percentile, each once: {names}.")
+    for name in roi_names:
         if name in _UNITS or _PERCENTILE_NAME.fullmatch(name):
             raise ValueError(
                 f"ROI name {name!r} is taken by a per-draw output; pick another name."
@@ -277,12 +286,8 @@ class ConductivityUQResult(Result):
         statistic over several results that share their draws, such as a cohort median, fit them
         together with :func:`~cunibs.uq.fit_sobol`, whose replicates resample the draws jointly.
         """
-        draws, config = self.draws, self.draws.config
-        if config is None:
-            raise ValueError(
-                "Sobol indices need draws from a ConductivityUQConfig, whose tissues are "
-                "independent; these draws were supplied directly."
-            )
+        draws = self.draws
+        config = config_of(draws)
         if n_bootstrap < 2:
             raise ValueError(f"n_bootstrap must be at least 2, got {n_bootstrap}.")
         fit = fit_sobol(

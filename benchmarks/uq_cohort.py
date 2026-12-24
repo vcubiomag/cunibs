@@ -191,7 +191,7 @@ def run(ctx: _run.Context) -> dict:
         ):
             roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
             r = run_conductivity_uq(
-                subject.context, pre, coil, placement, draws,
+                pre, coil, placement, draws,
                 didt=_data.DIDT, record_rois={"roi": roi}, percentiles=PERCENTILES,
                 recovery=operator,
             )  # fmt: skip
