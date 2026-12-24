@@ -249,7 +249,7 @@ requires-dist = [
     { name = "cupy-cuda12x", extras = ["ctk"], marker = "extra == 'cu12'", specifier = ">=14.2.0" },
     { name = "cupy-cuda13x", marker = "extra == 'cu13-local'", specifier = ">=14.2.0" },
     { name = "cupy-cuda13x", extras = ["ctk"], marker = "extra == 'cu13'", specifier = ">=14.2.0" },
-    { name = "h5py", specifier = ">=3.10.0" },
+    { name = "h5py", specifier = ">=3.11.0" },
     { name = "numpy", specifier = ">=2.0" },
 ]
 provides-extras = ["cu12", "cu13", "cu12-local", "cu13-local"]
