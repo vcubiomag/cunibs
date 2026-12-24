@@ -195,13 +195,8 @@ def run(ctx: _run.Context) -> dict:
                 didt=_data.DIDT, record_rois={"roi": roi}, percentiles=PERCENTILES,
                 recovery=operator,
             )  # fmt: skip
-            per_draw = {
-                **r.percentile_samples,
-                "roi": r.roi_samples["roi"],
-                "focality": r.focality_samples,
-            }
-            per_draw = {k: np.asarray(v, np.float64) for k, v in per_draw.items()}
-            cog = np.asarray(r.center_of_gravity_samples, np.float64)
+            per_draw = r.samples
+            cog = per_draw["center_of_gravity"]
             distance = np.linalg.norm(cog - cog.mean(axis=0), axis=1)
             for o in SOBOL:
                 outputs[o][len(pairs)] = per_draw[o]

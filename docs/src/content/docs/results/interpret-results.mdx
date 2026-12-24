@@ -37,7 +37,7 @@ Pass one or more of these keyword arguments to `simulate` or `iter_simulate`.
 | `nodal=True` | `nodal_field(region)`, three components per node in V/m | Retrieve recovered nodal values for use in tissue or surface interpolation. |
 | `record_rois={"name": roi}` | `roi_means`, one scalar per named region in V/m | Record volume-weighted mean field magnitudes without keeping the full field. |
 
-For example, pass `magnitude=True` to the [first simulation](../../start/first-simulation/) and use `result.summary_for("white_matter")` or `result.focality(0.6)`. Meshes without gray matter have `summary=None`. Use available tissues such as `summary_for("all")` with a retained magnitude on a phantom.
+For example, pass `magnitude=True` to the [first simulation](../../start/first-simulation/) and use `result.summary_for("white_matter")` or `result.focality(0.6)`. A mesh without gray matter, such as a phantom, has no default summary. Retain the magnitude and use `summary_for("all")` or another tissue the mesh holds.
 
 `nodal_field` requires a [recovery mode](../../concepts/field-recovery/) such as the default `"harmonic"`. Tissue-specific modes can give one field value per tissue at a boundary node. Specify the tissue you want. Nodes outside that tissue return `NaN`.
 

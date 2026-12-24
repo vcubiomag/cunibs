@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import weakref
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cupy as cp
 import numpy as np
@@ -44,6 +44,13 @@ def weak_cache[K, V](fn: Callable[[K], V]) -> Callable[[K], V]:
             return value
 
     return cached
+
+
+def shared_on_host(array: cp.ndarray) -> npt.NDArray[Any]:
+    """A host copy that several results may hold, read-only since an edit would reach them all."""
+    out = cp.asnumpy(array)
+    out.flags.writeable = False
+    return out
 
 
 def check_didt(didt: float) -> None:

@@ -1,4 +1,4 @@
-"""Host-side conductivity-UQ result logic: describe, Sobol indices, mean-field metrics, files.
+"""Host-side conductivity-UQ result logic: describe, Sobol indices, mean-field metrics.
 
 These paths are NumPy, so a ``ConductivityUQResult`` is built directly instead of running a Monte
 Carlo. Tests that draw from a config need the device for the inverse CDF.
@@ -9,7 +9,6 @@ from __future__ import annotations
 import dataclasses
 import math
 
-import h5py
 import numpy as np
 import pytest
 
@@ -23,30 +22,31 @@ def _result(sigma, outputs=None, config=None, gray_matter=True) -> ConductivityU
     rng = np.random.default_rng(0)
     m = 6
     mean = rng.random(m) + 0.5
-    std = rng.random(m) * 0.1
     tags = np.array([2, 2, 2, 3, 3, 3], dtype=np.int32)
     vols = np.full(m, 0.5)
     bary = rng.standard_normal((m, 3))
+    summary = {"gray_matter": metrics.compute_metrics(mean, vols, bary, tags)}
+    samples = {
+        "p99.9": rng.random(n) + 1.0,
+        "focality": rng.random(n) + 1.0,
+        "center_of_gravity": rng.standard_normal((n, 3)),
+    }
     return ConductivityUQResult(
-        mean_magnE=mean,
-        std_magnE=std,
-        cov_magnE=std / mean,
-        mean_field=metrics.compute_metrics(mean, vols, bary, tags) if gray_matter else None,
-        n_samples=n,
-        perturbed_tags=tuple(range(1, p + 1)),
-        sigma_samples=sigma,
-        config=config,
-        vols=vols,
-        tet_tags=tags,
-        barycenters_mm=bary,
         placement=Placement([1, 2, 3], 45.0),
         pose=CoilPose(np.eye(4)),
         coil_name="synthetic",
         didt=1e6,
-        percentile_samples={"p99.9": rng.random(n) + 1.0} if gray_matter else {},
-        focality_samples=rng.random(n) + 1.0 if gray_matter else None,
-        center_of_gravity_samples=rng.standard_normal((n, 3)) if gray_matter else None,
-        roi_samples={} if outputs is None else outputs,
+        recovery="harmonic",
+        summaries=summary if gray_matter else {},
+        arrays={
+            "vols": vols,
+            "tet_tags": tags,
+            "barycenters_mm": bary,
+            "mean_magnE": mean,
+            "std_magnE": rng.random(m) * 0.1,
+        },
+        draws=uq.ConductivityDraws({t + 1: sigma[:, t] for t in range(p)}, config),
+        samples={**(samples if gray_matter else {}), **(outputs or {})},
     )
 
 
@@ -70,7 +70,7 @@ def test_describe_reports_the_spread_and_its_monte_carlo_error():
 
 def test_describe_center_of_gravity_is_the_distance_from_the_mean_centre():
     r = _result(_uniform_draws(64, 1))
-    cog = r.center_of_gravity_samples
+    cog = r.samples["center_of_gravity"]
     distance = np.linalg.norm(cog - cog.mean(axis=0), axis=1)
     d = r.describe("center_of_gravity")
     assert d.unit == "mm" and d.mean == pytest.approx(distance.mean())
@@ -258,9 +258,9 @@ def test_fit_sobol_resamples_every_output_alike():
 
 def test_mean_field_metrics_reads_gray_matter_without_the_moments():
     r = _result(_uniform_draws(16, 2))
-    bare = dataclasses.replace(r, mean_magnE=None, std_magnE=None, cov_magnE=None)
+    bare = dataclasses.replace(r, arrays={})
     assert bare.mean_field_metrics() is r.mean_field
-    with pytest.raises(ValueError, match="moments=True"):
+    with pytest.raises(AttributeError, match="moments=True"):
         bare.mean_field_metrics("csf")
 
 
@@ -271,22 +271,13 @@ def test_mean_field_metrics_of_another_region_summarises_the_mean_map():
     assert m["peak_magnE"] == r.mean_magnE[mask].max()
 
 
-@pytest.mark.gpu
-def test_a_result_round_trips_with_its_config(tmp_path):
-    config = uq.ConductivityUQConfig(
-        uq.SATURNINO_2019.replace(csf=uq.Uniform(0.8, 1.8)), n_samples=8, seed=4
+def test_cov_is_zero_where_there_is_no_field():
+    r = _result(_uniform_draws(16, 2))
+    r.mean_magnE[:2] = 0.0
+    np.testing.assert_array_equal(r.cov_magnE[:2], 0.0)
+    np.testing.assert_allclose(
+        r.cov_magnE[2:], (r.std_magnE / np.maximum(r.mean_magnE, 1e-30))[2:]
     )
-    r = _result(config.draw([1, 2, 3, 5, 7, 8]).sigma, config=config)
-    r.save(tmp_path / "uq.h5")
-    assert ConductivityUQResult.load(tmp_path / "uq.h5").config == config
-
-
-def test_a_result_from_supplied_draws_round_trips_without_a_config(tmp_path):
-    r = _result(_uniform_draws(8, 2), gray_matter=False)
-    r.save(tmp_path / "uq.h5")
-    loaded = ConductivityUQResult.load(tmp_path / "uq.h5")
-    assert loaded.config is None and loaded.mean_field is None
-    assert loaded.focality_samples is None and loaded.percentile_samples == {}
 
 
 @pytest.mark.gpu
@@ -299,14 +290,3 @@ def test_an_roi_name_that_shadows_an_output_is_rejected(
         two_tissue_subject.simulate_conductivity_uq(
             synthetic_coil, CoilPose(np.eye(4)), record_rois={name: roi}
         )
-
-
-def test_a_result_with_short_per_draw_samples_is_reported_as_corrupt(tmp_path):
-    r = _result(_uniform_draws(8, 2))
-    r.save(tmp_path / "uq.h5")
-    with h5py.File(tmp_path / "uq.h5", "r+") as f:
-        data = f["focality_samples"][:-1]
-        del f["focality_samples"]
-        f["focality_samples"] = data
-    with pytest.raises(ValueError, match="8 draws"):
-        ConductivityUQResult.load(tmp_path / "uq.h5")

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cupy as cp
 
+from cunibs._common import DEFAULT_REGION, shared_on_host
 from cunibs._memory import Arena, build_arena
 from cunibs._morton import spatial_order
 from cunibs.fem.assembly import (
@@ -19,9 +20,12 @@ from cunibs.fem.assembly import (
 )
 from cunibs.fem.potential import PotentialSolver, prepare_solver
 from cunibs.mesh import SKIN_SURFACE_TAG, HeadMesh
+from cunibs.metrics import RegionSlice, region_slice
 from cunibs.solver import recover_nodes
 
 if TYPE_CHECKING:
+    import numpy.typing as npt
+
     from cunibs.fem.recovery import Recovery, RecoveryOperator
     from cunibs.fem.sweep import SweepBasis
     from cunibs.simulation import Subject
@@ -51,6 +55,8 @@ class SolverContext:
     # (n_tri, 3, 3) corner coordinates of the scalp triangles, and their outward normals, in fp32.
     skin_verts: cp.ndarray
     skin_tri_normals: cp.ndarray
+    # What every field is summarised over, which a mesh without gray matter leaves empty.
+    gray_matter: RegionSlice
     # Filled on first use by ensure_recovery, never by build_context, so a run that asks for no
     # recovery pays neither the build nor the memory. Subject populates it under its own lock.
     recovery: dict[Recovery, RecoveryOperator] = field(default_factory=dict)
@@ -67,6 +73,15 @@ class SolverContext:
         """The mesh on the host, in the order every array here and every field is indexed by."""
         arrays = (self.nodes_mm, self.tet_nodes, self.tet_tags, self.surf_tris, self.surf_tags)
         return HeadMesh(*map(cp.asnumpy, arrays))
+
+    @cached_property
+    def host_elements(self) -> dict[str, npt.NDArray[Any]]:
+        """What locates a field's elements, as the arrays that every result keeping one shares."""
+        return {
+            "vols": shared_on_host(self.vols),
+            "tet_tags": shared_on_host(self.tet_tags),
+            "barycenters_mm": shared_on_host(self.tet_barycenters_mm),
+        }
 
 
 def context_of(subject: Subject | SolverContext) -> SolverContext:
@@ -162,6 +177,7 @@ def build_context(mesh: HeadMesh) -> SolverContext:
         del vc
         with arena.resident():
             solver = prepare_solver(stiffness)
+            gray_matter = region_slice(vols, barycenters, tet_tags, DEFAULT_REGION)
         del stiffness
 
         skin_tris = surf_tris[surf_tags == SKIN_SURFACE_TAG]
@@ -184,4 +200,5 @@ def build_context(mesh: HeadMesh) -> SolverContext:
         rhs_op=rhs_op,
         skin_verts=skin_verts,
         skin_tri_normals=skin_tri_normals,
+        gray_matter=gray_matter,
     )

@@ -97,8 +97,8 @@ def iter_simulate_conductivity_uq(
 | Parameter | Description |
 | --- | --- |
 | `conductivity` | A `ConductivityUQConfig`, a `ConductivityDraws`, or `None` for `ConductivityUQConfig()`. |
-| `moments` | Keep the per-tetrahedron mean, standard deviation and coefficient of variation of field magnitude. |
-| `sobol_maps` | Return each varying tissue's Sobol indices of field magnitude in every tetrahedron. Needs a `ConductivityUQConfig`. See [Sobol maps](#sobol-maps). |
+| `moments` | Keep the per-tetrahedron mean and standard deviation of field magnitude. |
+| `sobol_maps` | Keep each varying tissue's Sobol indices of field magnitude in every tetrahedron. Needs a `ConductivityUQConfig`. See [Sobol maps](#sobol-maps). |
 | `record_rois` | ROIs from `subject.roi` or `resolve_target` whose volume-weighted mean field magnitude is recorded per draw. A name may not be `"focality"`, `"center_of_gravity"` or a percentile name such as `"p99"`. |
 | `percentiles` | Up to 15 percentiles of gray-matter field magnitude recorded per draw. |
 | `recovery` | As for [`simulate`](../simulation/#subjectsimulate-and-subjectiter_simulate), applied to every draw before any statistic. |
@@ -110,17 +110,26 @@ Each placement is a `Placement` or a `CoilPose`. `simulate_conductivity_uq` retu
 | Attribute | Meaning |
 | --- | --- |
 | `placement`, `pose` | What the run was asked to solve, and the `CoilPose` it solved, with its clearance and tilt when it was placed at a site. |
-| `config` | The `ConductivityUQConfig` that drew the conductivities, or `None` for supplied draws. |
-| `sigma_samples` | Conductivities in S/m with shape `(n_samples, n_perturbed)`. Columns follow `perturbed_tags`. |
-| `percentile_samples[name]` | Gray-matter percentile of field magnitude per draw in V/m, keyed `"p99.9"`. |
-| `focality_samples` | Gray-matter volume at or above half the 99.9th percentile per draw, in m³. |
-| `center_of_gravity_samples` | Centre of gravity of that volume per draw, weighted by field magnitude and element volume, in mm, with shape `(n_samples, 3)`. |
-| `roi_samples[name]` | Volume-weighted ROI mean of field magnitude per draw, in V/m. |
+| `draws` | The `ConductivityDraws` solved, with the conductivities in `draws.sigma` and the config that drew them in `draws.config`. |
+| `samples[output]` | What each draw gave, one row per row of `draws.sigma`. See [Per-draw outputs](#per-draw-outputs). |
 | `mean_field` | Gray-matter `FieldMetrics` of the mean field magnitude map. |
-| `mean_magnE`, `std_magnE`, `cov_magnE` | With `moments=True`, one value per tetrahedron in subject mesh order. Mean and standard deviation are in V/m. |
-| `sobol_maps` | With `sobol_maps=True`, a `SobolMaps`. Otherwise `None`. |
+| `mean_magnE`, `std_magnE`, `cov_magnE` | With `moments=True`, one value per tetrahedron in subject mesh order. Mean and standard deviation are in V/m, and `cov_magnE` is their ratio. |
+| `sobol_maps` | With `sobol_maps=True`, a [`SobolMaps`](#sobol-maps). |
+| `vols`, `tet_tags`, `barycenters_mm` | With either, element volumes in m³, tissue tags, and centres in mm. |
+| `coil_name`, `didt`, `recovery`, `provenance`, `arrays` | As for [`FieldResult`](../results-and-metrics/#fieldresult). |
 
-The gray-matter outputs are empty or `None` on a mesh without gray matter. Per-draw outputs follow the rows of `sigma_samples`.
+Reading an array the run did not keep raises an `AttributeError` that names the argument to pass.
+
+### Per-draw outputs
+
+| `output` | Value per draw |
+| --- | --- |
+| `"p99.9"` | The 99.9th percentile of gray-matter field magnitude in V/m. Each requested percentile is an output named this way. |
+| `"focality"` | Gray-matter volume at or above half the 99.9th percentile, in m³. |
+| `"center_of_gravity"` | Centre of gravity of that volume in mm, weighted by field magnitude and element volume, with shape `(n_samples, 3)`. |
+| An ROI name | The ROI's volume-weighted mean field magnitude in V/m. |
+
+A mesh without gray matter gives only the ROIs, and its `mean_field` raises a `ValueError`.
 
 | Method | Returns |
 | --- | --- |
@@ -129,7 +138,7 @@ The gray-matter outputs are empty or `None` on a mesh without gray matter. Per-d
 | `mean_field_metrics(region="gray_matter")` | `FieldMetrics` of the mean map for any region. A region other than gray matter needs `moments=True`. |
 | `save(path)`, `ConductivityUQResult.load(path)` | Write or read the result, with its config, in cuNIBS HDF5 format. |
 
-`output` is a recorded percentile name such as `"p99.9"`, `"focality"`, `"center_of_gravity"` (each draw's distance in mm from the mean centre of gravity), or a recorded ROI name.
+`describe` and `sobol` take any key of `samples`. For `"center_of_gravity"` they use each draw's distance in mm from the mean centre of gravity.
 
 ### Sobol indices
 
@@ -155,16 +164,15 @@ The intervals come from refitting the chosen expansion to `n_bootstrap` resample
 
 ### Sobol maps
 
-With `sobol_maps=True` the run fits one polynomial chaos expansion to the field magnitude in every tetrahedron and returns the indices as a `SobolMaps`. The expansion's regression weights depend only on the draws, so each coefficient is a weighted sum of the draws' fields, which the run accumulates as it solves, 32 draws at a time. No other per-draw field is stored.
+With `sobol_maps=True` the run fits one polynomial chaos expansion to the field magnitude in every tetrahedron. `result.sobol_maps` maps each varying tissue, by tag or by name, to its `SobolMap`. The expansion's regression weights depend only on the draws, so each coefficient is a weighted sum of the draws' fields, which the run accumulates as it solves, 32 draws at a time. No other per-draw field is stored.
 
 The expansion has degree 3 with hyperbolic truncation (Blatman and Sudret 2011): each tissue's own terms up to degree 3 and the products of two tissues' linear terms. `P` tissues have `1 + 3 P + P (P - 1) / 2` terms, 34 for six tissues, and the run needs three draws per term. The degree is the same in every element and for any number of draws.
 
-| `SobolMaps` attribute | Meaning |
+| `SobolMap` field | Meaning |
 | --- | --- |
-| `tissues` | Volume tags of the varying tissues. |
-| `first`, `total` | First-order and total indices as float32 with shape `(len(tissues), n_tet)`, rows in `tissues` order and columns in subject mesh order. |
-| `interactions` | Share of each element's variance no tissue explains on its own, with shape `(n_tet,)`. |
-| `maps[tissue]` | That tissue's `SobolMap(first, total)`, by tag or by name. |
+| `first`, `total` | The tissue's first-order and total index in every tetrahedron, as float32 with shape `(n_tet,)` in subject mesh order. |
+
+`SobolMaps.interactions` is the share of each element's variance no tissue explains on its own, with shape `(n_tet,)`. The result holds the same indices for all tissues together in `sobol_first` and `sobol_total` with shape `(len(draws.tags), n_tet)`, rows in `draws.tags` order.
 
 An element whose field does not vary has indices of zero. The maps carry no intervals and no `r2`, since an element keeps its coefficients and not its draws. To check an element, record it as an ROI and compare with `sobol`. The maps do not depend on how many draws solve at once, and a rerun reproduces them bit for bit.
 
@@ -172,4 +180,4 @@ During the run the maps hold four bytes per tetrahedron for every term and every
 
 ## `cunibs.uq`
 
-`uq.build_conductivity_uq_precompute(ctx, tags)` builds a reusable `ConductivityUQPrecompute` for the varying tissues `tags`. `uq.run_conductivity_uq(ctx, pre, coil, placement, draws, *, pose=None, ...)` solves one placement at every vector of `draws`, whose tags must match the precompute's, and returns a result with device moment arrays, and device Sobol maps with `sobol_maps=True`. Use `to_numpy()` when you need them on the host. It records `placement` and the pose in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.
+`uq.build_conductivity_uq_precompute(ctx, tags)` builds a reusable `ConductivityUQPrecompute` for the varying tissues `tags`. `uq.run_conductivity_uq(ctx, pre, coil, placement, draws, *, pose=None, ...)` solves one placement at every vector of `draws`, whose tags must match the precompute's, and returns a `ConductivityUQResult`. It takes the same `moments`, `sobol_maps`, `record_rois` and `percentiles`. It records `placement` and the pose in the result and solves at `pose`, or at `placement` itself when that is a `CoilPose`. For a `Placement`, pass `pose=subject.place(coil, placement)`.

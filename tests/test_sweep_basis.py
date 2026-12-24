@@ -70,10 +70,8 @@ def test_a_basis_does_not_seed_or_stamp_a_conductivity_run(
     before = subject.simulate_conductivity_uq(synthetic_coil, placement, config, DIDT)
     subject.prepare_sweep(synthetic_coil, size=4)
     after = subject.simulate_conductivity_uq(synthetic_coil, placement, config, DIDT)
-    np.testing.assert_array_equal(
-        after.percentile_samples["p99.9"], before.percentile_samples["p99.9"]
-    )
-    assert after.provenance["sweep_basis_size"] is None
+    np.testing.assert_array_equal(after.samples["p99.9"], before.samples["p99.9"])
+    assert "sweep_basis_size" not in after.provenance
 
 
 @pytest.mark.realmesh
@@ -159,6 +157,4 @@ def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
     provenance = seeded_subject.simulate(d70_coil, placements[0], DIDT).provenance
     assert provenance["sweep_basis_size"] == 16
     assert provenance["sweep_basis_coil"] == d70_coil.name
-    assert (
-        plain.simulate(d70_coil, placements[0], DIDT).provenance.get("sweep_basis_size") is None
-    )
+    assert "sweep_basis_size" not in plain.simulate(d70_coil, placements[0], DIDT).provenance

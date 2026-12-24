@@ -91,20 +91,20 @@ def run(ctx: _run.Context) -> dict:
     for sid in subjects:
         path = ctx.data.mesh(sid)
         subject = Subject.from_mesh(path)
-        columns, sigma, tags = [], None, None
+        draws = config.draw(np.unique(subject.mesh.tet_tags).tolist())
+        columns = []
         for placement, label in zip(
             _data.placements(subject, path, labels), labels, strict=True
         ):
             roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
             r = subject.simulate_conductivity_uq(
-                coil, placement, config, _data.DIDT, record_rois={"roi": roi}
+                coil, placement, draws, _data.DIDT, record_rois={"roi": roi}
             )
-            sigma, tags = r.sigma_samples, r.perturbed_tags
-            columns += [r.percentile_samples["p99.9"], r.roi_samples["roi"], r.focality_samples]
+            columns += [r.samples[o] for o in OUTPUTS]
             print(f"{sid} {label}: {n} draws", flush=True)
         subject.free()
-        y = np.stack([np.asarray(c, np.float64) for c in columns], axis=1)
-        check = _check(config.prior, tags, np.asarray(sigma, np.float64), y, n_bootstrap)
+        y = np.stack(columns, axis=1)
+        check = _check(config.prior, draws.tags, draws.sigma, y, n_bootstrap)
         for i, label in enumerate(labels):
             pairs.append(
                 {

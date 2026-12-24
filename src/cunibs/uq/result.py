@@ -5,47 +5,35 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-import cupy as cp
 import numpy as np
-import numpy.typing as npt
 
 from cunibs import _files, metrics
 from cunibs._common import DEFAULT_REGION
-from cunibs.placement.pose import CoilPose, Placement, read_placement, write_placement
-from cunibs.uq.config import ConductivityUQConfig
+from cunibs.mesh import VOLUME_KEY_TO_LABEL
+from cunibs.results import Kept, Result
+from cunibs.uq.config import ConductivityDraws, ConductivityUQConfig
 from cunibs.uq.prior import Beta, Prior, tissue_name
 from cunibs.uq.sobol import fit_sobol
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator
-    from pathlib import Path
 
-    import h5py
+    import numpy.typing as npt
 
-    from cunibs.fem import Recovery
     from cunibs.mesh import TissueLabel
 
-type ArrayT = cp.ndarray | np.ndarray
-
-_FORMAT_VERSION = 1
-# What a result file holds of a ConductivityUQResult beside its named samples, Sobol maps, mean
-# field, configuration, placement and provenance: the per-element arrays, the per-draw arrays
-# and the scalars.
-_MAPS = ("mean_magnE", "std_magnE", "cov_magnE", "vols", "tet_tags", "barycenters_mm")
-_PER_DRAW = ("focality_samples", "center_of_gravity_samples")
-_SCALARS = ("coil_name", "didt", "recovery", "n_samples")
-
 _PERCENTILE_NAME = re.compile(r"p\d+(\.\d+)?")
-_RESERVED = ("focality", "center_of_gravity")
+# The unit of each per-draw output that is not a field magnitude in V/m.
+_UNITS = {"focality": "m^3", "center_of_gravity": "mm"}
 
 
 def check_output_names(names: Iterable[str]) -> None:
     """Reject ROI names that collide with a per-draw output's name."""
     for name in names:
-        if name in _RESERVED or _PERCENTILE_NAME.fullmatch(name):
+        if name in _UNITS or _PERCENTILE_NAME.fullmatch(name):
             raise ValueError(
                 f"ROI name {name!r} is taken by a per-draw output; pick another name."
             )
@@ -71,12 +59,30 @@ class SampleSummary(NamedTuple):
 
     def __str__(self) -> str:
         lo, median, hi = self.quantiles
-        u = f" {self.unit}" if self.unit else ""
+        u = self.unit
         return (
-            f"{self.output} over {self.n} draws: mean {self.mean:.4g}{u} (s.e. {self.mean_se:.2g}), "
-            f"SD {self.std:.4g}{u} (s.e. {self.std_se:.2g}), CoV {100 * self.cov:.3g}%, "
-            f"median {median:.4g}{u}, central 95% {lo:.4g} to {hi:.4g}{u}"
+            f"{self.output} over {self.n} draws: mean {self.mean:.4g} {u} (s.e. {self.mean_se:.2g}), "
+            f"SD {self.std:.4g} {u} (s.e. {self.std_se:.2g}), CoV {100 * self.cov:.3g}%, "
+            f"median {median:.4g} {u}, central 95% {lo:.4g} to {hi:.4g} {u}"
         )
+
+
+@dataclass(frozen=True, eq=False)
+class _PerTissue[V](Mapping[int, V]):
+    """A value for each varying tissue, keyed by volume tag. A tissue label such as
+    ``"gray_matter"`` looks its tag up."""
+
+    tissues: dict[int, V]
+
+    def __getitem__(self, tissue: int | TissueLabel) -> V:
+        tag = metrics.LABEL_TO_TAG[tissue] if isinstance(tissue, str) else tissue
+        return self.tissues[tag]
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.tissues)
+
+    def __len__(self) -> int:
+        return len(self.tissues)
 
 
 class SobolIndex(NamedTuple):
@@ -94,9 +100,8 @@ class SobolIndex(NamedTuple):
 
 
 @dataclass(frozen=True, eq=False)
-class SobolIndices(Mapping[int, SobolIndex]):
-    """Each varying tissue's :class:`SobolIndex` for one output, keyed by volume tag. A tissue
-    label such as ``"gray_matter"`` looks its tag up.
+class SobolIndices(_PerTissue[SobolIndex]):
+    """Each varying tissue's :class:`SobolIndex` for one output, by volume tag or tissue label.
 
     ``interactions`` is the share of the variance no tissue explains on its own, one minus the
     sum of the first-order indices, with its 95% interval. ``degree`` is the total degree of the
@@ -106,25 +111,10 @@ class SobolIndices(Mapping[int, SobolIndex]):
     """
 
     output: str
-    tissues: dict[int, SobolIndex]
     interactions: float
     interactions_interval: tuple[float, float]
     r2: float
     degree: int
-
-    def __getitem__(self, tissue: int | TissueLabel) -> SobolIndex:
-        if isinstance(tissue, str):
-            try:
-                tissue = metrics.region_tag(tissue)
-            except ValueError:
-                raise KeyError(tissue) from None
-        return self.tissues[tissue]
-
-    def __iter__(self) -> Iterator[int]:
-        return iter(self.tissues)
-
-    def __len__(self) -> int:
-        return len(self.tissues)
 
     def __str__(self) -> str:
         def share(value: float, interval: tuple[float, float]) -> str:
@@ -145,150 +135,102 @@ class SobolIndices(Mapping[int, SobolIndex]):
 
 
 class SobolMap(NamedTuple):
-    """One tissue's first-order and total Sobol index of ``|E|`` in every tetrahedron."""
+    """One tissue's first-order and total Sobol index of ``|E|`` in every tetrahedron: the share
+    of the element's variance over the draws that the tissue's conductivity explains on its own,
+    and with its interactions."""
 
-    first: ArrayT
-    total: ArrayT
+    first: npt.NDArray[np.float32]
+    total: npt.NDArray[np.float32]
 
 
-@dataclass(frozen=True, eq=False)
-class SobolMaps(Mapping[int, SobolMap]):
-    """Each varying tissue's :class:`SobolMap`, keyed by volume tag. A tissue label such as
-    ``"gray_matter"`` looks its tag up.
+class SobolMaps(_PerTissue[SobolMap]):
+    """Each varying tissue's :class:`SobolMap`, by volume tag or tissue label.
 
-    ``first`` and ``total`` are ``(P, n_tet)`` float32, rows in ``tissues`` order: the share of
-    an element's variance of ``|E|`` over the draws that the tissue's conductivity explains on
-    its own, and with its interactions. They are zero where the field does not vary, which
-    includes every element the run did not recover the field in.
-
-    The indices come from one polynomial chaos expansion fitted in every element: degree 3 in
-    each tissue, plus the products of two tissues' linear terms (hyperbolic truncation, Blatman
-    and Sudret 2011). Unlike :meth:`ConductivityUQResult.sobol` they carry no intervals and no
-    ``r2``, since the run keeps an element's coefficients and not its draws.
+    The indices are zero where the field does not vary, which includes every element the run did
+    not recover the field in. They come from one polynomial chaos expansion fitted in every
+    element: degree 3 in each tissue, plus the products of two tissues' linear terms (hyperbolic
+    truncation, Blatman and Sudret 2011). Unlike :meth:`ConductivityUQResult.sobol` they carry no
+    intervals and no ``r2``, since the run keeps an element's coefficients and not its draws.
     """
-
-    tissues: tuple[int, ...]
-    first: ArrayT
-    total: ArrayT
-
-    def __getitem__(self, tissue: int | TissueLabel) -> SobolMap:
-        if isinstance(tissue, str):
-            try:
-                tissue = metrics.region_tag(tissue)
-            except ValueError:
-                raise KeyError(tissue) from None
-        if tissue not in self.tissues:
-            raise KeyError(tissue)
-        row = self.tissues.index(tissue)
-        return SobolMap(self.first[row], self.total[row])
-
-    def __iter__(self) -> Iterator[int]:
-        return iter(self.tissues)
-
-    def __len__(self) -> int:
-        return len(self.tissues)
 
     @property
-    def interactions(self) -> ArrayT:
+    def interactions(self) -> npt.NDArray[np.float32]:
         """``(n_tet,)``: the share of each element's variance no tissue explains on its own, zero
         where the field does not vary."""
-        xp = cp.get_array_module(self.first)
-        return xp.where(self.total.any(axis=0), 1.0 - self.first.sum(axis=0), 0.0).astype(
-            xp.float32
-        )
+        varies = np.any([m.total > 0.0 for m in self.values()], axis=0)
+        return np.where(varies, 1.0 - sum(m.first for m in self.values()), np.float32(0.0))
 
 
-@dataclass(eq=False)
-class ConductivityUQResult:
+@dataclass(eq=False, kw_only=True)
+class ConductivityUQResult(Result):
     """A conductivity Monte Carlo for one placement.
 
-    ``mean_magnE``, ``std_magnE`` and ``cov_magnE`` are the per-tetrahedron mean, standard
-    deviation and coefficient of variation (std / mean) of ``|E|`` over the draws. They are
-    ``None`` unless the run asked for them with ``moments=True``. ``mean_field`` holds the
-    gray-matter metrics of the mean ``|E|`` map. ``sobol_maps`` holds each tissue's Sobol indices
-    of ``|E|`` in every tetrahedron (:class:`SobolMaps`), and is ``None`` unless the run asked for
-    them with ``sobol_maps=True``.
+    ``draws`` holds the conductivities solved. ``samples`` holds what each draw gave, one array
+    per output in the row order of ``draws.sigma``:
 
-    The per-draw outputs hold one entry per draw, in the row order of ``sigma_samples``:
-    ``percentile_samples`` (gray-matter percentiles of ``|E|``, keyed ``"p99.9"``),
-    ``focality_samples`` (gray-matter volume at or above half the 99.9th percentile, m³),
-    ``center_of_gravity_samples`` (that volume's ``|E|``-weighted centroid, mm) and
-    ``roi_samples`` (volume-weighted ROI mean ``|E|``, V/m). The gray-matter ones are empty or
-    ``None`` on a mesh with no gray matter.
+    * ``"p99.9"`` and any other percentile asked for: that gray-matter percentile of ``|E|``, V/m;
+    * ``"focality"``: the gray-matter volume at or above half the 99.9th percentile, m³;
+    * ``"center_of_gravity"``: that volume's ``|E|``-weighted centroid, ``(n_samples, 3)`` in mm;
+    * the name of each ROI in ``record_rois``: its volume-weighted mean ``|E|``, V/m.
 
-    ``placement`` is what the run was asked to solve, and ``pose`` the coil pose it solved, with
-    its clearance and tilt when it was placed at a site.
+    A mesh with no gray matter gives only the ROIs.
 
-    ``config`` is the configuration that drew ``sigma_samples``, or ``None`` when the draws were
-    supplied directly. Results from :class:`~cunibs.Subject` are NumPy; the lower-level
-    :func:`~cunibs.uq.run_conductivity_uq` returns device moment arrays, which
-    :meth:`to_numpy` copies.
+    ``mean_magnE`` and ``std_magnE`` are the per-tetrahedron mean and standard deviation of
+    ``|E|`` over the draws, ``cov_magnE`` their ratio, and ``mean_field`` the gray-matter metrics
+    of the mean map. ``sobol_first`` and ``sobol_total`` ``(n_tissues, n_tet)`` hold the tissues'
+    Sobol indices of ``|E|`` in every tetrahedron, rows in ``draws.tags`` order, which
+    ``sobol_maps`` looks up by tissue.
     """
 
-    mean_magnE: ArrayT | None
-    std_magnE: ArrayT | None
-    cov_magnE: ArrayT | None
-    mean_field: metrics.FieldMetrics | None
-    n_samples: int
-    perturbed_tags: tuple[int, ...]
-    sigma_samples: npt.NDArray[np.float64]  # (n_samples, n_perturbed) S/m, host
-    config: ConductivityUQConfig | None
-    vols: ArrayT | None
-    tet_tags: ArrayT | None
-    barycenters_mm: ArrayT | None
-    placement: Placement | CoilPose
-    pose: CoilPose
-    coil_name: str
-    didt: float
-    percentile_samples: dict[str, npt.NDArray[np.float64]]
-    focality_samples: npt.NDArray[np.float64] | None
-    center_of_gravity_samples: npt.NDArray[np.float64] | None  # (n_samples, 3) mm
-    roi_samples: dict[str, npt.NDArray[np.float64]]
-    # Which post-processing every array above describes. Provenance, not a switch.
-    recovery: Recovery = "raw"
-    # What produced this result: versions, GPU, and the identity of the mesh and coil. ``None`` on
-    # a result loaded from a file that carries none.
-    provenance: dict[str, Any] | None = None
-    sobol_maps: SobolMaps | None = None
+    _KIND = _files.CONDUCTIVITY_UQ_RESULT
+    _MAP = "mean_magnE"
+
+    draws: ConductivityDraws
+    samples: dict[str, npt.NDArray[np.float64]]
+
+    mean_magnE = Kept("moments=True")
+    std_magnE = Kept("moments=True")
+    vols = Kept("moments=True")
+    tet_tags = Kept("moments=True")
+    barycenters_mm = Kept("moments=True")
+    sobol_first = Kept("sobol_maps=True")
+    sobol_total = Kept("sobol_maps=True")
+
+    @property
+    def cov_magnE(self) -> npt.NDArray[np.float32]:
+        """Per-tetrahedron ``std_magnE / mean_magnE``, zero where there is no field."""
+        mean = self.mean_magnE
+        present = mean > 1e-12 * mean.max()
+        return np.divide(self.std_magnE, mean, out=np.zeros_like(mean), where=present)
+
+    @property
+    def sobol_maps(self) -> SobolMaps:
+        """Each varying tissue's Sobol indices of ``|E|`` in every tetrahedron."""
+        rows = zip(self.sobol_first, self.sobol_total, strict=True)
+        return SobolMaps(
+            {tag: SobolMap(*row) for tag, row in zip(self.draws.tags, rows, strict=True)}
+        )
+
+    @property
+    def mean_field(self) -> metrics.FieldMetrics:
+        """The gray-matter metrics of the mean ``|E|`` map."""
+        return self._metrics_over(DEFAULT_REGION)
 
     def mean_field_metrics(
         self, region: metrics.Region = DEFAULT_REGION
     ) -> metrics.FieldMetrics:
-        """Metrics of the mean ``|E|`` map over ``region``.
+        """Metrics of the mean ``|E|`` map over ``region``. Any region but gray matter needs
+        ``mean_magnE``, so the run has to have passed ``moments=True``."""
+        return self._metrics_over(region)
 
-        Gray matter comes from ``mean_field``; another region needs ``moments=True``.
-        """
-        if self.mean_field is not None and region == self.mean_field["region"]:
-            return self.mean_field
-        if self.mean_magnE is None:
+    def _per_draw(self, output: str) -> npt.NDArray[np.float64]:
+        if output not in self.samples:
             raise ValueError(
-                f"Metrics of the mean field over {region!r} need the per-element moments, which "
-                "this result did not retain. Re-run with moments=True."
+                f"Unknown output {output!r}; this result records {list(self.samples)}. "
+                '"center_of_gravity" is each draw\'s distance from the mean centre of gravity.'
             )
-        assert self.vols is not None and self.tet_tags is not None
-        assert self.barycenters_mm is not None
-        magnE, vols, at, tags = map(
-            cp.asnumpy, (self.mean_magnE, self.vols, self.barycenters_mm, self.tet_tags)
-        )
-        return metrics.compute_metrics(magnE, vols, at, tags, region=region)
-
-    def _per_draw(self, output: str) -> tuple[npt.NDArray[np.float64], str]:
-        """One value per draw for ``output``, and its unit."""
-        if output in self.roi_samples:
-            return np.asarray(self.roi_samples[output], dtype=np.float64), "V/m"
-        if output in self.percentile_samples:
-            return np.asarray(self.percentile_samples[output], dtype=np.float64), "V/m"
-        if output == "focality" and self.focality_samples is not None:
-            return np.asarray(self.focality_samples, dtype=np.float64), "m^3"
-        if output == "center_of_gravity" and self.center_of_gravity_samples is not None:
-            cog = np.asarray(self.center_of_gravity_samples, dtype=np.float64)
-            return np.linalg.norm(cog - cog.mean(axis=0), axis=1), "mm"
-        gray_matter = [] if self.focality_samples is None else ["focality", "center_of_gravity"]
-        available = [*self.percentile_samples, *gray_matter, *self.roi_samples]
-        raise ValueError(
-            f"Unknown output {output!r}; this result records {available}. "
-            '"center_of_gravity" is each draw\'s distance from the mean centre of gravity.'
-        )
+        y = self.samples[output]
+        return y if y.ndim == 1 else np.linalg.norm(y - y.mean(axis=0), axis=1)
 
     def describe(self, output: str) -> SampleSummary:
         """The spread of one per-draw output: mean, SD, CoV, central quantiles, and their errors.
@@ -296,7 +238,7 @@ class ConductivityUQResult:
         ``output`` is a recorded percentile (``"p99.9"``), ``"focality"``, ``"center_of_gravity"``
         (each draw's distance from the mean centre of gravity) or a recorded ROI name.
         """
-        y, unit = self._per_draw(output)
+        y = self._per_draw(output)
         n = y.size
         mean = float(y.mean())
         std = float(y.std(ddof=1)) if n > 1 else 0.0
@@ -311,7 +253,7 @@ class ConductivityUQResult:
         lo, median, hi = (float(q) for q in np.quantile(y, [0.025, 0.5, 0.975]))
         return SampleSummary(
             output=output,
-            unit=unit,
+            unit=_UNITS.get(output, "V/m"),
             n=n,
             mean=mean,
             std=std,
@@ -335,21 +277,21 @@ class ConductivityUQResult:
         statistic over several results that share their draws, such as a cohort median, fit them
         together with :func:`~cunibs.uq.fit_sobol`, whose replicates resample the draws jointly.
         """
-        if self.config is None:
+        draws, config = self.draws, self.draws.config
+        if config is None:
             raise ValueError(
                 "Sobol indices need draws from a ConductivityUQConfig, whose tissues are "
                 "independent; these draws were supplied directly."
             )
         if n_bootstrap < 2:
             raise ValueError(f"n_bootstrap must be at least 2, got {n_bootstrap}.")
-        y, _ = self._per_draw(output)
         fit = fit_sobol(
-            self.config.prior,
-            self.perturbed_tags,
-            self.sigma_samples,
-            y,
+            config.prior,
+            draws.tags,
+            draws.sigma,
+            self._per_draw(output),
             n_bootstrap=n_bootstrap,
-            seed=self.config.seed,
+            seed=config.seed,
         )
 
         def interval(replicates: npt.NDArray[np.float64]) -> tuple[float, float]:
@@ -359,13 +301,13 @@ class ConductivityUQResult:
         return SobolIndices(
             output=output,
             tissues={
-                int(tag): SobolIndex(
+                tag: SobolIndex(
                     float(fit.first[j, 0]),
                     float(fit.total[j, 0]),
                     interval(fit.first_replicates[:, j, 0]),
                     interval(fit.total_replicates[:, j, 0]),
                 )
-                for j, tag in enumerate(self.perturbed_tags)
+                for j, tag in enumerate(draws.tags)
             },
             interactions=float(fit.interactions[0]),
             interactions_interval=interval(fit.interactions_replicates[:, 0]),
@@ -373,108 +315,26 @@ class ConductivityUQResult:
             degree=int(fit.degree[0]),
         )
 
-    def to_numpy(self) -> ConductivityUQResult:
-        """Copy any device arrays to NumPy."""
-
-        def host(a: ArrayT | None) -> npt.NDArray[Any] | None:
-            return None if a is None else cp.asnumpy(a)
-
-        maps = self.sobol_maps
-        return replace(
-            self,
-            mean_magnE=host(self.mean_magnE),
-            std_magnE=host(self.std_magnE),
-            cov_magnE=host(self.cov_magnE),
-            vols=host(self.vols),
-            tet_tags=host(self.tet_tags),
-            barycenters_mm=host(self.barycenters_mm),
-            sobol_maps=None
-            if maps is None
-            else replace(maps, first=host(maps.first), total=host(maps.total)),
-        )
-
-    def save(self, path: str | Path) -> None:
-        """Write the result, with the configuration that drew it, to a self-contained HDF5 file.
-
-        Moment arrays and Sobol maps the run did not retain are absent from the file and load
-        back as ``None``.
-        """
-        host = self.to_numpy()
-        with _files.create(path, _files.CONDUCTIVITY_UQ_RESULT, _FORMAT_VERSION) as h5f:
-            _files.write_arrays(h5f, {name: getattr(host, name) for name in _MAPS}, "gzip")
-            _files.write_arrays(h5f, {name: getattr(host, name) for name in _PER_DRAW})
-            h5f.create_dataset("sigma_samples", data=host.sigma_samples)
-            _files.write_columns(h5f, "percentile_samples", host.percentile_samples)
-            _files.write_columns(h5f, "roi_samples", host.roi_samples)
-            _files.write_attrs(h5f, {name: getattr(host, name) for name in _SCALARS})
-            h5f.attrs["perturbed_tags"] = np.asarray(host.perturbed_tags, dtype=np.int32)
-            write_placement(h5f, host.placement, host.pose)
-            _files.write_provenance(h5f, host.provenance)
-            if host.sobol_maps is not None:
-                maps = {"first": host.sobol_maps.first, "total": host.sobol_maps.total}
-                _files.write_arrays(h5f.create_group("sobol_maps"), maps, "gzip")
-            if host.mean_field is not None:
-                _files.write_metrics(h5f.create_group("mean_field"), host.mean_field)
-            if host.config is not None:
-                _write_config(h5f.create_group("config"), host.config)
+    def _encode(self) -> dict[str, Any]:
+        draws, config, label = self.draws, self.draws.config, VOLUME_KEY_TO_LABEL
+        tree: dict[str, Any] = {
+            "sigma": {
+                label[t]: column for t, column in zip(draws.tags, draws.sigma.T, strict=True)
+            }
+        }
+        if config is not None:
+            tree["config"] = {
+                "n_samples": config.n_samples,
+                "seed": config.seed,
+                "prior": {label[t]: vars(d) for t, d in config.prior.items()},
+            }
+        return super()._encode() | {"draws": tree}
 
     @classmethod
-    def load(cls, path: str | Path) -> ConductivityUQResult:
-        """Read a saved conductivity-UQ result into NumPy arrays."""
-        with _files.read(path, _files.CONDUCTIVITY_UQ_RESULT, _FORMAT_VERSION) as h5f:
-            n = int(h5f.attrs["n_samples"])
-            sigma = np.asarray(h5f["sigma_samples"])
-            per_draw = {name: _files.read_array(h5f, name) for name in _PER_DRAW}
-            percentile_samples = _files.read_columns(h5f, "percentile_samples")
-            roi_samples = _files.read_columns(h5f, "roi_samples")
-            columns = (
-                sigma,
-                *per_draw.values(),
-                *percentile_samples.values(),
-                *roi_samples.values(),
-            )
-            if any(a is not None and a.shape[0] != n for a in columns):
-                raise ValueError(f"{path}: the per-draw arrays do not all hold {n} draws.")
-            tags = tuple(int(t) for t in h5f.attrs["perturbed_tags"])
-            placement, pose = read_placement(h5f)
-            maps = None
-            if "sobol_maps" in h5f:
-                maps = SobolMaps(
-                    tags,
-                    np.asarray(h5f["sobol_maps/first"]),
-                    np.asarray(h5f["sobol_maps/total"]),
-                )
-            return cls(
-                **{name: _files.read_array(h5f, name) for name in _MAPS},
-                **per_draw,
-                sigma_samples=sigma,
-                percentile_samples=percentile_samples,
-                roi_samples=roi_samples,
-                n_samples=n,
-                perturbed_tags=tags,
-                placement=placement,
-                pose=pose,
-                coil_name=str(h5f.attrs["coil_name"]),
-                didt=float(h5f.attrs["didt"]),
-                recovery=cast("Recovery", str(h5f.attrs["recovery"])),
-                provenance=_files.read_provenance(h5f),
-                sobol_maps=maps,
-                mean_field=(
-                    _files.read_metrics(h5f["mean_field"]) if "mean_field" in h5f else None
-                ),
-                config=_read_config(h5f["config"]) if "config" in h5f else None,
-            )
-
-
-def _write_config(grp: h5py.Group, config: ConductivityUQConfig) -> None:
-    _files.write_attrs(grp, {"n_samples": config.n_samples, "seed": config.seed})
-    grp["prior"] = np.array([(tag, d.lo, d.hi, d.a, d.b) for tag, d in config.prior.items()])
-    grp["prior"].attrs["columns"] = ["tag", "lo", "hi", "a", "b"]
-
-
-def _read_config(grp: h5py.Group) -> ConductivityUQConfig:
-    return ConductivityUQConfig(
-        Prior({int(tag): Beta(*shape) for tag, *shape in grp["prior"][...].tolist()}),
-        n_samples=int(grp.attrs["n_samples"]),
-        seed=int(grp.attrs["seed"]),
-    )
+    def _decode(cls, tree: dict[str, Any]) -> dict[str, Any]:
+        draws = tree["draws"]
+        config = draws.get("config")
+        if config is not None:
+            prior = Prior({t: Beta(**shape) for t, shape in config["prior"].items()})
+            config = ConductivityUQConfig(prior, config["n_samples"], config["seed"])
+        return super()._decode(tree) | {"draws": ConductivityDraws(draws["sigma"], config)}

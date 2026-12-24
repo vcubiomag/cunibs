@@ -8,7 +8,6 @@ import numpy as np
 import numpy.typing as npt
 
 from cunibs import _files
-from cunibs._files import plain
 
 _COILS_ROOT = Path(__file__).resolve().parent / "coils"
 _FORMAT_VERSION = 1
@@ -128,12 +127,10 @@ class Coil:
             casing_m = read_stl(stl) * 1e-3 if stl.is_file() else None
         else:
             with _files.read(path, _files.COIL, _FORMAT_VERSION) as h5f:
-                dipoles = np.asarray(h5f["dipoles"], dtype=np.float64).reshape(-1, 6)
-                name = str(h5f.attrs["name"])
-                didt_max = _files.read_attr(h5f, "didt_max", float)
-                metadata = {k: plain(v) for k, v in h5f["metadata"].attrs.items()}
-                casing_m = _files.read_array(h5f, "casing_m")
-                equivalent = _files.read_array(h5f, "equivalent")
+                tree = _files.read_tree(h5f)
+                dipoles, name, metadata = tree["dipoles"], tree["name"], tree["metadata"]
+                didt_max, casing_m = tree.get("didt_max"), tree.get("casing_m")
+                equivalent = tree.get("equivalent")
         coil = cls(
             positions_m=np.ascontiguousarray(dipoles[:, 0:3]),
             moments=np.ascontiguousarray(dipoles[:, 3:6]),
@@ -147,15 +144,16 @@ class Coil:
 
     def save(self, path: str | Path) -> None:
         """Write the coil, with its casing and metadata, to an HDF5 file :meth:`load` reads."""
+        tree = {
+            "name": self.name,
+            "didt_max": self.didt_max,
+            "metadata": self.metadata or {},
+            "dipoles": np.hstack([self.positions_m, self.moments]),
+            "casing_m": self.casing_m,
+            "equivalent": self._equivalent,
+        }
         with _files.create(path, _files.COIL, _FORMAT_VERSION) as h5f:
-            _files.write_attrs(h5f, {"name": self.name, "didt_max": self.didt_max})
-            _files.write_attrs(h5f.create_group("metadata"), self.metadata or {})
-            arrays = {
-                "dipoles": np.hstack([self.positions_m, self.moments]),
-                "casing_m": self.casing_m,
-                "equivalent": self._equivalent,
-            }
-            _files.write_arrays(h5f, arrays, "gzip")
+            _files.write_tree(h5f, tree)
 
 
 def bundled_coils() -> dict[str, Path]:

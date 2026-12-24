@@ -1,24 +1,23 @@
-"""Run TMS simulations and store their results."""
+"""Run TMS simulations on one subject."""
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Iterable
-from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cache
 from importlib.metadata import version
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import cupy as cp
 import h5py
 import numpy as np
 import numpy.typing as npt
 
-from cunibs import _files, metrics
-from cunibs._common import DEFAULT_REGION, NO_ROIS, as_point, check_didt
+from cunibs import metrics
+from cunibs._common import NO_ROIS, as_point, check_didt, shared_on_host
 from cunibs._memory import (
     library_memory_errors,
     release_free_blocks,
@@ -48,11 +47,10 @@ from cunibs.placement.pose import (
     DEFAULT_MAX_TILT_DEG,
     CoilPose,
     Placement,
-    read_placement,
-    write_placement,
 )
 from cunibs.placement.rest import place_sites
 from cunibs.placement.targeted import TargetedPlacement, target_coil
+from cunibs.results import FieldResult
 from cunibs.uq import (
     ConductivityDraws,
     ConductivityUQConfig,
@@ -71,23 +69,8 @@ if TYPE_CHECKING:
     from cunibs.coil import Coil
     from cunibs.uq import ConductivityUQPrecompute, ConductivityUQResult
 
-_FORMAT_VERSION = 1
-# What a result file holds of a FieldResult beside its summary, placement and provenance: the
-# arrays, of which the first five are per element, and the scalars.
-_PER_ELEMENT = ("magnE", "E", "vols", "tet_tags", "barycenters_mm")
-_ARRAYS = (*_PER_ELEMENT, "v", "E_slots", "slot_node", "slot_tag", "tet_nodes")
-_SCALARS = ("coil_name", "didt", "recovery", "iterations", "relative_residual", "n_nodes")
-
-# Per-tetrahedron metric inputs on the host, shared by reference across every FieldResult.
-type _HostMetricInputs = tuple[
-    npt.NDArray[np.float32], npt.NDArray[np.int32], npt.NDArray[np.float64]
-]
-
-
-def _read_only[T: np.ndarray](array: T) -> T:
-    """``array``, made safe to share by reference: an in-place edit would reach every holder."""
-    array.setflags(write=False)
-    return array
+# The arrays a run can keep of each field, by the name a solve and a result give them.
+type _FieldArray = Literal["magnE", "E", "v", "E_slots"]
 
 
 def _published[T](value: T) -> T:
@@ -166,16 +149,6 @@ def _sites(
     return sites
 
 
-@dataclass(frozen=True)
-class _Retain:
-    """Which full-volume arrays a result keeps. Metrics are always computed regardless."""
-
-    magnitude: bool
-    vectors: bool
-    potential: bool
-    nodal: bool = False
-
-
 def _landmarks(
     points: Mapping[str, npt.ArrayLike] | None, what: str
 ) -> Mapping[str, npt.NDArray[np.float64]]:
@@ -227,18 +200,12 @@ class Subject:
         self._electrodes = _landmarks(electrodes, "electrodes")
         self._fiducials = _landmarks(fiducials, "fiducials")
         self._ctx: SolverContext | None = None
-        self._host_metrics: _HostMetricInputs | None = None
         self._file_order: tuple[npt.NDArray[np.integer], npt.NDArray[np.integer]] | None = None
-        self._host_slots: dict[
-            Recovery, tuple[npt.NDArray[np.int32], npt.NDArray[np.int32] | None]
-        ] = {}
-        self._default_slice: metrics.RegionSlice | None = None
         self._conductivity_uq_pre: dict[tuple[int, ...], ConductivityUQPrecompute] = {}
         self._copier: AsyncCopier | None = None
         # Guards every lazy field above: under the free-threaded build two threads sharing a
         # subject would otherwise each build a solver context, and free() could clear one out
-        # from under a reader mid-sweep. Reentrant because _region_slice and
-        # _host_metric_inputs both go through `context`.
+        # from under a reader mid-sweep. Reentrant because the builds go through `context`.
         self._lock = threading.RLock()
 
     @classmethod
@@ -397,10 +364,7 @@ class Subject:
             self._conductivity_uq_pre.clear()
             # The recovery operators hang off the context, so dropping it releases them too.
             self._ctx = None
-            self._host_metrics = None
             self._file_order = None
-            self._host_slots.clear()
-            self._default_slice = None
             if self._copier is not None:
                 self._copier.drain()
                 self._copier = None
@@ -458,10 +422,7 @@ class Subject:
                     node_perm, _, tet_perm = spatial_order(
                         cp.asarray(self._mesh.nodes_mm), cp.asarray(self._mesh.tet_nodes)
                     )
-                    self._file_order = (
-                        _read_only(cp.asnumpy(node_perm)),
-                        _read_only(cp.asnumpy(tet_perm)),
-                    )
+                    self._file_order = shared_on_host(node_perm), shared_on_host(tet_perm)
             return self._file_order
 
     @property
@@ -557,8 +518,7 @@ class Subject:
         A sweep basis is recorded for the runs it seeds (``seeded``), since their solves land at a
         different point within the tolerance.
         """
-        basis = self.context.sweep_basis if seeded else None
-        return {
+        provenance = {
             **_environment(),
             "date": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S %Z"),
             "mesh_content_hash": self._mesh.content_hash,
@@ -566,35 +526,12 @@ class Subject:
             "mesh_n_tets": self._mesh.n_tets,
             "coil_n_dipoles": coil.n_dipoles,
             "solver_tolerance": float(self.context.solver.tolerance),
-            "sweep_basis_coil": None if basis is None else basis.coil_name,
-            "sweep_basis_size": None if basis is None else basis.requested_size,
         }
-
-    @property
-    def _region_slice(self) -> metrics.RegionSlice:
-        """The field-independent half of a summary over the default region, gathered once."""
-        with self._lock:
-            if self._default_slice is None:
-                ctx = self.context
-                self._default_slice = self._build(
-                    lambda: metrics.region_slice(
-                        ctx.vols, ctx.tet_barycenters_mm, ctx.tet_tags, DEFAULT_REGION
-                    )
-                )
-            return self._default_slice
-
-    @property
-    def _host_metric_inputs(self) -> _HostMetricInputs:
-        """Host ``(vols, tet_tags, barycenters_mm)``, built once and shared by every result."""
-        with self._lock:
-            if self._host_metrics is None:
-                ctx = self.context
-                self._host_metrics = (
-                    _read_only(cp.asnumpy(ctx.vols)),
-                    _read_only(cp.asnumpy(ctx.tet_tags)),
-                    _read_only(cp.asnumpy(ctx.tet_barycenters_mm)),
-                )
-            return self._host_metrics
+        basis = self.context.sweep_basis
+        if seeded and basis is not None:
+            provenance["sweep_basis_coil"] = basis.coil_name
+            provenance["sweep_basis_size"] = basis.requested_size
+        return provenance
 
     def _recovery_operator(
         self, recovery: Recovery, tissues: Collection[int] | None = None
@@ -627,38 +564,19 @@ class Subject:
         if full_volume:
             return None
         tags = set()
-        if not self._region_slice.empty:
-            tags.add(metrics.region_tag(DEFAULT_REGION))
+        gray_matter = self.context.gray_matter
+        if not gray_matter.empty:
+            tags.add(metrics.region_tag(gray_matter.region))
         for target in record_rois.values():
             tags.update(int(t) for t in cp.asnumpy(cp.unique(tet_tags[target.elem_idx])))
         return frozenset(tags)
-
-    def _host_slot_maps(
-        self, op: RecoveryOperator | None
-    ) -> tuple[npt.NDArray[np.int32] | None, npt.NDArray[np.int32] | None]:
-        """Host ``(slot_node, slot_tag)`` for ``op``, shared by every result it produces.
-
-        Cached because a sweep would otherwise copy an n_slots-length array off the device once
-        per placement.
-        """
-        if op is None:
-            return None, None
-        with self._lock:
-            cached = self._host_slots.get(op.mode)
-            if cached is None:
-                cached = (
-                    _read_only(cp.asnumpy(op.slot_node)),
-                    None if op.slot_tag is None else _read_only(cp.asnumpy(op.slot_tag)),
-                )
-                self._host_slots[op.mode] = cached
-            return cached
 
     def _iter_reduced(
         self,
         coil: Coil,
         sites: Sequence[Placement | CoilPose],
         didt: float,
-        retain: _Retain,
+        keep: Collection[_FieldArray],
         recovery: Recovery,
         record_rois: Mapping[str, ResolvedTarget] = NO_ROIS,
     ) -> Iterator[FieldResult]:
@@ -671,7 +589,6 @@ class Subject:
         if not sites:
             return
         ctx = self.context
-        region = self._region_slice
         # Every site placed and every pose checked before any result is yielded, so a bad site
         # raises and an intersecting pose warns before the first solve.
         poses = self._poses(coil, sites)
@@ -680,23 +597,20 @@ class Subject:
         with cp.cuda.using_allocator(temp_pool.malloc):
             dip_pos_m = cp.asarray(coil.positions_m)
             dip_moment = cp.asarray(coil.moments)
-            tissues = self._needed_tissues(
-                retain.magnitude or retain.vectors or retain.nodal, record_rois
-            )
+            tissues = self._needed_tissues(any(name != "v" for name in keep), record_rois)
             rois = metrics.pack_rois(record_rois)
         op = self._recovery_operator(recovery, tissues)
         provenance = self._provenance(coil)
-        # nodal_field resolves its region against tet_tags, so a nodal result needs the host
-        # metric inputs even without magnitude.
-        vols, tet_tags, barycenters_mm = (
-            self._host_metric_inputs if retain.magnitude or retain.nodal else (None, None, None)
-        )
-        slot_node, slot_tag = self._host_slot_maps(op) if retain.nodal else (None, None)
-        # Only per-node slots need the connectivity to say which nodes a region touches; a
-        # (node, tissue) slot carries its own tag.
-        tet_nodes = (
-            _read_only(ctx.mesh.tet_nodes) if retain.nodal and slot_tag is None else None
-        )
+        # The arrays every result shares. A nodal field needs the elements too, to find a region's
+        # nodes, and their connectivity where the recovery's slots are plain nodes.
+        shared: dict[str, npt.NDArray[Any]] = {}
+        nodal = "E_slots" in keep
+        if nodal or "magnE" in keep:
+            shared |= ctx.host_elements
+        if nodal and op is not None:
+            shared |= op.host_slots
+            if op.slot_tag is None:
+                shared["tet_nodes"] = ctx.mesh.tet_nodes
 
         def reduce(
             chunk: Sequence[Placement | CoilPose],
@@ -723,38 +637,28 @@ class Subject:
                     return copier.copy(a, produced, held)
 
             fields = [out["magnE"] for out in outs]
-            summaries = [None] * len(chunk) if region.empty else region.summarize(fields)
+            gray_matter = ctx.gray_matter
+            if gray_matter.empty:
+                summaries = [{} for _ in fields]
+            else:
+                summaries = [{gray_matter.region: m} for m in gray_matter.summarize(fields)]
             return [
                 FieldResult(
-                    summary=summary,
-                    roi_means=rois,
-                    magnE=to_host(out["magnE"]) if retain.magnitude else None,
-                    E=to_host(out["E"]) if retain.vectors else None,
-                    v=to_host(out["v"]) if retain.potential else None,
                     placement=site,
                     pose=pose,
                     coil_name=coil.name,
                     didt=didt,
-                    vols=vols,
-                    tet_tags=tet_tags,
-                    barycenters_mm=barycenters_mm,
                     recovery=recovery,
-                    iterations=int(out["iterations"]),
-                    relative_residual=float(out["relative_residual"]),
+                    summaries=summary,
+                    arrays={**shared, **{name: to_host(out[name]) for name in keep}},
                     provenance=dict(provenance),
-                    n_nodes=int(ctx.n_nodes) if retain.nodal else None,
-                    E_slots=to_host(out["E_slots"]) if retain.nodal else None,
-                    slot_node=slot_node,
-                    slot_tag=slot_tag,
-                    tet_nodes=tet_nodes,
+                    iterations=out["iterations"],
+                    relative_residual=out["relative_residual"],
+                    n_nodes=ctx.n_nodes,
+                    roi_means=means,
                 )
-                for site, pose, out, summary, rois in zip(
-                    chunk,
-                    chunk_poses,
-                    outs,
-                    summaries,
-                    _roi_means(fields, rois),
-                    strict=True,
+                for site, pose, out, summary, means in zip(
+                    chunk, chunk_poses, outs, summaries, _roi_means(fields, rois), strict=True
                 )
             ]
 
@@ -766,8 +670,7 @@ class Subject:
         # With arrays to keep and more than one chunk, a chunk's copies to the host run while the
         # next chunk computes, so its results are yielded one chunk late. The pending chunk's
         # device outputs are held until its copies land.
-        keeps = retain.magnitude or retain.vectors or retain.potential or retain.nodal
-        copier = self._async_copier() if keeps and len(sites) > width else None
+        copier = self._async_copier() if keep and len(sites) > width else None
         pending: tuple[list[FieldResult], list[cp.cuda.Event], list[object]] | None = None
         start = 0
         try:
@@ -785,10 +688,10 @@ class Subject:
                             transforms[start : start + len(chunk)],
                             didt,
                             recovery=op,
-                            nodal=retain.nodal,
+                            nodal=nodal,
                             tissues=tissues,
-                            vectors=retain.vectors,
-                            potential=retain.potential,
+                            vectors="E" in keep,
+                            potential="v" in keep,
                         )
                         batch = reduce(chunk, chunk_poses, outs, copier, held)
                         del outs
@@ -910,8 +813,14 @@ class Subject:
                 "form. Drop recovery='raw' to take the default, or name another mode from "
                 "cunibs.RECOVERY_MODES."
             )
-        retain = _Retain(magnitude, vectors, potential, nodal)
-        return self._iter_reduced(coil, sites, didt, retain, recovery, record_rois)
+        wanted: dict[_FieldArray, bool] = {
+            "magnE": magnitude,
+            "E": vectors,
+            "v": potential,
+            "E_slots": nodal,
+        }
+        keep = [name for name, keeping in wanted.items() if keeping]
+        return self._iter_reduced(coil, sites, didt, keep, recovery, record_rois)
 
     def simulate(
         self,
@@ -976,15 +885,13 @@ class Subject:
         with cp.cuda.using_allocator(temp_pool.malloc):
             tissues = self._needed_tissues(moments or sobol_maps, record_rois)
         op = self._recovery_operator(recovery, tissues)
-        gray_matter = self._region_slice
         provenance = self._provenance(coil, seeded=False)
-        host = self._host_metric_inputs if moments or sobol_maps else None
 
         def reduce(
             site: Placement | CoilPose, pose: CoilPose, width: int
         ) -> ConductivityUQResult:
             with library_memory_errors(), cp.cuda.using_allocator(temp_pool.malloc):
-                result = run_conductivity_uq(
+                return run_conductivity_uq(
                     ctx,
                     pre,
                     coil,
@@ -996,19 +903,11 @@ class Subject:
                     percentiles=percentiles,
                     recovery=op,
                     tissues=tissues,
-                    region=gray_matter,
                     width=width,
+                    moments=moments,
                     sobol_maps=sobol_maps,
+                    provenance=provenance,
                 )
-                if not moments:
-                    result = replace(result, mean_magnE=None, std_magnE=None, cov_magnE=None)
-                return replace(
-                    result,
-                    vols=host[0] if host else None,
-                    tet_tags=host[1] if host else None,
-                    barycenters_mm=host[2] if host else None,
-                    provenance=dict(provenance),
-                ).to_numpy()
 
         # Draws solve as wide as the block kernels go, and the width halves when the device runs
         # out of memory for it. A draw's arithmetic is the same at any width and does not depend on
@@ -1050,10 +949,10 @@ class Subject:
         :class:`~cunibs.uq.ConductivityUQResult` reports statistics of ``|E|`` over the draws
         instead of the field :meth:`iter_simulate` returns.
 
-        ``moments=True`` also keeps the per-tetrahedron ``mean``/``std``/``cov`` arrays.
-        The three come as a set, since any two determine the third.
+        ``moments=True`` also keeps the mean and standard deviation of ``|E|`` in every
+        tetrahedron.
 
-        ``sobol_maps=True`` also returns each tissue's first-order and total Sobol index of
+        ``sobol_maps=True`` also keeps each tissue's first-order and total Sobol index of
         ``|E|`` in every tetrahedron (``result.sobol_maps``): which conductivity the field's
         uncertainty comes from, and where. It needs draws from a configuration and at least
         three per term of its expansion, 102 for six tissues.
@@ -1061,7 +960,7 @@ class Subject:
         Every result carries, per draw, the gray-matter ``percentiles`` of ``|E|``, the focality
         volume and its centre of gravity. ``record_rois``, a ``{name: ResolvedTarget}`` mapping of
         ROIs from :meth:`roi` / ``resolve_target``, adds each draw's volume-weighted mean ``|E|``
-        per ROI (``result.roi_samples[name]``).
+        per ROI. ``result.samples`` holds all of them by name.
 
         ``recovery`` takes the same values as :meth:`iter_simulate` and is applied to every
         draw before any statistic is taken, so the moment arrays and the per-draw scalars all
@@ -1131,209 +1030,3 @@ class Subject:
             recovery=recovery,
         )
         return result
-
-
-@dataclass(eq=False)
-class FieldResult:
-    """Metrics for one placement, plus whichever full-volume arrays were retained.
-
-    ``summary`` holds the gray-matter metrics, and is ``None`` on a mesh with no gray matter.
-    ``magnE``, ``E`` and ``v`` are ``None`` unless the run asked for them with ``magnitude=``,
-    ``vectors=`` or ``potential=``. All arrays are NumPy: ``magnE`` and ``E`` in V/m, ``v`` in V
-    and ``vols`` in m³.
-
-    ``vols``, ``tet_tags`` and ``barycenters_mm`` accompany ``magnE``, since they are what the
-    on-demand metrics need. Results from one subject share them, so they are read-only.
-
-    ``recovery`` records which post-processing produced ``E``/``magnE``/``summary``. It is
-    provenance, not a switch: a result carries one field, not several.
-
-    ``iterations`` and ``relative_residual`` are this placement's own linear solve, not its
-    block's: in a k-RHS solve every column freezes at its own residual.
-
-    ``placement`` is what the run was asked to solve, and ``pose`` the coil pose it solved, with
-    its clearance and tilt when it was placed at a site; ``transform`` is that pose's matrix.
-
-    ``provenance`` records what produced the result, so a saved file can be tied back to its
-    inputs: cuNIBS and dependency versions, the GPU, and the identity of the mesh and coil. It is
-    ``None`` on a result loaded from a file that carries none.
-
-    Two results compare equal only if they are the same object; compare their fields instead.
-
-    ``roi_means`` is the volume-weighted mean ``|E|`` over each ROI the run named in
-    ``record_rois``, and is empty when it named none. It describes the same recovered field as
-    ``summary``.
-
-    ``E_slots`` and the arrays that map it back to the mesh are present only when the run
-    passed ``nodal=True``. A *slot* is whatever the recovery fitted a patch around: a plain
-    node for ``"spr_global"``, a (node, tissue) pair for the tissue-restricted modes, where the
-    field is genuinely two-valued at a boundary. ``slot_node`` gives each slot's node and
-    ``slot_tag`` its tissue, or ``None`` when slots are nodes. Prefer :meth:`nodal_field`,
-    which resolves all of that.
-    """
-
-    summary: metrics.FieldMetrics | None
-    magnE: npt.NDArray[np.float32] | None
-    E: npt.NDArray[np.float32] | None
-    v: npt.NDArray[np.float64] | None
-    placement: Placement | CoilPose
-    pose: CoilPose
-    coil_name: str
-    didt: float
-    vols: npt.NDArray[np.float32] | None
-    tet_tags: npt.NDArray[np.int32] | None
-    barycenters_mm: npt.NDArray[np.float64] | None
-    recovery: Recovery = "raw"
-    roi_means: dict[str, float] = field(default_factory=dict)
-    iterations: int | None = None
-    relative_residual: float | None = None
-    provenance: dict[str, Any] | None = None
-    n_nodes: int | None = None
-    E_slots: npt.NDArray[np.float32] | None = None
-    slot_node: npt.NDArray[np.int32] | None = None
-    slot_tag: npt.NDArray[np.int32] | None = None
-    tet_nodes: npt.NDArray[np.int32] | None = None
-    _summaries: dict[str, metrics.FieldMetrics] = field(
-        default_factory=dict, init=False, repr=False
-    )
-
-    @property
-    def transform(self) -> npt.NDArray[np.float64]:
-        """The pose's matrix, with translation in millimetres."""
-        return self.pose.matrix
-
-    def nodal_field(self, region: metrics.Region = DEFAULT_REGION) -> npt.NDArray[np.float32]:
-        """The recovered field at the mesh nodes, on ``region``'s side of any boundary.
-
-        Returns ``(n_nodes, 3)`` with NaN at every node ``region`` does not reach, which is the
-        form an interpolation onto a cortical surface consumes.
-
-        For the tissue-restricted modes the recovered field lives on (node, tissue) slots
-        because ``E`` really is two-valued at a conductivity jump, and this picks ``region``'s
-        value. ``region="all"`` is rejected for those: a boundary node has no single value to
-        report, and silently choosing one of the two would be a quiet wrong answer.
-        """
-        if self.E_slots is None or self.slot_node is None or self.n_nodes is None:
-            raise ValueError(
-                "nodal_field needs the recovered nodal field, which this result did not "
-                "retain. Re-run with nodal=True."
-            )
-        if self.slot_tag is not None and region == "all":
-            raise ValueError(
-                f"nodal_field(region='all') is ambiguous for recovery={self.recovery!r}: its "
-                "field is two-valued at a tissue boundary, so a node there has one value per "
-                "tissue. Name a tissue label instead."
-            )
-        keep: npt.NDArray[np.bool_] | slice
-        if self.slot_tag is not None:
-            keep = self.slot_tag == metrics.region_tag(region)
-        elif region == "all":
-            keep = slice(None)
-        else:
-            if self.tet_nodes is None or self.tet_tags is None:
-                raise ValueError(
-                    "nodal_field for a specific region needs the mesh connectivity, which this "
-                    "result did not retain. Re-run with nodal=True."
-                )
-            touched = np.zeros(self.n_nodes, dtype=bool)
-            touched[self.tet_nodes[metrics.region_mask(self.tet_tags, region)]] = True
-            keep = touched[self.slot_node]
-        out = np.full((self.n_nodes, 3), np.nan, dtype=np.float32)
-        out[self.slot_node[keep]] = self.E_slots[keep]
-        return out
-
-    def _require_magnitude(self, what: str) -> npt.NDArray[np.float32]:
-        if self.magnE is None:
-            raise ValueError(
-                f"{what} needs the per-element |E|, which this result did not retain. "
-                "Re-run with magnitude=True."
-            )
-        return self.magnE
-
-    def peak_magnE(self, region: metrics.Region = DEFAULT_REGION) -> float:
-        return self.summary_for(region)["peak_magnE"]
-
-    def peak_location_mm(
-        self, region: metrics.Region = DEFAULT_REGION
-    ) -> npt.NDArray[np.float64]:
-        return self.summary_for(region)["peak_location_mm"]
-
-    def center_of_gravity_mm(
-        self, region: metrics.Region = DEFAULT_REGION
-    ) -> npt.NDArray[np.float64]:
-        return self.summary_for(region)["center_of_gravity_mm"]
-
-    def focality(self, frac: float = 0.5, region: metrics.Region = DEFAULT_REGION) -> float:
-        """Volume with ``|E| >= frac *`` the 99.9th percentile of |E| in the region.
-
-        The anchor is a high percentile rather than :meth:`peak_magnE` so that one outlier
-        element cannot move the threshold; see :func:`cunibs.metrics.focality`.
-
-        ``summary`` already carries the default fractions; any other one needs ``magnE``,
-        so the run has to have passed ``magnitude=True``.
-        """
-        key = f"{frac:g}"
-        summary = self.summary_for(region)
-        if key in summary["focality_m3"]:
-            return summary["focality_m3"][key]
-        magnE = self._require_magnitude(f"focality at frac={key}")
-        assert self.vols is not None and self.tet_tags is not None
-        mask = metrics.region_mask(self.tet_tags, region)
-        return metrics.focality(magnE, self.vols, mask, frac)
-
-    def summary_for(self, region: metrics.Region) -> metrics.FieldMetrics:
-        """Metrics for a tissue region, cached.
-
-        ``summary``'s own region is free; any other needs ``magnE``, so the run has to have
-        passed ``magnitude=True``. A region the mesh does not hold raises ``ValueError``.
-        """
-        if self.summary is not None and region == self.summary["region"]:
-            return self.summary
-        if region not in self._summaries:
-            magnE = self._require_magnitude(f"metrics for region {region!r}")
-            assert self.vols is not None and self.barycenters_mm is not None
-            assert self.tet_tags is not None
-            self._summaries[region] = metrics.compute_metrics(
-                magnE, self.vols, self.barycenters_mm, self.tet_tags, region=region
-            )
-        return self._summaries[region]
-
-    def save(self, path: str | Path) -> None:
-        """Write the result to a self-contained HDF5 file.
-
-        Arrays the run did not retain are absent from the file and load back as ``None``.
-        """
-        with _files.create(path, _files.FIELD_RESULT, _FORMAT_VERSION) as h5f:
-            _files.write_arrays(h5f, {name: getattr(self, name) for name in _ARRAYS}, "gzip")
-            _files.write_attrs(h5f, {name: getattr(self, name) for name in _SCALARS})
-            write_placement(h5f, self.placement, self.pose)
-            _files.write_provenance(h5f, self.provenance)
-            if self.summary is not None:
-                _files.write_metrics(h5f.create_group("summary"), self.summary)
-            _files.write_columns(
-                h5f, "roi_means", {name: [mean] for name, mean in self.roi_means.items()}
-            )
-
-    @classmethod
-    def load(cls, path: str | Path) -> FieldResult:
-        """Read a saved result into NumPy arrays."""
-        with _files.read(path, _files.FIELD_RESULT, _FORMAT_VERSION) as h5f:
-            _files.check_same_length(h5f, path, _PER_ELEMENT)
-            placement, pose = read_placement(h5f)
-            return cls(
-                **{name: _files.read_array(h5f, name) for name in _ARRAYS},
-                placement=placement,
-                pose=pose,
-                coil_name=str(h5f.attrs["coil_name"]),
-                didt=float(h5f.attrs["didt"]),
-                recovery=cast("Recovery", str(h5f.attrs["recovery"])),
-                iterations=_files.read_attr(h5f, "iterations", int),
-                relative_residual=_files.read_attr(h5f, "relative_residual", float),
-                n_nodes=_files.read_attr(h5f, "n_nodes", int),
-                provenance=_files.read_provenance(h5f),
-                summary=_files.read_metrics(h5f["summary"]) if "summary" in h5f else None,
-                roi_means={
-                    name: float(mean[0])
-                    for name, mean in _files.read_columns(h5f, "roi_means").items()
-                },
-            )

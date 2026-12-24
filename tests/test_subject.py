@@ -305,7 +305,7 @@ def test_record_rois_matches_a_reduction_of_the_retained_field(
     with cp.cuda.using_allocator(scratch_pool().malloc):
         cp.full(1 << 24, cp.nan, dtype=cp.float32)
     lean = patch_subject.simulate(d70_coil, patch_placement, record_rois=rois)
-    assert lean.magnE is None and lean.E is None
+    assert lean.arrays == {}
     assert lean.roi_means == result.roi_means
 
 
@@ -424,17 +424,18 @@ def test_a_mesh_with_no_gray_matter_skips_the_summary(
     no_gray_matter, d70_coil, patch_placement
 ):
     with Subject(no_gray_matter) as subj:
-        assert subj.simulate(d70_coil, patch_placement, 1e6).summary is None
+        with pytest.raises(ValueError, match="holds no gray matter"):
+            _ = subj.simulate(d70_coil, patch_placement, 1e6).summary
         swept = list(subj.iter_simulate(d70_coil, [patch_placement] * 9, 1e6))
-        assert all(r.summary is None for r in swept)
+        assert all(r.summaries == {} for r in swept)
         for recovery in RECOVERY_MODES:
             kept = subj.simulate(
                 d70_coil, patch_placement, 1e6, recovery=recovery, magnitude=True
             )
-            assert kept.summary is None, recovery
+            assert kept.summaries == {}, recovery
             assert np.isfinite(kept.magnE).all(), recovery
             assert kept.peak_magnE("all") == float(kept.magnE.max())
-            with pytest.raises(ValueError, match="holds no elements"):
+            with pytest.raises(ValueError, match="holds no gray matter"):
                 kept.peak_magnE()
 
 
@@ -445,11 +446,11 @@ def test_a_mesh_with_no_gray_matter_still_reads_rois_and_saves(
     with Subject(no_gray_matter) as subj:
         roi = subj.roi(_white_matter_point(no_gray_matter), 4.0, "white_matter")
         result = subj.simulate(d70_coil, patch_placement, 1e6, record_rois={"a": roi})
-        assert result.summary is None
+        assert result.summaries == {}
         assert result.roi_means["a"] > 0.0
         result.save(tmp_path / "r.h5")
         loaded = FieldResult.load(tmp_path / "r.h5")
-        assert loaded.summary is None
+        assert loaded.summaries == {}
         assert loaded.roi_means["a"] == result.roi_means["a"]
 
 
@@ -464,18 +465,17 @@ def test_uq_on_a_mesh_with_no_gray_matter_skips_its_scalars(
             result = subj.simulate_conductivity_uq(
                 d70_coil, patch_placement, config, 1e6, moments=True, record_rois={"a": roi}
             )
-    assert result.mean_field is None
-    assert result.percentile_samples == {}
-    assert result.focality_samples is None and result.center_of_gravity_samples is None
+    assert result.summaries == {}
+    assert list(result.samples) == ["a"]
     assert np.isfinite(result.mean_magnE).all()
-    assert result.roi_samples["a"].shape == (24,)
-    assert set(result.sobol("a")) == set(result.perturbed_tags)
+    assert result.samples["a"].shape == (24,)
+    assert set(result.sobol("a")) == set(result.draws.tags)
     with pytest.raises(ValueError, match=r"records \['a'\]"):
         result.describe("p99.9")
     result.save(tmp_path / "u.h5")
     loaded = ConductivityUQResult.load(tmp_path / "u.h5")
-    assert loaded.mean_field is None
-    assert loaded.focality_samples is None
+    assert loaded.summaries == {}
+    assert list(loaded.samples) == ["a"]
     np.testing.assert_array_equal(loaded.mean_magnE, result.mean_magnE)
 
 
@@ -494,10 +494,8 @@ def test_uq_skips_a_named_tissue_the_mesh_does_not_hold(
     alone = subj.simulate_conductivity_uq(
         d70_coil, patch_placement, ConductivityUQConfig(gray, 4), 1e6
     )
-    assert skipped.perturbed_tags == (2,)
-    np.testing.assert_array_equal(
-        skipped.percentile_samples["p99.9"], alone.percentile_samples["p99.9"]
-    )
+    assert skipped.draws.tags == (2,)
+    np.testing.assert_array_equal(skipped.samples["p99.9"], alone.samples["p99.9"])
 
 
 def _label(tag):

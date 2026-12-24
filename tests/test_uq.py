@@ -87,8 +87,8 @@ def test_every_draw_solves_at_its_own_conductivities(
         recovery="raw",
         percentiles=(100,),
     )
-    assert r.perturbed_tags == perturbed
-    assert r.sigma_samples.shape == (11, len(perturbed))
+    assert r.draws.tags == perturbed
+    assert r.draws.sigma.shape == (11, len(perturbed))
 
     ctx = two_tissue_subject.context
     want = [
@@ -100,10 +100,10 @@ def test_every_draw_solves_at_its_own_conductivities(
             stiffness,
             TISSUE_CONDUCTIVITY | dict(zip(perturbed, sigma, strict=True)),
         )
-        for sigma in r.sigma_samples.tolist()
+        for sigma in r.draws.sigma.tolist()
     ]
     assert np.ptp(want) > 1e-3 * np.max(want), "the draws should move the peak"
-    np.testing.assert_allclose(r.percentile_samples["p100"], want, rtol=1e-4)
+    np.testing.assert_allclose(r.samples["p100"], want, rtol=1e-4)
 
 
 def test_run_conductivity_uq_rejects_a_precompute_for_other_tissues(
@@ -144,9 +144,8 @@ def test_per_draw_focality_uses_the_same_anchor_as_the_summary(
     draws = uq.ConductivityDraws({2: np.full(4, _nominal((2,))[0])})
     r = patch_subject.simulate_conductivity_uq(d70_coil, patch_placement, draws, moments=True)
 
-    assert r.mean_field is not None
     expected = r.mean_field["focality_m3"]["0.5"]
-    np.testing.assert_allclose(r.focality_samples, expected, rtol=1e-6)
+    np.testing.assert_allclose(r.samples["focality"], expected, rtol=1e-6)
 
 
 def test_uq_homogeneous_has_no_sensitivity(cube_subject, synthetic_coil, pose):
@@ -169,7 +168,7 @@ def test_uq_two_tissue_std_is_the_spread_of_the_draws(
         synthetic_coil, pose, _config(n), moments=True, record_rois={"e": roi}
     )
     (e,) = cp.asnumpy(roi.elem_idx)
-    samples = r.roi_samples["e"]
+    samples = r.samples["e"]
     assert samples.std() > 1e-3 * samples.mean(), "the conductivity ratio should move |E|"
     step = float(np.spacing(np.float32(samples.mean())))
     assert r.std_magnE[e] == pytest.approx(np.std(samples, ddof=1), abs=step)
@@ -237,12 +236,13 @@ def test_uq_of_a_zero_field_is_zero(cp, two_tissue_subject, recovery, synthetic_
         percentiles=(50, 99.9),
     )
     assert not r.mean_magnE.any()
-    assert not r.percentile_samples["p50"].any()
-    assert not r.percentile_samples["p99.9"].any()
+    assert not r.samples["p50"].any()
+    assert not r.samples["p99.9"].any()
     # Every element is at or above half of a zero anchor, so the focality is all of gray matter
     # and its field-weighted centroid has no weight.
-    np.testing.assert_allclose(r.focality_samples, r.mean_field["region_volume_m3"], rtol=1e-6)
-    assert np.isnan(r.center_of_gravity_samples).all()
+    volume = r.mean_field["region_volume_m3"]
+    np.testing.assert_allclose(r.samples["focality"], volume, rtol=1e-6)
+    assert np.isnan(r.samples["center_of_gravity"]).all()
 
 
 @pytest.mark.realmesh
@@ -272,16 +272,10 @@ def test_uq_per_draw_scalars_do_not_depend_on_retaining_the_moments(
     with cp.cuda.using_allocator(scratch_pool().malloc):
         cp.full(1 << 24, cp.nan, dtype=cp.float32)
     lean = run(False)
-    assert lean.mean_magnE is None
-    for name in ("focality_samples", "center_of_gravity_samples"):
-        np.testing.assert_array_equal(getattr(lean, name), getattr(full, name), err_msg=name)
-    np.testing.assert_array_equal(
-        lean.percentile_samples["p99.9"], full.percentile_samples["p99.9"]
-    )
-    for name in rois:
-        np.testing.assert_array_equal(
-            lean.roi_samples[name], full.roi_samples[name], err_msg=name
-        )
+    assert lean.arrays == {}
+    assert list(lean.samples) == ["p99.9", "focality", "center_of_gravity", *rois]
+    for name, values in lean.samples.items():
+        np.testing.assert_array_equal(values, full.samples[name], err_msg=name)
 
 
 def test_uq_streamed_sequence_results_are_host_backed(
@@ -316,19 +310,18 @@ def test_record_rois_per_draw_arrays(cp, two_tissue_subject, synthetic_coil, pos
         moments=True,
         record_rois=rois,
     )
-    assert set(r.roi_samples) == {"centre", "top"}
-    for arr in r.roi_samples.values():
-        assert arr.shape == (n,) and np.isfinite(arr).all() and (arr > 0).all()
-    assert r.percentile_samples["p99.9"].shape == (n,)
-    assert r.focality_samples.shape == (n,)
-    assert r.center_of_gravity_samples.shape == (n, 3)
-    assert np.isfinite(r.percentile_samples["p99.9"]).all()
+    for name in rois:
+        assert r.samples[name].shape == (n,) and (r.samples[name] > 0).all()
+    assert r.samples["p99.9"].shape == (n,)
+    assert r.samples["focality"].shape == (n,)
+    assert r.samples["center_of_gravity"].shape == (n, 3)
+    assert all(np.isfinite(values).all() for values in r.samples.values())
 
     # The ROI mean over draws must track the same ROI on the mean field, to Monte Carlo error.
     idx = cp.asnumpy(rois["centre"].elem_idx)
     w = cp.asnumpy(rois["centre"].weights)
-    on_mean_field = float(w @ cp.asnumpy(r.mean_magnE)[idx])
-    samples = r.roi_samples["centre"]
+    on_mean_field = float(w @ r.mean_magnE[idx])
+    samples = r.samples["centre"]
     assert abs(samples.mean() - on_mean_field) < 5 * samples.std() / np.sqrt(n) + 1e-12
 
 
@@ -336,9 +329,8 @@ def test_requested_percentiles_are_recorded_per_draw(two_tissue_subject, synthet
     r = two_tissue_subject.simulate_conductivity_uq(
         synthetic_coil, pose, _config(8, seed=4), percentiles=(98, 99.9, 50)
     )
-    assert r.roi_samples == {}
-    assert list(r.percentile_samples) == ["p98", "p99.9", "p50"]
-    assert (r.percentile_samples["p50"] <= r.percentile_samples["p98"]).all()
+    assert list(r.samples) == ["p98", "p99.9", "p50", "focality", "center_of_gravity"]
+    assert (r.samples["p50"] <= r.samples["p98"]).all()
 
 
 def test_sobol_identifies_the_varying_tissue(two_tissue_subject, synthetic_coil, pose):
@@ -367,40 +359,38 @@ def test_sobol_maps_are_each_elements_own_fit(cp, two_tissue_subject, synthetic_
     r = subj.simulate_conductivity_uq(
         synthetic_coil, pose, config, sobol_maps=True, record_rois=rois
     )
-    maps = r.sobol_maps
+    maps, firsts, totals = r.sobol_maps, r.sobol_first, r.sobol_total
     n_tet = int(subj.context.tet_tags.shape[0])
-    assert maps.tissues == r.perturbed_tags == (2, 3)
-    assert maps.first.shape == maps.total.shape == (2, n_tet)
-    assert isinstance(maps.first, np.ndarray) and maps.first.dtype == np.float32
-    assert r.mean_magnE is None and isinstance(r.tet_tags, np.ndarray)
+    assert tuple(maps) == r.draws.tags == (2, 3)
+    assert firsts.shape == totals.shape == (2, n_tet)
+    assert isinstance(firsts, np.ndarray) and firsts.dtype == np.float32
+    assert "mean_magnE" not in r.arrays and isinstance(r.tet_tags, np.ndarray)
 
-    expansion = map_expansion(config.prior, r.perturbed_tags, r.sigma_samples)
+    expansion = map_expansion(config.prior, r.draws.tags, r.draws.sigma)
     for name, roi in rois.items():
         (e,) = cp.asnumpy(roi.elem_idx)
-        power = (expansion.weights @ r.roi_samples[name])[1:] ** 2
+        power = (expansion.weights @ r.samples[name])[1:] ** 2
         first = expansion.first_order[1:].T @ power / power.sum()
         total = expansion.involved[1:].T @ power / power.sum()
-        np.testing.assert_allclose(maps.first[:, e], first, atol=1e-4)
-        np.testing.assert_allclose(maps.total[:, e], total, atol=1e-4)
+        np.testing.assert_allclose(firsts[:, e], first, atol=1e-4)
+        np.testing.assert_allclose(totals[:, e], total, atol=1e-4)
         assert maps.interactions[e] == pytest.approx(1.0 - first.sum(), abs=2e-4)
 
-    varies = maps.total.any(axis=0)
+    varies = totals.any(axis=0)
     assert varies.any()
-    assert np.isfinite(maps.first).all() and np.isfinite(maps.total).all()
-    assert (maps.first >= 0.0).all() and (maps.first <= maps.total).all()
-    np.testing.assert_allclose(
-        (maps.first.sum(axis=0) + maps.interactions)[varies], 1.0, atol=1e-5
-    )
+    assert np.isfinite(firsts).all() and np.isfinite(totals).all()
+    assert (firsts >= 0.0).all() and (firsts <= totals).all()
+    np.testing.assert_allclose((firsts.sum(axis=0) + maps.interactions)[varies], 1.0, atol=1e-5)
     assert not maps.interactions[~varies].any()
-    np.testing.assert_array_equal(maps["gray_matter"].first, maps.first[0])
-    np.testing.assert_array_equal(maps[3].total, maps.total[1])
+    np.testing.assert_array_equal(maps["gray_matter"].first, firsts[0])
+    np.testing.assert_array_equal(maps[3].total, totals[1])
     for missing in ("skull", 9):
         with pytest.raises(KeyError):
             maps[missing]
 
 
 def test_sobol_maps_cover_the_tissues_the_recovery_writes(
-    cp, two_tissue_subject, synthetic_coil, pose
+    two_tissue_subject, synthetic_coil, pose
 ):
     """A run that recovers one tissue maps that tissue as the full run does, and nothing else."""
     from cunibs.fem.recovery import ensure_recovery
@@ -419,13 +409,13 @@ def test_sobol_maps_cover_the_tissues_the_recovery_writes(
         recovery=ensure_recovery(ctx, "harmonic", {2}),
         tissues={2},
         sobol_maps=True,
-    ).sobol_maps
-    gray = cp.asnumpy(ctx.tet_tags) == 2
-    for name in ("first", "total"):
-        got = cp.asnumpy(getattr(part, name))
-        np.testing.assert_allclose(
-            got[:, gray], getattr(whole.sobol_maps, name)[:, gray], atol=1e-5
-        )
+    )
+    gray = whole.tet_tags == 2
+    for got, want in (
+        (part.sobol_first, whole.sobol_first),
+        (part.sobol_total, whole.sobol_total),
+    ):
+        np.testing.assert_allclose(got[:, gray], want[:, gray], atol=1e-5)
         assert not got[:, ~gray].any()
 
 
@@ -465,10 +455,8 @@ def test_uq_draws_do_not_depend_on_the_ensemble_size(
         )
 
     small, large = run(small_n), run(large_n)
-    np.testing.assert_array_equal(small.sigma_samples, large.sigma_samples[:small_n])
-    np.testing.assert_array_equal(
-        small.percentile_samples["p99.9"], large.percentile_samples["p99.9"][:small_n]
-    )
+    np.testing.assert_array_equal(small.draws.sigma, large.draws.sigma[:small_n])
+    np.testing.assert_array_equal(small.samples["p99.9"], large.samples["p99.9"][:small_n])
 
 
 def test_uq_reduced_basis_guess_tracks_the_solution(
@@ -627,7 +615,7 @@ def test_uq_retried_draws_solve_against_their_own_matrix(
     """
     subj = fresh_subject(two_tissue_cube_mesh)
     config = _config(11, seed=10)
-    want = subj.simulate_conductivity_uq(synthetic_coil, pose, config).percentile_samples
+    want = subj.simulate_conductivity_uq(synthetic_coil, pose, config).samples["p99.9"]
 
     pre = subj._conductivity_uq_precompute((2, 3))
     rebuilds = []
@@ -635,10 +623,10 @@ def test_uq_retried_draws_solve_against_their_own_matrix(
     monkeypatch.setattr(pre, "preconditioner_for", lambda s: rebuilds.append(s) or build(s))
     solver = subj.context.solver
     monkeypatch.setattr(solver, "pcg", _FirstBlockMisses(solver.pcg, solver.tolerance))
-    got = subj.simulate_conductivity_uq(synthetic_coil, pose, config).percentile_samples
+    got = subj.simulate_conductivity_uq(synthetic_coil, pose, config).samples["p99.9"]
 
     assert len(rebuilds) == 8
-    np.testing.assert_allclose(got["p99.9"], want["p99.9"], rtol=1e-4)
+    np.testing.assert_allclose(got, want, rtol=1e-4)
 
 
 def test_uq_draw_preconditioner_solves_its_own_sample(
@@ -679,33 +667,19 @@ def test_uq_result_save_load(tmp_path, two_tissue_subject, synthetic_coil, pose)
     from cunibs.uq import ConductivityUQResult
 
     r = two_tissue_subject.simulate_conductivity_uq(
-        synthetic_coil, pose, _config(16, seed=3), moments=True
+        synthetic_coil, pose, _config(32, seed=3), moments=True, sobol_maps=True
     )
     path = tmp_path / "uq.h5"
     r.save(path)
     loaded = ConductivityUQResult.load(path)
-    np.testing.assert_array_equal(loaded.mean_magnE, r.mean_magnE)
+    assert loaded.arrays.keys() == r.arrays.keys()
+    for name, values in r.arrays.items():
+        np.testing.assert_array_equal(loaded.arrays[name], values, err_msg=name)
     np.testing.assert_array_equal(loaded.cov_magnE, r.cov_magnE)
-    assert loaded.n_samples == r.n_samples
-    assert loaded.perturbed_tags == r.perturbed_tags
-    assert loaded.config == r.config
+    assert loaded.draws.config == r.draws.config
     assert loaded.recovery == r.recovery
-    assert loaded.provenance == {k: v for k, v in r.provenance.items() if v is not None}
-    assert loaded.sobol_maps is None
-
-
-def test_uq_result_saves_its_sobol_maps(tmp_path, two_tissue_subject, synthetic_coil, pose):
-    from cunibs.uq import ConductivityUQResult
-
-    r = two_tissue_subject.simulate_conductivity_uq(
-        synthetic_coil, pose, _config(32, seed=3), sobol_maps=True
-    )
-    path = tmp_path / "uq.h5"
-    r.save(path)
-    loaded = ConductivityUQResult.load(path).sobol_maps
-    assert loaded.tissues == r.sobol_maps.tissues
-    np.testing.assert_array_equal(loaded.first, r.sobol_maps.first)
-    np.testing.assert_array_equal(loaded.total, r.sobol_maps.total)
+    assert loaded.provenance == r.provenance
+    assert str(loaded.sobol("focality")) == str(r.sobol("focality"))
 
 
 def test_affine_block_solves_each_draw_against_its_own_matrix(
@@ -746,8 +720,8 @@ def _uq_arrays(result):
     return (
         result.mean_magnE.tobytes(),
         result.std_magnE.tobytes(),
-        result.percentile_samples["p99.9"].tobytes(),
-        result.focality_samples.tobytes(),
+        result.samples["p99.9"].tobytes(),
+        result.samples["focality"].tobytes(),
     )
 
 
@@ -778,14 +752,10 @@ def test_sobol_maps_do_not_depend_on_the_block_width(
     results = []
     for width in (8, 2):
         with block_width(width):
-            maps = (
-                fresh_subject(patch_mesh)
-                .simulate_conductivity_uq(
-                    d70_coil, patch_placement, config, 1e6, sobol_maps=True
-                )
-                .sobol_maps
+            r = fresh_subject(patch_mesh).simulate_conductivity_uq(
+                d70_coil, patch_placement, config, 1e6, sobol_maps=True
             )
-        results.append((maps.first.tobytes(), maps.total.tobytes()))
+        results.append((r.sobol_first.tobytes(), r.sobol_total.tobytes()))
     assert results[0] == results[1]
 
 
@@ -872,6 +842,6 @@ def test_uq_on_a_mesh_without_gray_matter_records_no_summary(
     )
     config = uq.ConductivityUQConfig(uq.Prior({3: uq.Uniform(*_RANGES[3])}), n_samples=8)
     result = fresh_subject(mesh).simulate_conductivity_uq(synthetic_coil, pose, config)
-    assert result.mean_field is None
-    assert result.percentile_samples == {}
-    assert result.sigma_samples.shape == (8, 1)
+    assert result.summaries == {}
+    assert result.samples == {}
+    assert result.draws.sigma.shape == (8, 1)

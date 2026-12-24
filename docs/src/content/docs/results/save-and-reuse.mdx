@@ -15,13 +15,13 @@ from cunibs import FieldResult
 result = FieldResult.load("ernie_c3.h5")
 print(result.peak_magnE())
 print(result.provenance)
-if result.magnE is not None:
+if "magnE" in result.arrays:
     print(f"Retained field values: {result.magnE.size}")
 ```
 
 A result file keeps the placement request and the coil pose solved, so a loaded result has the same `placement` and `pose`.
 
-Call `ConductivityUQResult.load("ernie_c3_conductivity.h5")` to reopen an uncertainty result. That file includes the per-draw values the run recorded and the `config` that drew the conductivities. Use `moments=True` in the simulation to include per-tetrahedron mean, standard deviation, and CoV arrays in the saved result.
+Call `ConductivityUQResult.load("ernie_c3_conductivity.h5")` to reopen an uncertainty result. That file includes the per-draw values the run recorded, the conductivities, and the config that drew them. Use `moments=True` in the simulation to include the per-tetrahedron mean and standard deviation.
 
 Every cuNIBS HDF5 file names what it holds: a mesh, a coil, a field result or a conductivity UQ result. A loader given a file of another kind, or one written in a layout this version does not read, says so. Keep the original mesh and coil files with the study data. For example, the metadata may identify a mesh by a hash, but the saved result only contains mesh arrays needed by the outputs you retained.
 

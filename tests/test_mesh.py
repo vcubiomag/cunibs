@@ -726,9 +726,8 @@ def test_a_mesh_given_in_other_widths_solves_like_the_same_mesh(
     assert narrow.nodes_mm.dtype == np.float64 and narrow.tet_nodes.dtype == np.int32
     pose = cube_pose([50.0, 50.0, 100.0], [50.0, 100.0, 100.0])
     with Subject(narrow) as a, Subject(cube_mesh) as b:
-        np.testing.assert_array_equal(
-            a.simulate(synthetic_coil, pose).magnE, b.simulate(synthetic_coil, pose).magnE
-        )
+        got, want = (s.simulate(synthetic_coil, pose, magnitude=True) for s in (a, b))
+        np.testing.assert_array_equal(got.magnE, want.magnE)
 
 
 @pytest.mark.parametrize("shift", [0.5, 2.0**32])

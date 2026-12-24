@@ -208,10 +208,10 @@ def _subject(sid: str, path, coil) -> list[dict]:
                 )
             if not nodal:
                 e = r.E.astype(np.float64)
-            elif r.slot_tag is None:
-                e = r.E_slots.astype(np.float64)[g["slot_key"] // _TAGS]
             else:
                 e = r.E_slots.astype(np.float64)
+                if "slot_tag" not in r.arrays:
+                    e = e[g["slot_key"] // _TAGS]
             case[mode] = _score(g, e, mode, strata=mode in STRATIFIED)
     subject.free()
     return cases

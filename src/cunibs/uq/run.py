@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
 
 import cupy as cp
 import numpy as np
@@ -24,7 +25,7 @@ from cunibs.solver import (
     reconstruct,
     rhs_assemble_parts,
 )
-from cunibs.uq.result import ConductivityUQResult, SobolMaps, check_output_names
+from cunibs.uq.result import ConductivityUQResult, check_output_names
 from cunibs.uq.sobol import map_expansion
 
 if TYPE_CHECKING:
@@ -350,9 +351,10 @@ def run_conductivity_uq(
     percentiles: Sequence[float] = metrics.DEFAULT_PERCENTILES,
     recovery: RecoveryOperator | None = None,
     tissues: Collection[int] | None = None,
-    region: metrics.RegionSlice | None = None,
     width: int = MAX_BLOCK,
+    moments: bool = False,
     sobol_maps: bool = False,
+    provenance: Mapping[str, Any] = MappingProxyType({}),
 ) -> ConductivityUQResult:
     """Solve one placement at every conductivity vector of ``draws``; return |E| statistics.
 
@@ -381,17 +383,14 @@ def run_conductivity_uq(
     ``tissues`` limits it to those tissues' elements, which leaves the moment arrays defined only
     there, and zero elsewhere.
 
-    ``region`` is the gray-matter slice the per-draw scalars and ``mean_field`` are taken over,
-    built here when not given. On a mesh with no gray matter they are skipped.
-
     ``width`` is how many draws solve at once, a power of two up to ``MAX_BLOCK``. It sets the
     device memory a block takes and changes no result.
 
-    ``sobol_maps`` also fits a polynomial chaos expansion to ``|E|`` in every element the moments
-    cover and returns each tissue's first-order and total Sobol index there
-    (:class:`~cunibs.uq.SobolMaps`). It needs draws from a configuration, whose prior the
-    expansion is orthonormal to, and holds one float per element for every term and for each
-    of ``MAP_BLOCKS`` blocks of draws on the device.
+    ``moments`` keeps the per-element mean and standard deviation of ``|E|``. ``sobol_maps`` keeps
+    each tissue's first-order and total Sobol index in every element (:class:`~cunibs.uq.SobolMaps`)
+    from a polynomial chaos expansion fitted there. It needs draws from a configuration, whose
+    prior the expansion is orthonormal to, and holds one float per element for every term and for
+    each of ``MAP_BLOCKS`` blocks of draws on the device.
     """
     check_operator(ctx, recovery, False, "run_conductivity_uq")
     if draws.tags != tuple(pre.perturbed_tags):
@@ -496,9 +495,7 @@ def run_conductivity_uq(
     # and the per-draw scalars describing the same field.
     magn_stat = magns if rec is None else rec.magnE
 
-    gm = region or metrics.region_slice(
-        ctx.vols, ctx.tet_barycenters_mm, ctx.tet_tags, "gray_matter"
-    )
+    gm = ctx.gray_matter
     qs, anchor = metrics.probe_quantiles(percentiles)
     n_pct = len(percentiles)
     # The moments cover the elements the recovery writes, which the statistics must be among.
@@ -637,16 +634,17 @@ def run_conductivity_uq(
             roi_s[drawn] = roi_out[: len(block)]
 
     del b_blk, x0_blk, x_blk, e_bufs, magns, rec, magn_stat
-    std = cp.sqrt(squares / max(n_draws - 1, 1))
-    floor = 1e-12 * float(mean.max()) if n_mom else 0.0
-    cov = cp.where(mean > floor, std / mean, cp.float32(0.0))
+    maps = {"mean_magnE": mean}
+    if moments:
+        maps["std_magnE"] = cp.sqrt(squares / max(n_draws - 1, 1))
     if mom_idx is not None:
         # Elements outside the recovered tissues hold zero, as their fields did.
-        full = [cp.zeros(n_tet, dtype=cp.float32) for _ in range(3)]
-        for dst, src in zip(full, (mean, std, cov), strict=True):
-            dst[mom_idx] = src
-        mean, std, cov = full
-    maps = None
+        for name, values in maps.items():
+            maps[name] = cp.zeros(n_tet, dtype=cp.float32)
+            maps[name][mom_idx] = values
+    summaries = {} if gm.empty else {gm.region: gm.summarize([maps["mean_magnE"]])[0]}
+    if not moments:
+        del maps["mean_magnE"]
     if expansion is not None and stage is not None:
         del stage
         involved, first_order = expansion.involved[1:], expansion.first_order[1:]
@@ -666,33 +664,25 @@ def run_conductivity_uq(
             size=n_mom,
         )
         del map_coef
-        maps = SobolMaps(tuple(pre.perturbed_tags), first, total)
+        maps |= {"sobol_first": first, "sobol_total": total}
 
-    pct_host = cp.asnumpy(pct_s)
+    samples = {}
+    if not gm.empty:
+        columns = cp.asnumpy(pct_s.T)
+        samples = {f"p{p:g}": column for p, column in zip(percentiles, columns, strict=True)}
+        samples["focality"] = cp.asnumpy(foc_s)
+        samples["center_of_gravity"] = cp.asnumpy(cog_s)
+    samples |= dict(zip(roi_names, cp.asnumpy(roi_s.T), strict=True))
+    kept = {name: cp.asnumpy(values) for name, values in maps.items()}
     return ConductivityUQResult(
-        mean_magnE=mean,
-        std_magnE=std,
-        cov_magnE=cov,
-        mean_field=None if gm.empty else gm.summarize([mean])[0],
-        n_samples=n_draws,
-        perturbed_tags=tuple(pre.perturbed_tags),
-        sigma_samples=sigmas,
-        config=draws.config,
-        vols=ctx.vols,
-        tet_tags=ctx.tet_tags,
-        barycenters_mm=ctx.tet_barycenters_mm,
         placement=placement,
         pose=pose,
         coil_name=coil.name,
         didt=didt,
         recovery=recovery.mode if recovery is not None else "raw",
-        percentile_samples=(
-            {}
-            if gm.empty
-            else {f"p{p:g}": pct_host[:, j].copy() for j, p in enumerate(percentiles)}
-        ),
-        focality_samples=None if gm.empty else cp.asnumpy(foc_s),
-        center_of_gravity_samples=None if gm.empty else cp.asnumpy(cog_s),
-        roi_samples={name: cp.asnumpy(roi_s[:, j]) for j, name in enumerate(roi_names)},
-        sobol_maps=maps,
+        summaries=summaries,
+        arrays={**ctx.host_elements, **kept} if kept else {},
+        provenance=dict(provenance),
+        draws=draws,
+        samples=samples,
     )

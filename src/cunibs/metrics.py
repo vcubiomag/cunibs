@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 type Region = TissueLabel | Literal["all"]
 
-_LABEL_TO_TAG: dict[str, int] = {label: tag for tag, label in VOLUME_KEY_TO_LABEL.items()}
+LABEL_TO_TAG: dict[str, int] = {label: tag for tag, label in VOLUME_KEY_TO_LABEL.items()}
 
 _PEAK, _PEAK_LOCATION, _CENTER_OF_GRAVITY, _MEAN, _STD, _QUANTILES = SUMMARY_LAYOUT
 
@@ -105,10 +105,10 @@ def roi_means(
 
 def region_tag(region: Region) -> int:
     """The volume tag a tissue label names. ``"all"`` names no single tag, so it raises."""
-    tag = _LABEL_TO_TAG.get(region)
+    tag = LABEL_TO_TAG.get(region)
     if tag is None:
         raise ValueError(
-            f"Unknown region {region!r}; use a tissue label: {sorted(_LABEL_TO_TAG)}."
+            f"Unknown region {region!r}; use a tissue label: {sorted(LABEL_TO_TAG)}."
         )
     return tag
 

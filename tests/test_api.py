@@ -8,34 +8,43 @@ import numpy as np
 import pytest
 
 import cunibs
-from cunibs import CoilPose, Placement, metrics
+from cunibs import CoilPose, FieldResult, Placement, metrics
 from cunibs.adm import Target
-from cunibs.simulation import FieldResult
 
 
-def _field_result(**overrides) -> FieldResult:
+def _field_result(*kept: str) -> FieldResult:
+    """A result holding |E| and the arrays named in ``kept``."""
     rng = np.random.default_rng(0)
     m, n = 12, 8
     magnE = rng.random(m) + 0.1
     vols = rng.random(m) + 0.1
     tet_tags = np.array([2] * 8 + [3] * 4, dtype=np.int32)
     barycenters_mm = rng.standard_normal((m, 3))
-    kwargs = {
-        "summary": metrics.compute_metrics(
-            magnE, vols, barycenters_mm, tet_tags, region="gray_matter"
-        ),
+    arrays = {
         "magnE": magnE,
-        "E": rng.standard_normal((m, 3)),
-        "v": rng.standard_normal(n),
-        "placement": Placement("C3", 45.0),
-        "pose": CoilPose(np.eye(4)),
-        "coil_name": "synthetic",
-        "didt": 1e6,
         "vols": vols,
         "tet_tags": tet_tags,
         "barycenters_mm": barycenters_mm,
+        "E": rng.standard_normal((m, 3)),
+        "v": rng.standard_normal(n),
     }
-    return FieldResult(**{**kwargs, **overrides})
+    return FieldResult(
+        placement=Placement("C3", 45.0),
+        pose=CoilPose(np.eye(4)),
+        coil_name="synthetic",
+        didt=1e6,
+        recovery="harmonic",
+        summaries={
+            "gray_matter": metrics.compute_metrics(magnE, vols, barycenters_mm, tet_tags)
+        },
+        arrays={name: arrays[name] for name in kept},
+        iterations=10,
+        relative_residual=1e-6,
+        n_nodes=n,
+    )
+
+
+_WITH_MAGNITUDE = ("magnE", "vols", "tet_tags", "barycenters_mm")
 
 
 def test_all_exports_importable():
@@ -173,7 +182,7 @@ def test_coil_poses_compare_and_hash_by_matrix():
 
 def test_precomputed_summary_answers_the_default_region_without_arrays():
     """The device-side summary is what makes a bare result useful; no magnE needed."""
-    r = _field_result(magnE=None, E=None, v=None, vols=None, tet_tags=None, barycenters_mm=None)
+    r = _field_result()
     assert r.peak_magnE() == r.summary["peak_magnE"]
     assert r.focality(0.5) == r.summary["focality_m3"]["0.5"]
     np.testing.assert_array_equal(r.peak_location_mm(), r.summary["peak_location_mm"])
@@ -182,30 +191,29 @@ def test_precomputed_summary_answers_the_default_region_without_arrays():
 
 @pytest.mark.parametrize("region", ["csf", "all"])  # the tissues _field_result() contains
 def test_non_default_region_needs_the_magnitude(region):
-    bare = _field_result(magnE=None, vols=None, tet_tags=None, barycenters_mm=None)
-    with pytest.raises(ValueError, match="magnitude=True"):
-        bare.peak_magnE(region)
+    with pytest.raises(AttributeError, match="magnitude=True"):
+        _field_result().peak_magnE(region)
     # With magnE retained the same call is computed on demand.
-    full = _field_result()
+    full = _field_result(*_WITH_MAGNITUDE)
     mask = metrics.region_mask(full.tet_tags, region)
     assert full.peak_magnE(region) == full.magnE[mask].max()
 
 
 def test_non_default_focality_fraction_needs_the_magnitude():
-    bare = _field_result(magnE=None, vols=None, tet_tags=None, barycenters_mm=None)
+    bare = _field_result()
     assert bare.focality(0.5) == bare.summary["focality_m3"]["0.5"]  # precomputed
-    with pytest.raises(ValueError, match="magnitude=True"):
+    with pytest.raises(AttributeError, match="magnitude=True"):
         bare.focality(0.3)
 
 
 def test_summary_for_is_cached_per_region():
-    r = _field_result()
+    r = _field_result(*_WITH_MAGNITUDE)
     assert r.summary_for("gray_matter") is r.summary  # the precomputed one, not recomputed
     assert r.summary_for("csf") is r.summary_for("csf")
 
 
 def test_field_result_unknown_region_raises():
-    r = _field_result()
+    r = _field_result(*_WITH_MAGNITUDE)
     with pytest.raises(ValueError, match="Unknown region"):
         r.peak_magnE("bone")  # ty:ignore[invalid-argument-type]
 

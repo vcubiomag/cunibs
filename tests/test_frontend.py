@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from cunibs import Placement, metrics
-from cunibs.simulation import FieldResult
+from cunibs.results import FieldResult
 
 pytestmark = pytest.mark.gpu
 
@@ -79,7 +79,7 @@ def test_iter_simulate_survives_early_break(cube_subject, synthetic_coil, block_
 
 def test_optional_arrays_are_opt_in(cube_subject, synthetic_coil):
     res = cube_subject.simulate(synthetic_coil, _placements()[0], magnitude=True)
-    assert res.E is None and res.v is None
+    assert set(res.arrays) == {"magnE", "vols", "tet_tags", "barycenters_mm"}
     assert res.peak_magnE() > 0
     assert res.focality(0.5) > 0
 
@@ -100,7 +100,7 @@ def test_summary_and_field_paths_agree(two_tissue_subject, synthetic_coil):
     fields = list(two_tissue_subject.iter_simulate(synthetic_coil, sites, magnitude=True))
     assert len(summaries) == len(fields) == len(sites)
     for s, f in zip(summaries, fields, strict=True):
-        assert s.magnE is None
+        assert s.arrays == {}
         assert s.peak_magnE() == f.peak_magnE()
         assert s.summary["focality_m3"] == f.summary["focality_m3"]
         assert s.summary["distribution"] == f.summary["distribution"]

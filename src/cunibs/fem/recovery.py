@@ -51,12 +51,13 @@ outside the head. It would not carry to a problem with interior current sources.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cached_property, partial
 from typing import TYPE_CHECKING, Literal, NamedTuple, get_args
 
 import cupy as cp
 import numpy as np
 
+from cunibs._common import shared_on_host
 from cunibs._memory import build_arena
 from cunibs.fem.assembly import build_rows, incident_node_csr
 from cunibs.solver import (
@@ -70,6 +71,8 @@ from cunibs.solver import (
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
+
+    import numpy.typing as npt
 
     from cunibs.fem.context import SolverContext
 
@@ -266,6 +269,12 @@ class RecoveryOperator:
     @property
     def n_undetermined(self) -> int:
         return int((self.status == 3).sum())
+
+    @cached_property
+    def host_slots(self) -> dict[str, npt.NDArray[np.int32]]:
+        """The slot maps, as the arrays that every result keeping a nodal field shares."""
+        maps = {"slot_node": self.slot_node, "slot_tag": self.slot_tag}
+        return {name: shared_on_host(a) for name, a in maps.items() if a is not None}
 
     def restricted_to(self, tissues: Collection[int]) -> tuple[cp.ndarray, cp.ndarray]:
         """The slots and elements of ``tissues``, for an apply that needs only those."""

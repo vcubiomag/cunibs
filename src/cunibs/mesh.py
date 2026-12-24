@@ -233,7 +233,7 @@ class HeadMesh:
             stored = {name: _as_dtype(name, a, _H5_DTYPES[name]) for name, a in arrays.items()}
             caps = _eeg_caps(eeg_positions)
             with _files.create(path, _files.MESH, _H5_FORMAT_VERSION) as h5f:
-                _files.write_arrays(h5f, stored)
+                _files.write_tree(h5f, stored, compressed=False)
                 for cap, text in caps.items():
                     h5f[f"{_EEG_POSITIONS_GROUP}/{cap}"] = text
         else:

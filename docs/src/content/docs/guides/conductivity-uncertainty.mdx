@@ -43,10 +43,10 @@ Add the following after the subject block to describe the ROI mean across draws 
 ```python
 import matplotlib.pyplot as plt
 
-print(result.config)
+print(result.draws.config)
 print(result.describe("cortex"))
 
-samples = result.roi_samples["cortex"]
+samples = result.samples["cortex"]
 fig, ax = plt.subplots(layout="constrained")
 ax.hist(samples, bins="auto")
 ax.set(xlabel="Mean cortical field magnitude (V/m)", ylabel="Conductivity draws")
@@ -63,7 +63,7 @@ cortex over 500 draws: mean 1.244 V/m (s.e. 0.0014), SD 0.03056 V/m (s.e. 0.001)
   Spread of the ROI mean over 500 conductivity draws for Ernie at C3, with the median and the central 95% of draws marked.
 </StudyFigure>
 
-`describe` reports the mean, standard deviation, coefficient of variation, median and central 95% of the draws. The standard errors (`s.e.`) are the Monte Carlo errors of the mean and standard deviation: how much they would move with another `seed`. A larger `n_samples` makes them smaller. The interval describes the spread under the chosen conductivity model. `print(result.config)` gives the distributions, sample count and seed.
+`describe` reports the mean, standard deviation, coefficient of variation, median and central 95% of the draws. The standard errors (`s.e.`) are the Monte Carlo errors of the mean and standard deviation: how much they would move with another `seed`. A larger `n_samples` makes them smaller. The interval describes the spread under the chosen conductivity model. `print(result.draws.config)` gives the distributions, sample count and seed.
 
 ## Change the distributions
 
@@ -110,7 +110,7 @@ An ROI's indices describe one number. To see which tissue drives the field's var
     maps.interactions
 ```
 
-`gray.first` and `gray.total` hold one index per tetrahedron in subject mesh order: the share of that element's variance of field magnitude that gray-matter conductivity explains on its own, and with its interactions. `maps.first` and `maps.total` stack every varying tissue, with rows in `maps.tissues` order.
+`gray.first` and `gray.total` hold one index per tetrahedron in subject mesh order: the share of that element's variance of field magnitude that gray-matter conductivity explains on its own, and with its interactions.
 
 - The run fits the expansion while it solves, so the maps need no extra solves. They add 10 to 20% to the run time, most of it for recovering the field in every tissue and copying the maps to the host.
 - Every element uses the same expansion: degree 3 in each tissue, plus the products of pairs of tissues. With six tissues it has 34 terms and needs at least 102 draws.
@@ -121,10 +121,10 @@ An ROI's indices describe one number. To see which tissue drives the field's var
 
 | Question | Output |
 | --- | --- |
-| How does the strongest field vary between draws? | `percentile_samples["p99.9"]`, the 99.9th percentile of gray-matter field magnitude per draw. Request others with `percentiles=`. |
-| How does the stimulated volume vary? | `focality_samples`, the gray-matter volume at or above half the 99.9th percentile per draw. |
+| How does the strongest field vary between draws? | `samples["p99.9"]`, the 99.9th percentile of gray-matter field magnitude per draw. Request others with `percentiles=`. |
+| How does the stimulated volume vary? | `samples["focality"]`, the gray-matter volume at or above half the 99.9th percentile per draw. |
 | How far does the stimulated spot move? | `describe("center_of_gravity")`, each draw's distance from the mean centre of gravity of that volume. |
-| How does the field vary in my ROI? | `roi_samples[name]`, one volume-weighted ROI mean per draw. |
+| How does the field vary in my ROI? | `samples[name]`, one volume-weighted ROI mean per draw. |
 | Where is the field most variable relative to its mean? | Retain `moments=True` and examine `cov_magnE`. |
 | Which tissue drives the variability at each point? | Request `sobol_maps=True` and examine `sobol_maps`. |
 | What does the average field look like? | `mean_field`, the gray-matter metrics of the mean field magnitude map. |

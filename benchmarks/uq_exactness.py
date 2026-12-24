@@ -17,13 +17,11 @@ N_DRAWS = 500
 REFERENCE_TOLERANCE = 1e-9
 
 
-def _paired(fast: np.ndarray, ref: np.ndarray) -> dict:
-    return {"max": float((np.abs(fast - ref) / np.abs(ref).max()).max())}
+def _paired(fast: np.ndarray, ref: np.ndarray) -> float:
+    return float(np.abs(fast - ref).max() / np.abs(ref).max())
 
 
 def run(ctx: _run.Context) -> dict:
-    import cupy as cp
-
     from cunibs import Coil
     from cunibs.adm import resolve_target
     from cunibs.fem import ensure_recovery
@@ -42,28 +40,27 @@ def run(ctx: _run.Context) -> dict:
     draws = ConductivityUQConfig(n_samples=n).draw(np.unique(subject.mesh.tet_tags).tolist())
     pre = build_conductivity_uq_precompute(subject.context, draws.tags)
 
-    def ensemble(precompute):
-        r = run_conductivity_uq(
-            subject.context, precompute, coil, placement, draws,
-            didt=_data.DIDT, record_rois={"roi": roi}, recovery=operator,
+    def ensemble():
+        return run_conductivity_uq(
+            subject.context, pre, coil, placement, draws, didt=_data.DIDT,
+            record_rois={"roi": roi}, recovery=operator, moments=True,
         )  # fmt: skip
-        peak = r.percentile_samples["p99.9"]
-        return peak, r.roi_samples["roi"], r.center_of_gravity_samples, r.mean_magnE
 
     solver = subject.context.solver
     production = solver.tolerance
-    peak, roi_mean, cog, mean = ensemble(pre)
+    fast = ensemble()
     # Draws stop by the rule of the solver they run on, so the reference is set there.
     solver.tolerance = REFERENCE_TOLERANCE
-    peak_t, roi_mean_t, cog_t, mean_t = ensemble(pre)
+    ref = ensemble()
+    cog_shift = fast.samples["center_of_gravity"] - ref.samples["center_of_gravity"]
 
     return {
         "subject": sid,
         "target": "C3",
         "n_draws": n,
         "tolerance": {"production": production, "reference": REFERENCE_TOLERANCE},
-        "peak": _paired(peak, peak_t),
-        "roi_mean": _paired(roi_mean, roi_mean_t),
-        "mean_field_max": float(cp.abs(mean - mean_t).max() / cp.abs(mean_t).max()),
-        "cog_max_shift_mm": float(np.linalg.norm(cog - cog_t, axis=1).max()),
+        "peak": {"max": _paired(fast.samples["p99.9"], ref.samples["p99.9"])},
+        "roi_mean": {"max": _paired(fast.samples["roi"], ref.samples["roi"])},
+        "mean_field_max": _paired(fast.mean_magnE, ref.mean_magnE),
+        "cog_max_shift_mm": float(np.linalg.norm(cog_shift, axis=1).max()),
     }

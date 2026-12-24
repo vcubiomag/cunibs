@@ -185,7 +185,7 @@ def test_patch_field_result_roundtrip(tmp_path, patch_subject, patch_placement, 
 
     Random-looking floats compress by about 13% here, and the raw arrays are 2 MB.
     """
-    from cunibs.simulation import FieldResult
+    from cunibs import FieldResult
 
     r = patch_subject.simulate(
         d70_coil, patch_placement, 1e6, magnitude=True, vectors=True, potential=True
@@ -216,10 +216,9 @@ def test_patch_uq_multi_tissue(patch_subject, patch_placement, d70_coil):
         1e6,
         moments=True,
     )
-    cov = np.asarray(r.cov_magnE)
-    assert np.isfinite(cov).all()
-    assert cov.max() > 1e-3
-    assert r.sigma_samples.shape == (64, 3)
+    assert np.isfinite(r.cov_magnE).all()
+    assert r.cov_magnE.max() > 1e-3
+    assert r.draws.sigma.shape == (64, 3)
 
 
 @pytest.mark.reference

@@ -208,7 +208,7 @@ def test_nodal_field_rejects_all_for_two_valued_modes(patch_subject, d70_coil, p
     result = patch_subject.simulate(
         d70_coil, patch_placement, 1e6, magnitude=True, nodal=True, recovery="harmonic"
     )
-    with pytest.raises(ValueError, match="two-valued"):
+    with pytest.raises(ValueError, match="one value per tissue"):
         result.nodal_field("all")
     # The default region is gray matter, so the common call needs no argument.
     np.testing.assert_array_equal(result.nodal_field(), result.nodal_field("gray_matter"))
@@ -265,9 +265,9 @@ def test_uq_moments_and_per_draw_arrays_describe_the_recovered_field(
     # The moment field and the per-draw peaks are separate reductions over the same array, so
     # if only one had been switched they would disagree about which field they describe.
     assert spr.mean_field["peak_magnE"] < raw.mean_field["peak_magnE"]
-    assert spr.percentile_samples["p100"].max() < raw.percentile_samples["p100"].max()
+    assert spr.samples["p100"].max() < raw.samples["p100"].max()
     np.testing.assert_allclose(
-        spr.mean_field["peak_magnE"], spr.percentile_samples["p100"].mean(), rtol=0.15
+        spr.mean_field["peak_magnE"], spr.samples["p100"].mean(), rtol=0.15
     )
 
 

@@ -45,7 +45,7 @@ def run(ctx: _run.Context) -> dict:
     elem = gm_tets[bounding_tet(tris, mesh.tet_nodes[gm_tets])]
     used, local = np.unique(tris, return_inverse=True)
 
-    cog = np.asarray(uq.center_of_gravity_samples, dtype=np.float64)
+    cog = uq.samples["center_of_gravity"]
     mean_cog = cog.mean(axis=0)
     dist = np.linalg.norm(cog - mean_cog, axis=1)
     frame = np.asarray(rest)
@@ -54,8 +54,8 @@ def run(ctx: _run.Context) -> dict:
         ctx.artifact("uq_maps.npz"),
         nodes_mm=nodes[used],
         tris=local.reshape(-1, 3).astype(np.int32),
-        mean=np.asarray(uq.mean_magnE)[elem].astype(np.float32),
-        std=np.asarray(uq.std_magnE)[elem].astype(np.float32),
+        mean=uq.mean_magnE[elem],
+        std=uq.std_magnE[elem],
         cog_mm=cog,
         mean_cog_mm=mean_cog,
         roi_center_mm=center,

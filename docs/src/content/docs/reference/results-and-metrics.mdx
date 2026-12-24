@@ -5,17 +5,19 @@ description: FieldResult attributes, retention flags, and reusable volume-weight
 
 ## `FieldResult`
 
-The high-level forward methods return CPU NumPy arrays. Full-volume attributes are `None` unless you request their retention. Here, `N` is the number of mesh nodes and `M` is the number of tetrahedra.
+The high-level forward methods return CPU NumPy arrays. A result holds full-volume arrays only if you asked the run to keep them. Reading one it did not keep raises an `AttributeError` that names the argument to pass. Here, `N` is the number of mesh nodes and `M` is the number of tetrahedra.
 
 | Attribute | Shape or type | Meaning |
 | --- | --- | --- |
-| `summary` | `FieldMetrics` or `None` | Default gray matter metrics. Empty when the mesh has no gray matter. |
+| `summary` | `FieldMetrics` | Gray matter metrics. Raises `ValueError` on a mesh without gray matter. |
+| `summaries` | Dictionary | The metrics of every region summarized so far, by region. |
+| `arrays` | Dictionary | The arrays the run kept, by name. |
 | `magnE` | `(M,)` | Field magnitude in V/m, with `magnitude=True`. |
 | `E` | `(M, 3)` | Field vectors in V/m, with `vectors=True`. |
 | `v` | `(N,)` | Electric potential in V, defined up to a constant, with `potential=True`. |
 | `vols`, `tet_tags`, `barycenters_mm` | `(M,)`, `(M,)`, `(M, 3)` | Element volumes in m³, tissue tags, and centres in mm. Retained with `magnitude=True` or `nodal=True`. |
-| `E_slots`, `slot_node`, `slot_tag` | Slot arrays | Recovered field and node indices, plus tissue tags for tissue-specific recovery. Present with `nodal=True`, with `slot_tag=None` for global recovery. Usually read through `nodal_field`. |
-| `n_nodes`, `tet_nodes` | Node count and connectivity | With `nodal=True`, the result records the node count. It also keeps connectivity when the recovery uses global node slots. |
+| `E_slots`, `slot_node`, `slot_tag` | Slot arrays | Recovered field and node indices, plus tissue tags for tissue-specific recovery. Retained with `nodal=True`. Global recovery has no `slot_tag`. Usually read through `nodal_field`. |
+| `n_nodes` | Number | Node count of the mesh. |
 | `roi_means` | Dictionary | Volume-weighted mean magnitude in V/m for each requested ROI. |
 | `pose` | `CoilPose` | The coil pose solved. Carries `clearance_mm` and `tilt_deg` when the coil was placed at a site. |
 | `transform` | `(4, 4)` | The pose's matrix, with translation in millimetres. |
