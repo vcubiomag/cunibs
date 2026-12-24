@@ -405,7 +405,7 @@ void launch_hpr_grad(const double* v, const float3* w, const int* pptr, const in
     const std::int64_t total = static_cast<std::int64_t>(n_nodes) * k;
     launch_threads(total, split_potential_kernel, stream, v, reinterpret_cast<float2*>(work),
                    total);
-    dispatch<kStageWidths>(k, "hpr_grad: unsupported block width", [&]<int K>() {
+    dispatch<kStageWidths>(k, [&]<int K>() {
         launch_threads(std::int64_t{n_slots} * kPatchLanes, hpr_grad_kernel<K>, stream, work, w,
                        pptr, pidx, slot_node, dadt, n_dadt, e_slots, n_slots);
     });
@@ -414,7 +414,7 @@ void launch_hpr_grad(const double* v, const float3* w, const int* pptr, const in
 void launch_recover_nodes(const Pack<const float3>& e_in, const float* w, const int* ptr,
                           const int* idx, const Pack<float3>& e_slots, int n_slots, int k,
                           cudaStream_t stream) {
-    dispatch<kStageWidths>(k, "recover_nodes: unsupported block width", [&]<int K>() {
+    dispatch<kStageWidths>(k, [&]<int K>() {
         launch_threads(std::int64_t{n_slots} * kPatchLanes, recover_nodes_kernel<K>, stream, e_in,
                        w, ptr, idx, e_slots, n_slots);
     });
@@ -423,7 +423,7 @@ void launch_recover_nodes(const Pack<const float3>& e_in, const float* w, const 
 void launch_recover_elements(const Pack<const float3>& e_slots, const int4* slots,
                              const int* elements, const Pack<float3>& e_out,
                              const Pack<float>& magn_out, int n, int k, cudaStream_t stream) {
-    dispatch<kStageWidths>(k, "recover_elements: unsupported block width", [&]<int K>() {
+    dispatch<kStageWidths>(k, [&]<int K>() {
         launch_threads(n, recover_elements_kernel<K>, stream, e_slots, slots, elements, e_out,
                        magn_out, n);
     });

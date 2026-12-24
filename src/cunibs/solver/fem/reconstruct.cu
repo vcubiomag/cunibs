@@ -32,7 +32,7 @@ __global__ void reconstruct_kernel(const double* __restrict__ v,
 void launch_reconstruct(const double* v, const int4* tet_nodes, const float3* g,
                         const float3* dadt, int n_dadt, const Pack<float3>& e_out,
                         const Pack<float>& magn_out, int n_tet, int k, cudaStream_t stream) {
-    dispatch<kStageWidths>(k, "reconstruct supports k in [1, 8]", [&]<int K>() {
+    dispatch<kStageWidths>(k, [&]<int K>() {
         launch_threads(n_tet, reconstruct_kernel<K>, stream, v, tet_nodes, g, dadt, n_dadt, e_out,
                        magn_out, n_tet);
     });

@@ -84,7 +84,7 @@ void launch_basis_project(const float* q, const float* b, int n, int m, int k, i
     if (n <= 0 || m <= 0) return;
     const int tile_rows = cuda::ceil_div(n, tiles);
     const int threads = std::min(cuda::round_up(m, kWarp), kBlock);
-    dispatch<kStageWidths>(k, "basis_project: unsupported block width", [&]<int K>() {
+    dispatch<kStageWidths>(k, [&]<int K>() {
         const dim3 grid(tiles, cuda::ceil_div(m, threads));
         project_tiles_kernel<K><<<grid, threads, 0, stream>>>(q, b, n, m, tile_rows, partials);
     });
@@ -93,7 +93,7 @@ void launch_basis_project(const float* q, const float* b, int n, int m, int k, i
 
 void launch_basis_expand(const float* q, const float* y, int n, int m, int k, float* out,
                          cudaStream_t stream) {
-    dispatch<kStageWidths>(k, "basis_expand: unsupported block width", [&]<int K>() {
+    dispatch<kStageWidths>(k, [&]<int K>() {
         launch_threads(n, expand_kernel<K>, stream, q, y, n, m, out);
     });
 }

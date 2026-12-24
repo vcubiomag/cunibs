@@ -453,7 +453,7 @@ __global__ void __launch_bounds__(kBlock)
 
 void launch_tree_equivalents(const int* cells, int n_cells, const SourceTree& tree, float* rec,
                              int n_dir, cudaStream_t stream) {
-    dispatch<kTargetDirections>(n_dir, "tree_equivalents: n_dir must be 1 or 3", [&]<int D>() {
+    dispatch<kTargetDirections>(n_dir, [&]<int D>() {
         launch_threads<kWarp>(std::int64_t{n_cells} * kWarp, tree_equivalents_kernel<D>, stream,
                               cells, tree.box, tree.link, rec);
     });
@@ -462,7 +462,7 @@ void launch_tree_equivalents(const int* cells, int n_cells, const SourceTree& tr
 void launch_dipole_functional(const SourceTree& tree, float theta, const DipoleClusters& coil,
                               const float4* frames, int n_frames, float* out, int n_dir,
                               cudaStream_t stream) {
-    dispatch<kTargetDirections>(n_dir, "dipole_functional: n_dir must be 1 or 3", [&]<int D>() {
+    dispatch<kTargetDirections>(n_dir, [&]<int D>() {
         launch_threads<kShares * kWarp>(std::int64_t{n_frames} * coil.count * kShares * kWarp,
                                         functional_kernel<D>, stream, tree, theta, coil,
                                         reinterpret_cast<const Affine*>(frames), out);
@@ -473,7 +473,7 @@ void launch_lattice_sample(const SourceTree& tree, float theta, unsigned char* n
                            std::int64_t n_nodes, const FieldLevel* levels, int n_levels,
                            int n_blocks, const std::array<float, 12>& to_tree, float* q,
                            float* fine, int n_dir, cudaStream_t stream) {
-    dispatch<kTargetDirections>(n_dir, "lattice_sample: n_dir must be 1 or 3", [&]<int D>() {
+    dispatch<kTargetDirections>(n_dir, [&]<int D>() {
         launch_threads<kShares * kWarp>(std::int64_t{n_blocks} * kShares * kWarp,
                                         lattice_sample_kernel<D>, stream, tree, theta, levels,
                                         n_levels, need, std::bit_cast<Affine>(to_tree), q);
@@ -488,7 +488,7 @@ void launch_adjoint_records(const double* lam, const int4* tet_nodes, const floa
                             int n_elem, const float3* dirs, const int* ptr, const int* idx,
                             const int* order, const float3* src, int n_src, float* rec, int n_dir,
                             cudaStream_t stream) {
-    dispatch<kTargetDirections>(n_dir, "adjoint_records: n_dir must be 1 or 3", [&]<int D>() {
+    dispatch<kTargetDirections>(n_dir, [&]<int D>() {
         const auto w = scratch_alloc<float4>(static_cast<std::size_t>(n_tet) * D, stream);
         launch_threads(n_tet, adjoint_element_kernel<D>, stream, lam, tet_nodes, g, neg_vc, n_tet,
                        w.get());

@@ -59,9 +59,6 @@ void PcgAmgSolver::apply(const float* X, float* Y, int k, cudaStream_t stream, A
 }
 
 void PcgAmgSolver::ensure_block_buffers(int k) {
-    if (std::ranges::find(kBlockWidths, k) == kBlockWidths.end()) {
-        throw std::invalid_argument("the solver takes k in {1, 2, 4, 8}");
-    }
     if (block_k_ >= k) return;
     // Until every allocation has succeeded the buffers fit no width.
     block_k_ = 0;

@@ -140,8 +140,10 @@ private:
     int exceptions_;
 };
 
-int block_width(std::size_t k, const char* what) {
-    require(k >= 1 && k <= static_cast<std::size_t>(kMaxStageBlock), what);
+// The columns of a block, no more than a Pack or a row of coefficients has room for.
+int block_width(std::size_t k) {
+    require(k >= 1 && k <= static_cast<std::size_t>(kMaxStageBlock), "a block has 1 to ",
+            std::to_string(kMaxStageBlock), " columns, not ", std::to_string(k));
     return static_cast<int>(k);
 }
 
@@ -322,7 +324,7 @@ NB_MODULE(_solver_ext, m) {
                 require(extent(X) == self.n() && Y.shape(0) == X.shape(0) && Y.shape(1) == k,
                         "X and Y must both be (n, k)");
                 require_sigma(terms, sigma, k);
-                self.apply(X.data(), Y.data(), narrow(k), stream, terms, data_or_null(sigma));
+                self.apply(X.data(), Y.data(), block_width(k), stream, terms, data_or_null(sigma));
             },
             native_call, dev("X"), dev("Y"), nb::arg("stream"), nb::arg("terms") = nb::none(),
             dev("sigma") = nb::none(),
@@ -342,7 +344,7 @@ NB_MODULE(_solver_ext, m) {
                             (!X0 || (X0->shape(0) == n && X0->shape(1) == k)),
                         "B, X and X0 must all be (n, k)");
                 require_sigma(terms, sigma, k);
-                return as_tuple(self.solve(preconditioner, B.data(), X.data(), narrow(k),
+                return as_tuple(self.solve(preconditioner, B.data(), X.data(), block_width(k),
                                            tolerance, max_iters, stream, data_or_null(X0), terms,
                                            data_or_null(sigma)));
             },
@@ -394,7 +396,7 @@ NB_MODULE(_solver_ext, m) {
         [](const In<i32_1d>& indptr, const In<Rows4f>& op, const In<Interleaved>& a,
            const f32_2d& b, Stream stream) {
             const std::size_t n_nodes = indptr.shape(0) - 1;
-            const int k = block_width(a.shape(1), "rhs_operator_apply: bad block size");
+            const int k = block_width(a.shape(1));
             require(a.shape(0) == n_nodes && b.shape(0) == n_nodes && extent(b, 1) == k,
                     "rhs_operator_apply: shape mismatch");
             launch_rhs_operator(indptr.data(), rows<float4>(op), a.data(), b.data(),
@@ -476,7 +478,7 @@ NB_MODULE(_solver_ext, m) {
         [](const In<f64_2d>& v, const In<Tets>& tet_nodes, const In<TetGradf>& g,
            const In<Interleaved>& dadt, const std::vector<Rows3f>& e_out,
            const std::vector<f32_1d>& magn_out, Stream stream) {
-            const int k = block_width(v.shape(1), "reconstruct: bad width");
+            const int k = block_width(v.shape(1));
             require(dadt.shape(0) == v.shape(0) &&
                         (dadt.shape(1) == v.shape(1) || dadt.shape(1) == 1),
                     "reconstruct: dadt must be (n_nodes, k or 1, 3)");
@@ -575,7 +577,7 @@ NB_MODULE(_solver_ext, m) {
         [](const In<f64_2d>& v, const In<Rows3f>& w, const In<i32_1d>& pptr,
            const In<i32_1d>& pidx, const In<i32_1d>& slot_node, const In<Interleaved>& dadt,
            const std::vector<Rows3f>& e_slots, const f32_1d& work, Stream stream) {
-            const int k = block_width(v.shape(1), "hpr_grad: bad width");
+            const int k = block_width(v.shape(1));
             const std::size_t n_slots = pptr.shape(0) - 1;
             require(w.shape(0) == pidx.shape(0), "hpr_grad: w must be (nnz, 3)");
             require(slot_node.shape(0) == n_slots, "hpr_grad: slot_node must be per slot");
@@ -599,7 +601,7 @@ NB_MODULE(_solver_ext, m) {
         "recover_nodes",
         [](const std::vector<In<Rows3f>>& e_in, const In<f32_1d>& w, const In<i32_1d>& ptr,
            const In<i32_1d>& idx, const std::vector<Rows3f>& e_slots, Stream stream) {
-            const int k = block_width(e_in.size(), "recover_nodes: bad list sizes");
+            const int k = block_width(e_in.size());
             const std::size_t n_slots = ptr.shape(0) - 1;
             require(w.shape(0) == idx.shape(0), "recover_nodes: w must match idx");
             launch_recover_nodes(pack<float3>(e_in, k, e_in[0].shape(0),
@@ -619,7 +621,7 @@ NB_MODULE(_solver_ext, m) {
         [](const std::vector<In<Rows3f>>& e_slots, const In<Tets>& element_slots,
            const std::optional<In<i32_1d>>& elements, const std::vector<Rows3f>& e_out,
            const std::vector<f32_1d>& magn_out, Stream stream) {
-            const int k = block_width(e_slots.size(), "recover_elements: bad list sizes");
+            const int k = block_width(e_slots.size());
             const std::size_t n = element_slots.shape(0);
             const std::size_t n_tet = !magn_out.empty() ? magn_out[0].shape(0)
                                       : !e_out.empty()  ? e_out[0].shape(0)
@@ -651,7 +653,7 @@ NB_MODULE(_solver_ext, m) {
            const In<Rows3f>& bary, std::uint64_t total, double scale,
            const std::vector<double>& qs, int anchor, const std::vector<double>& fracs,
            double cog_frac, const u8_1d& work, const f64_2d& out, Stream stream) {
-            const int k = block_width(fields.size(), "region_stats: between 1 and 8 fields");
+            const int k = block_width(fields.size());
             const auto columns =
                 pack<float>(fields, k, fields[0].shape(0), "region_stats: bad field sizes");
             const std::size_t n = index.shape(0);
@@ -678,7 +680,7 @@ NB_MODULE(_solver_ext, m) {
         "accumulate_moments",
         [](const std::vector<In<f32_1d>>& fields, const std::optional<In<i32_1d>>& index, int count,
            const f32_1d& mean, const f32_1d& squares, Stream stream) {
-            const int k = block_width(fields.size(), "accumulate_moments: between 1 and 8 fields");
+            const int k = block_width(fields.size());
             const auto columns =
                 pack<float>(fields, k, fields[0].shape(0), "accumulate_moments: bad field sizes");
             const std::size_t n = mean.shape(0);
@@ -695,7 +697,7 @@ NB_MODULE(_solver_ext, m) {
         "roi_means",
         [](const std::vector<In<f32_1d>>& fields, const In<i32_1d>& roi_ptr,
            const In<i32_1d>& elem, const In<f32_1d>& weight, const f32_2d& out, Stream stream) {
-            const int k = block_width(fields.size(), "roi_means: between 1 and 8 fields");
+            const int k = block_width(fields.size());
             const auto columns =
                 pack<float>(fields, k, fields[0].shape(0), "roi_means: bad field sizes");
             const int n_roi = narrow(roi_ptr.shape(0)) - 1;
@@ -718,7 +720,7 @@ NB_MODULE(_solver_ext, m) {
             require(b.shape(0) == q.shape(0) && y.shape(0) == mq && y.shape(1) == k &&
                         partials.shape(0) > 0 && partials.shape(1) == mq && partials.shape(2) == k,
                     "basis_project: q (n, m), b (n, k), partials (tiles, m, k), y (m, k)");
-            launch_basis_project(q.data(), b.data(), extent(q), narrow(mq), narrow(k),
+            launch_basis_project(q.data(), b.data(), extent(q), narrow(mq), block_width(k),
                                  extent(partials), partials.data(), y.data(), stream);
         },
         native_call, dev("q"), dev("b"), dev("partials"), dev("y"), nb::arg("stream"),
@@ -731,8 +733,8 @@ NB_MODULE(_solver_ext, m) {
             require(y.shape(0) == q.shape(1) && out.shape(0) == q.shape(0) &&
                         out.shape(1) == y.shape(1),
                     "basis_expand: q (n, m), y (m, k), out (n, k)");
-            launch_basis_expand(q.data(), y.data(), extent(q), extent(q, 1), extent(y, 1),
-                                out.data(), stream);
+            launch_basis_expand(q.data(), y.data(), extent(q), extent(q, 1),
+                                block_width(y.shape(1)), out.data(), stream);
         },
         native_call, dev("q"), dev("y"), dev("out"), nb::arg("stream"),
         "out = q y in fp32 for up to 8 columns; a column's result does not depend on k.");

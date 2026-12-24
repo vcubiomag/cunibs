@@ -87,15 +87,17 @@ inline unsigned grid_for(std::int64_t total, int per = kBlock) {
     return static_cast<unsigned>((total + per - 1) / per);
 }
 
-// A runtime value to the compile-time one it equals in `Choices`, which `f` receives as its
-// template argument: `dispatch<kBlockWidths>(k, what, [&]<int K>() { ... })`. `what` is the
-// message for a value outside the set.
+// A runtime width to the compile-time one it equals in `Choices`, which `f` receives as its
+// template argument: `dispatch<kBlockWidths>(k, [&]<int K>() { ... })`.
 template <const auto& Choices, typename F>
-void dispatch(int value, const char* what, F&& f) {
+void dispatch(int width, F&& f) {
     const bool matched = [&]<std::size_t... I>(std::index_sequence<I...>) {
-        return ((value == Choices[I] && (f.template operator()<Choices[I]>(), true)) || ...);
+        return ((width == Choices[I] && (f.template operator()<Choices[I]>(), true)) || ...);
     }(std::make_index_sequence<std::size(Choices)>{});
-    if (!matched) throw std::invalid_argument(what);
+    if (matched) return;
+    std::string message = "no kernel for a width of " + std::to_string(width) + ", only for";
+    for (const int choice : Choices) message += " " + std::to_string(choice);
+    throw std::invalid_argument(message);
 }
 
 // Owners for the memory this directory allocates, so that a failure part way through a setup leaks

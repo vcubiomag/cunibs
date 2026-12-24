@@ -505,7 +505,7 @@ void launch_contact_evolve(EvolveRun* runs, int n_runs, const EvolveSettings& se
     const auto params = scratch_alloc<float>(n * kDim, stream);
     const auto rests = scratch_alloc<float4>(3 * n, stream);
     const auto score = scratch_alloc<float>(n, stream);
-    dispatch<kTargetDirections>(n_dir, "contact_evolve: n_dir must be 1 or 3", [&]<int D>() {
+    dispatch<kTargetDirections>(n_dir, [&]<int D>() {
         for (int g = 0; g < n_gen; ++g) {
             launch_threads(n, evolve_draw_kernel, stream, runs, n_runs, settings, g == 0,
                            cand.get(), params.get());

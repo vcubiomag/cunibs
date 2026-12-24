@@ -209,12 +209,10 @@ __global__ void beta_kernel(const double* __restrict__ partials, int n_blocks,
     rz[c] = total;
 }
 
-constexpr const char* kBadK = "block CG supports k in {1, 2, 4, 8}";
-
 // kernel<K, AFFINE> at the block's width for the operator's kind.
 template <typename F>
 void dispatch_operator(int k, const SlotOperator& a, F&& f) {
-    dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
+    dispatch<kBlockWidths>(k, [&]<int K>() {
         if (a.terms != nullptr) {
             f.template operator()<K, true>();
         } else {
@@ -230,7 +228,7 @@ int cg_partials(int n) { return fine_blocks(n); }
 void launch_cg_mean(int n, int k, const float* b, double* partials, double* mean,
                     cudaStream_t stream) {
     const int n_blocks = grid_for(n, kBlock * kRowsPerThread);
-    dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
+    dispatch<kBlockWidths>(k, [&]<int K>() {
         sum_kernel<K><<<n_blocks, kBlock, 0, stream>>>(n, b, partials, n_blocks);
     });
     total_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, n, mean);
@@ -263,7 +261,7 @@ void launch_cg_alpha(int n, int k, const double* partials, const double* rz, con
 void launch_cg_update_r(int n, int k, const float* alpha, const float* ap, float* r,
                         double* partials, double* rr, cudaStream_t stream) {
     const int n_blocks = grid_for(n);
-    dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
+    dispatch<kBlockWidths>(k, [&]<int K>() {
         launch_threads(n, update_r_kernel<K>, stream, n, alpha, ap, r, partials, n_blocks);
     });
     total_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, 1.0, rr);
@@ -276,7 +274,7 @@ void launch_cg_beta(int n, int k, const double* partials, const double* rr, cons
 
 void launch_cg_update_p(int n, int k, const float* alpha, const float* beta, const float* z,
                         float* p, double* x, cudaStream_t stream) {
-    dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
+    dispatch<kBlockWidths>(k, [&]<int K>() {
         launch_threads(n, update_p_kernel<K>, stream, n, alpha, beta, z, p, x);
     });
 }

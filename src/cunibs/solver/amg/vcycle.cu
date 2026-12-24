@@ -188,8 +188,6 @@ __global__ void __launch_bounds__(kBlock)
     store_row<K>(x, row, sum);
 }
 
-constexpr const char* kBadK = "V-cycle supports k in {1, 2, 4, 8}";
-
 }  // namespace
 
 void NativeVCycle::add_level(const Csr& a, int n_coarse, const float* dinv, int p_nnz,
@@ -297,7 +295,7 @@ void NativeVCycle::apply(int k, const float* b, float* x, double* partials, cuda
     if (!coarse_ainv_ || levels_.empty()) {
         throw std::invalid_argument("V-cycle: applied before its hierarchy was complete");
     }
-    dispatch<kBlockWidths>(k, kBadK, [&]<int K>() {
+    dispatch<kBlockWidths>(k, [&]<int K>() {
         ensure_block_buffers(K);
         run_cycle<K>(b, x, partials, stream);
     });

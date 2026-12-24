@@ -82,7 +82,7 @@ void launch_rhs_parts(const float3* dadt, const float3* g, const float* neg_vc,
 
 void launch_rhs_operator(const int* indptr, const float4* op, const float* a, float* b,
                          int n_nodes, int k, cudaStream_t stream) {
-    dispatch<kStageWidths>(k, "RHS operator supports k in [1, 8]", [&]<int K>() {
+    dispatch<kStageWidths>(k, [&]<int K>() {
         launch_threads(std::int64_t{n_nodes} * kRhsOpTpr, rhs_operator_kernel<K>, stream, n_nodes,
                        indptr, op, a, b);
     });
