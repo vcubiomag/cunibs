@@ -109,8 +109,8 @@ def _environment() -> dict[str, str]:
     }
 
 
-def _checked[T](items: Iterable[T], method: str, *kinds: type[T]) -> list[T]:
-    """``items`` as a list, each of one of ``kinds``."""
+def _checked[T](items: T | Iterable[T], method: str, *kinds: type[T]) -> list[T]:
+    """One item or several as a list, each of one of ``kinds``."""
     checked = list(items) if isinstance(items, Iterable) else [items]
     for item in checked:
         if not isinstance(item, kinds):
@@ -217,15 +217,11 @@ class Subject:
         ``tilt_deg`` from the site's scalp normal. :meth:`simulate` places a :class:`Placement`
         the same way.
         """
-        single = isinstance(site, Placement)
-        sites = _checked([site] if single else site, "place", Placement)
-        poses = self._place(coil, sites)
-        return poses[0] if single else poses
-
-    def _place(self, coil: Coil, sites: Sequence[Placement]) -> list[CoilPose]:
+        sites = _checked(site, "place", Placement)
         if not sites:
             return []
-        return place_sites(self.context, coil, sites, self._electrodes, self._fiducials)
+        poses = place_sites(self.context, coil, sites, self._electrodes, self._fiducials)
+        return poses[0] if isinstance(site, Placement) else poses
 
     @overload
     def seat(self, coil: Coil, pose: CoilPose, clearance_mm: float = ...) -> CoilPose: ...
@@ -245,10 +241,11 @@ class Subject:
         Use it to bring a pose from elsewhere, such as a neuronavigation recording, into
         contact. The result carries its exact clearance.
         """
-        single = isinstance(pose, CoilPose)
-        poses = _checked([pose] if single else pose, "seat", CoilPose)
-        out = seat_poses(self.context, coil, poses, clearance_mm) if poses else []
-        return out[0] if single else out
+        poses = _checked(pose, "seat", CoilPose)
+        if not poses:
+            return []
+        seated = seat_poses(self.context, coil, poses, clearance_mm)
+        return seated[0] if isinstance(pose, CoilPose) else seated
 
     @overload
     def clearance(self, coil: Coil, pose: CoilPose) -> float: ...
@@ -264,12 +261,11 @@ class Subject:
         the head, or the pose's z axis points out of the head instead of into it. A coil without
         a casing is measured at its dipoles.
         """
-        single = isinstance(pose, CoilPose)
-        poses = _checked([pose] if single else pose, "clearance", CoilPose)
+        poses = _checked(pose, "clearance", CoilPose)
         if not poses:
             return np.zeros(0)
         out = pose_clearances(self.context, coil, np.stack([p.matrix for p in poses]))
-        return float(out[0]) if single else out
+        return float(out[0]) if isinstance(pose, CoilPose) else out
 
     def target(
         self,
@@ -324,7 +320,7 @@ class Subject:
         Callers run it on their own allocator, not the scratch pool: placement caches a coil's
         contact points and the scalp's bins on the device, which the scratch pool must not hold
         past a call."""
-        placed = iter(self._place(coil, [s for s in sites if isinstance(s, Placement)]))
+        placed = iter(self.place(coil, [s for s in sites if isinstance(s, Placement)]))
         poses = [s if isinstance(s, CoilPose) else next(placed) for s in sites]
         warn_if_intersecting(self.context, coil, poses)
         return poses
