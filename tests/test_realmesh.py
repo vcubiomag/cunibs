@@ -10,7 +10,6 @@ names.
 
 from __future__ import annotations
 
-import gc
 import itertools
 
 import numpy as np
@@ -237,7 +236,7 @@ def test_full_mesh_load_counts(reference_mesh_path):
 
 @pytest.mark.reference
 @pytest.mark.slow
-def test_full_mesh_forward(cp, fresh_subject, reference_mesh_path, d70_coil):
+def test_full_mesh_forward(fresh_subject, reference_mesh_path, d70_coil, device_memory):
     """4.9M tetrahedra end to end: block-vs-serial parity and the peak field at scale.
 
     Pinned on ``recovery="raw"`` so it stays a pin on the *solve*; recovery has its own coverage
@@ -247,8 +246,7 @@ def test_full_mesh_forward(cp, fresh_subject, reference_mesh_path, d70_coil):
 
     mesh = HeadMesh.load(reference_mesh_path)
     subj = fresh_subject(mesh)
-    free, total = cp.cuda.runtime.memGetInfo()
-    device_before = total - free
+    device_before = device_memory()
 
     skin_nodes = np.unique(mesh.skin_tris)
     coords = mesh.nodes_mm[skin_nodes]
@@ -260,50 +258,39 @@ def test_full_mesh_forward(cp, fresh_subject, reference_mesh_path, d70_coil):
 
     serialized = list(subj.iter_simulate(d70_coil, placements[:1], 1e6, recovery="raw"))
     assert blocked[0].peak_magnE() == serialized[0].peak_magnE()
-    free, total = cp.cuda.runtime.memGetInfo()
-    assert total - free - device_before < 4e9
+    assert device_memory() - device_before < 4e9
 
 
 @pytest.mark.realmesh
 @pytest.mark.parametrize("hold", [False, True])
 def test_free_cycles_return_their_device_memory(
-    cp, patch_mesh, d70_coil, patch_placement, hold
+    patch_mesh, d70_coil, patch_placement, device_memory, hold
 ):
     """free() leaves a held context valid, and dropping it later must still return its memory.
 
-    Read from the driver, since a leak in the native state shows in no CuPy pool. A context that
-    outlives its cycle costs 24 MiB here, so the bound catches one over three cycles and tolerates
-    another process's small movement. A stranded pool chunk is too small to see on this mesh, so
-    that needs the full-mesh test below.
+    A stranded pool chunk is too small to see on this mesh, so that needs the full-mesh test
+    below.
     """
-
-    def in_use():
-        gc.collect()
-        cp.cuda.Device().synchronize()
-        free, total = cp.cuda.runtime.memGetInfo()
-        return total - free
 
     def cycle():
         subj = Subject(patch_mesh)
         held = subj.context if hold else None
         subj.simulate(d70_coil, patch_placement, 1e6)
-        during = in_use()
+        during = device_memory()
         subj.free()
         if hold:
             assert held.vols.size > 0
         del held, subj
-        return during, in_use()
+        return during, device_memory()
 
     during, settled = cycle()
     assert during > settled, "the build should show in the driver's count"
-    for _ in range(3):
-        cycle()
-    assert in_use() - settled < 30 << 20
+    assert [cycle()[1] for _ in range(3)] == [settled] * 3
 
 
 @pytest.mark.reference
 @pytest.mark.slow
-def test_context_held_across_free_is_released_when_dropped(cp, reference_mesh_path):
+def test_context_held_across_free_is_released_when_dropped(reference_mesh_path, device_memory):
     """A pool dropped with a held context's blocks in use strands a chunk per cycle, at this size."""
     mesh = HeadMesh.load(reference_mesh_path)
 
@@ -313,11 +300,7 @@ def test_context_held_across_free_is_released_when_dropped(cp, reference_mesh_pa
         subj.free()
         assert ctx.vols.size > 0
         del ctx, subj
-        gc.collect()
-        cp.cuda.Device().synchronize()
-        free, total = cp.cuda.runtime.memGetInfo()
-        return total - free
+        return device_memory()
 
     settled = cycle()
-    assert cycle() - settled < 1 << 20
-    assert cycle() - settled < 1 << 20
+    assert [cycle() for _ in range(2)] == [settled] * 2

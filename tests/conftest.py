@@ -7,6 +7,7 @@ once for the whole run. Never call ``.free()`` on one, and never mutate its ``He
 
 from __future__ import annotations
 
+import gc
 import gzip
 import json
 import os
@@ -203,6 +204,27 @@ def cube_skin_normals(cube_mesh) -> np.ndarray:
 def patch_skin_normals(patch_mesh) -> np.ndarray:
     """Smoothed skin-triangle normals of the cropped real-head patch."""
     return _skin_normals_of(patch_mesh)
+
+
+@pytest.fixture
+def device_memory(cp):
+    """Reads the device bytes this process holds, which the other programs on the card do not
+    move. CuPy's pools would miss what the native state allocates."""
+    from cuda.core import Device
+
+    device = Device().to_system_device()
+
+    def read() -> int:
+        gc.collect()
+        cp.cuda.Device().synchronize()
+        held = [
+            p.used_gpu_memory for p in device.compute_running_processes if p.pid == os.getpid()
+        ]
+        if not held:
+            pytest.skip("NVML does not list this process, as inside a container")
+        return held[0]
+
+    return read
 
 
 @pytest.fixture(scope="session", autouse=True)
