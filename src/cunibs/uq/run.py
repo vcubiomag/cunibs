@@ -17,18 +17,17 @@ from cunibs.fem.solve import (
     MAX_BLOCK,
     SolverConvergenceError,
     _check_operator,
-    _pad_block,
+    by_blocks,
 )
+from cunibs.fem.sweep import project_onto
 from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
     SUMMARY_LAYOUT,
     accumulate_moments,
+    basis_expand,
     dadt_node_to_element,
-    gram,
-    gram_work_size,
     reconstruct_e_nodal_block,
     rhs_assemble_parts,
-    row_dot_f32,
 )
 from cunibs.uq.result import ConductivityUQResult, SobolMaps, check_output_names
 from cunibs.uq.sobol import map_expansion
@@ -47,18 +46,17 @@ if TYPE_CHECKING:
 
 # Tolerance for the sensitivity solves that span the warm-start basis. Deliberately far looser
 # than the draw tolerance: the basis only has to point in the right directions for an initial
-# guess that CG then refines to the solver's tolerance anyway, so its accuracy sets the rate and never
-# the answer.
+# guess that CG then refines to the solver's tolerance anyway, so its accuracy sets the rate and
+# never the answer.
 _SENSITIVITY_TOL = 1e-3
 
-# Second-order sensitivities kept in the warm-start basis: two block solves. The strongest pairs
-# carry nearly all of what the full set would take off a draw's iterations, for a third of the
-# setup.
-_SECOND_ORDER_PAIRS = 16
+# Second-order sensitivities kept in the warm-start basis: one block solve. The strongest pairs
+# carry nearly all of what the full set would take off a draw's iterations.
+_SECOND_ORDER_PAIRS = 8
 
 # Relative eigenvalue below which a basis direction counts as dependent on the others and is
-# dropped, in the ensemble-centre energy norm.
-_BASIS_RTOL = 1e-12
+# dropped, in the ensemble-centre energy norm. The fp32 products carry noise of about 1e-6.
+_BASIS_RTOL = 1e-5
 
 
 # The per-draw statistics probe at most 16 quantiles, one of which may be the focality anchor.
@@ -135,78 +133,6 @@ def _share_kernel(involved: bytes, first_order: bytes, tissues: int) -> cp.Eleme
     )
 
 
-# Column c of the block's right-hand side, b(sigma_c) = b_base + sum_t sigma_ct b_t, on the reduced
-# rows. Each entry sums its terms in tissue order on its own, so a draw's right-hand side does not
-# depend on the block it lands in.
-_rhs_block = cp.ElementwiseKernel(
-    "raw float32 b_base, raw float32 b_tissue, raw int32 idx, raw float32 sigma, int32 p, "
-    "int64 n_nodes, int32 width",
-    "float64 b",
-    """
-    const long long row = i / width;
-    const int c = (int)(i - row * width);
-    const long long node = idx[row];
-    float s = 0.f;
-    for (int t = 0; t < p; ++t) s = fmaf(sigma[c * p + t], b_tissue[t * n_nodes + node], s);
-    b = (double)(b_base[node] + s);
-    """,
-    "cunibs_uq_rhs_block",
-)
-
-
-def _rhs_into(
-    out: cp.ndarray,
-    b_base: cp.ndarray,
-    b_tissue: cp.ndarray,
-    idx: cp.ndarray,
-    sigma: cp.ndarray,
-) -> None:
-    """``out`` (n_red, k) = the right-hand sides at the k rows of float32 ``sigma``."""
-    p, n_nodes = int(b_tissue.shape[0]), int(b_tissue.shape[1])
-    _rhs_block(
-        b_base, b_tissue, idx, cp.ascontiguousarray(sigma), p, n_nodes, int(out.shape[1]), out
-    )
-
-
-def _gram(
-    v: cp.ndarray, pieces: list[tuple[cp.ndarray, bool]], *, upper: bool = False
-) -> np.ndarray:
-    """``v^T w`` on the host for a tall, narrow ``v``, with ``w`` given as column pieces in order.
-
-    Each piece is ``(array, transposed)``: an ``(n, k)`` array, or a ``(k, n)`` one whose rows are
-    w's columns. With ``upper`` (w as wide as v) only the upper triangle is summed and mirrored.
-    """
-    m = int(v.shape[1])
-    k = sum(int(a.shape[0] if t else a.shape[1]) for a, t in pieces)
-    out = cp.empty((m, k), dtype=cp.float64)
-    work = cp.empty(gram_work_size(m, k), dtype=cp.float64)
-    gram(
-        v,
-        [cp.ascontiguousarray(a) for a, _ in pieces],
-        [t for _, t in pieces],
-        upper,
-        work,
-        out,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return cp.asnumpy(out)
-
-
-# Row j of the second-order right-hand sides, -(A_s dx/ds_t + A_t dx/ds_s) for the pair
-# (s_j, t_j), read from the stacked first-order products a[s] = A_s dx/ds, (P, n, P). Each pair's
-# right-hand side is one contiguous row, so its norm is a contiguous reduction.
-_second_order_rhs = cp.ElementwiseKernel(
-    "raw float64 a, raw int32 s, raw int32 t, int64 n, int32 p",
-    "float64 out",
-    """
-    const int j = (int)(i / n);
-    const long long row = i - (long long)j * n;
-    out = -(a[((long long)s[j] * n + row) * p + t[j]] + a[((long long)t[j] * n + row) * p + s[j]]);
-    """,
-    "cunibs_uq_second_order_rhs",
-)
-
-
 def _dadt_node_to_elm(dadt_nodes: cp.ndarray, tet_nodes: cp.ndarray) -> cp.ndarray:
     """Average nodal dA/dt over each tetrahedron."""
     dadt_elm = cp.empty((int(tet_nodes.shape[0]), 3), dtype=cp.float32)
@@ -220,18 +146,17 @@ def _dadt_node_to_elm(dadt_nodes: cp.ndarray, tet_nodes: cp.ndarray) -> cp.ndarr
 
 
 def _placement_rhs(
-    ctx: SolverContext, pre: ConductivityUQPrecompute, dadt_elm: cp.ndarray
-) -> tuple[cp.ndarray, cp.ndarray]:
-    """Per-tissue RHS decomposition for one placement.
+    ctx: SolverContext, pre: ConductivityUQPrecompute, dadt_nodes: cp.ndarray
+) -> cp.ndarray:
+    """The parts of one placement's right-hand side, ``(n_nodes, n_terms)``.
 
-    The RHS is linear in σ exactly like the matrix: ``b(σ) = b_base + Σ_t σ_t·b_t``, where ``b_t``
-    is the RHS assembled from tissue ``t``'s elements alone. All ``P+1`` vectors come from one pass
-    over the mesh, and a draw's RHS is then a small combination of them.
+    The right-hand side is linear in the conductivities as the matrix is, so a draw's is the sum of
+    these columns under the coefficients its operator takes
+    (:meth:`~cunibs.uq.assembly.ConductivityUQPrecompute.affine_coefficients`).
     """
-    p = len(pre.perturbed_tags)
-    parts = cp.empty((p + 1, ctx.n_nodes), dtype=cp.float32)
+    parts = cp.empty((pre.terms.n_terms, ctx.n_nodes), dtype=cp.float32)
     rhs_assemble_parts(
-        dadt_elm,
+        _dadt_node_to_elm(dadt_nodes, ctx.tet_nodes),
         ctx.g,
         pre.neg_vc,
         pre.tet_part,
@@ -240,7 +165,7 @@ def _placement_rhs(
         parts,
         cp.cuda.get_current_stream().ptr,
     )
-    return parts[p], parts[:p]
+    return cp.ascontiguousarray(parts.T)
 
 
 def _solve_columns(
@@ -252,24 +177,23 @@ def _solve_columns(
     stream: int,
     width: int,
 ) -> cp.ndarray:
-    """Solve ``A(sigma) x = rhs`` for each column of ``rhs``, in block widths.
+    """Solve ``A(sigma) x = rhs`` in fp32 for each column of ``rhs``, in block widths.
 
     ``coef`` is the one draw's affine coefficients every column shares. The columns are
     independent, so they go through the block solver purely to share the operator and hierarchy
     reads.
     """
-    n, k = rhs.shape
-    out = cp.empty((n, k), dtype=cp.float64)
-    for start in range(0, k, width):
-        columns = min(width, k - start)
-        b = _pad_block(cp.ascontiguousarray(rhs[:, start : start + columns]), columns)
-        x = cp.empty_like(b)
-        rows = np.ascontiguousarray(np.broadcast_to(coef, (b.shape[1], coef.shape[0])))
-        pre.solver.pcg.solve_affine_block(
-            precond, pre.terms, b, x, rows, tolerance, pre.solver.max_iters, stream
+    solver = pre.ctx.solver
+
+    def solve(block: cp.ndarray) -> cp.ndarray:
+        x = cp.empty(block.shape, dtype=cp.float64)
+        sigma = np.tile(coef, (block.shape[1], 1))
+        solver.pcg.solve(
+            precond, block, x, tolerance, solver.max_iters, stream, None, pre.terms, sigma
         )
-        out[:, start : start + columns] = x[:, :columns]
-    return out
+        return x.astype(cp.float32)
+
+    return by_blocks(solve, rhs, width)
 
 
 def _cholesky_solve(e: np.ndarray, rhs: np.ndarray) -> np.ndarray:
@@ -308,17 +232,18 @@ class _ReducedBasis:
 
     Both A(sigma) and b(sigma) are affine in sigma, so the solution x(sigma) is a smooth function of
     P conductivities and lies close to a low-dimensional space. The basis is the solution at the
-    ensemble centre c (``draws.center``), its first derivatives and the strongest
-    second derivatives:
+    ensemble centre c (``draws.center``), its first derivatives and the strongest second
+    derivatives:
 
         A_c dx/ds_t = b_t - A_t x_c,
         A_c d2x/ds_s ds_t = -(A_s dx/ds_t + A_t dx/ds_s),
 
     and a draw's guess is the Galerkin solution in that span with the draw's own operator,
-    ``x0 = V y``, ``(V^T A(sigma) V) y = V^T b(sigma)``, which is the A(sigma)-best point of the span.
-    Both reduced quantities are affine in sigma too, so ``V^T A_t V`` and ``V^T b_t`` are formed once
-    and a draw costs an m-by-m solve. The second derivatives kept are those with the largest
-    ``std(s_s) std(s_t) |rhs|``, weighted by how often the pair appears in the Taylor series.
+    ``x0 = V y``, ``(V^T A(sigma) V) y = V^T b(sigma)``, which is the A(sigma)-best point of the
+    span. Both reduced quantities are affine in sigma too, so ``V^T A_t V`` and ``V^T b_t`` are
+    formed once and a draw costs an m-by-m solve. The second derivatives kept are those with the
+    largest ``std(s_s) std(s_t) |rhs|``, weighted by how often the pair appears in the Taylor
+    series.
 
     Every per-placement quantity is a function of the mesh, the placement, and the draws' centre
     and spread, and a draw's guess reads nothing else but its own sigma. Keep it that way. x0
@@ -331,67 +256,44 @@ class _ReducedBasis:
         self,
         pre: ConductivityUQPrecompute,
         precond: NativeVCycle,
-        b_base: cp.ndarray,
-        b_tissue: cp.ndarray,
+        b_terms: cp.ndarray,
         x_center: cp.ndarray,
         coef_center: np.ndarray,
         std: np.ndarray,
         stream: int,
         solve_width: int = MAX_BLOCK,
     ) -> None:
-        idx = pre.idx
         p = len(pre.perturbed_tags)
-        # A_t x_c and b_t on the reduced rows, one contiguous row per tissue.
-        ax = cp.stack([pre.apply_part(x_center, t) for t in range(p)])
-        bt = b_tissue[:, idx].astype(cp.float64)
-        rhs1 = cp.ascontiguousarray((bt - ax).T)
-        sens = _solve_columns(
-            pre, precond, rhs1, coef_center, _SENSITIVITY_TOL, stream, solve_width
+        solve = functools.partial(
+            _solve_columns,
+            pre,
+            precond,
+            coef=coef_center,
+            tolerance=_SENSITIVITY_TOL,
+            stream=stream,
+            width=solve_width,
         )
-        del rhs1
-        a_sens = cp.stack([pre.apply_part(sens, t) for t in range(p)])  # (P, n, P)
-        n = int(sens.shape[0])
+        ax = cp.concatenate([pre.apply_part(x_center, t) for t in range(p)], axis=1)
+        first = solve(b_terms[:, pre.affine_has_base :] - ax)
+        a_first = [pre.apply_part(first, t) for t in range(p)]
 
         pairs = [(s, t) for s in range(p) for t in range(s, p)]
-        pair_s = cp.asarray([s for s, _ in pairs], dtype=cp.int32)
-        pair_t = cp.asarray([t for _, t in pairs], dtype=cp.int32)
-        rhs_all = cp.empty((len(pairs), n), dtype=cp.float64)
-        _second_order_rhs(a_sens, pair_s, pair_t, n, p, rhs_all)
+        rhs = cp.stack([-(a_first[s][:, t] + a_first[t][:, s]) for s, t in pairs])
         weight = np.array([(1.0 if s != t else 0.5) * std[s] * std[t] for s, t in pairs])
-        score = weight * cp.asnumpy(cp.linalg.norm(rhs_all, axis=1))
-        keep = np.sort(np.argsort(-score, kind="stable")[:_SECOND_ORDER_PAIRS])
-        rhs2 = cp.ascontiguousarray(rhs_all[cp.asarray(keep)].T)
-        del rhs_all
-        sens2 = _solve_columns(
-            pre, precond, rhs2, coef_center, _SENSITIVITY_TOL, stream, solve_width
-        )
-        del rhs2
-        m = 1 + p + int(sens2.shape[1])
-        v = cp.empty((n, m), dtype=cp.float64)
-        v[:, 0] = x_center
-        v[:, 1 : 1 + p] = sens
-        v[:, 1 + p :] = sens2
-        del sens
+        score = weight * cp.asnumpy(cp.linalg.norm(rhs, axis=1))
+        strongest = np.argsort(-score, kind="stable")[:_SECOND_ORDER_PAIRS]
+        second = solve(rhs[strongest].T)
+        self._v = v = cp.concatenate([x_center, first, second], axis=1)
+        del ax, a_first, rhs
 
-        # V^T A_t V per tissue, symmetric, from its columns as they come: A_t x_c and A_t dx/ds are
-        # already to hand from the right-hand sides, and only the second-order columns need a
-        # product of their own.
-        e_tissue = [
-            _gram(
-                v,
-                [(ax[t : t + 1], True), (a_sens[t], False), (pre.apply_part(sens2, t), False)],
-                upper=True,
-            )
-            for t in range(p)
-        ]
-        del ax, a_sens, sens2
-        e_terms = np.stack(e_tissue)
-        if pre.affine_has_base:
-            base = _gram(v, [(pre.apply_part(v, None), False)], upper=True)
-            e_terms = np.concatenate([base[None], e_terms])
-        b_base_red = b_base[idx].astype(cp.float64)[None]
-        b_terms = _gram(v, [(b_base_red, True), (bt, True)]).T  # (1 + P, m)
-        del bt, b_base_red
+        parts = [*([None] if pre.affine_has_base else []), *range(p)]
+
+        def reduced(block: cp.ndarray) -> cp.ndarray:
+            return cp.concatenate([project_onto(v, pre.apply_part(block, t)) for t in parts])
+
+        m = int(v.shape[1])
+        e_terms = cp.asnumpy(by_blocks(reduced, v)).reshape(len(parts), m, m)
+        e_terms = 0.5 * (e_terms + e_terms.swapaxes(1, 2)).astype(np.float64)
         # An A_c-orthonormal basis, once per placement: a draw's reduced matrix is then the
         # identity plus the draw's departure from the centre, so a plain Cholesky solves it, and
         # directions the others already span are dropped here rather than per draw.
@@ -405,11 +307,9 @@ class _ReducedBasis:
         live = w > _BASIS_RTOL * w[-1]
         tr = d[:, None] * u[:, live] / np.sqrt(w[live])
         self._e_terms = np.einsum("ji,tjk,kl->til", tr, e_terms, tr)
-        self._b_terms = (b_terms if pre.affine_has_base else b_terms[1:]) @ tr
+        self._b_terms = cp.asnumpy(project_onto(v, b_terms)).T @ tr
         # The guess is V (tr y): tr goes onto each draw's coordinates rather than onto V.
         self._tr = tr
-        # The guess only seeds the solve, so it is formed in fp32.
-        self._v = v.astype(cp.float32)
 
     @property
     def width(self) -> int:
@@ -433,8 +333,8 @@ class _ReducedBasis:
         return out
 
     def guess_into(self, y: cp.ndarray, out: cp.ndarray, stream: int) -> None:
-        """``out[:, c] = V y[c]`` for the k rows of ``y``."""
-        row_dot_f32(self._v, cp.ascontiguousarray(y, dtype=cp.float32), out, stream)
+        """``out = V y`` for the coordinates ``y`` (m, k) of k guesses."""
+        basis_expand(self._v, y, out, stream)
 
 
 def check_percentiles(percentiles: Sequence[float]) -> tuple[float, ...]:
@@ -521,7 +421,7 @@ def run_conductivity_uq(
     check_output_names(record_rois)
     for roi in record_rois.values():
         check_target(roi, int(ctx.tet_tags.shape[0]))
-    sigmas_host = draws.sigma
+    sigmas = draws.sigma
     expansion = None
     if sobol_maps:
         if draws.config is None:
@@ -529,9 +429,7 @@ def run_conductivity_uq(
                 "Sobol maps need draws from a ConductivityUQConfig, whose tissues are "
                 "independent; these draws were supplied directly."
             )
-        expansion = map_expansion(draws.config.prior, draws.tags, sigmas_host)
-    sigmas = cp.asarray(sigmas_host)
-    sig_f32 = sigmas.astype(cp.float32)
+        expansion = map_expansion(draws.config.prior, draws.tags, sigmas)
     n_draws = draws.n_samples
 
     if pose is None:
@@ -548,30 +446,27 @@ def run_conductivity_uq(
     # One field shared by every draw, read nodally by the reconstruct and the harmonic recovery,
     # which average it onto the elements themselves where they need it.
     dadt_shared = dadt_nodes.reshape(-1, 1, 3)
-    b_base, b_tissue = _placement_rhs(ctx, pre, _dadt_node_to_elm(dadt_nodes, ctx.tet_nodes))
+    b_terms = _placement_rhs(ctx, pre, dadt_nodes)
 
     # Every draw solves against the hierarchy at the ensemble centre; a draw that misses
     # tolerance builds a matched one for itself (``pre.preconditioner_for``) and throws it away.
     center = draws.center
-    pcg = pre.solver.pcg
+    solver = pre.ctx.solver
     precond = pre.preconditioner_at_center(center)
 
     n_tet = int(ctx.tet_nodes.shape[0])
-    n_red = int(pre.idx.shape[0])
     stream = cp.cuda.get_current_stream().ptr
 
     # The solution at the ensemble centre is the reduced basis's first direction. Solves measure
     # convergence against ‖b‖, not the initial residual, so a warm-started draw still meets the same
     # accuracy criterion.
     coef_center = pre.affine_coefficients(center[None])[0]
-    b_center = cp.empty((n_red, 1), dtype=cp.float64)
-    _rhs_into(b_center, b_base, b_tissue, pre.idx, cp.asarray(center[None], dtype=cp.float32))
-    x_center = _solve_columns(
-        pre, precond, b_center, coef_center, pre.solver.tolerance, stream, 1
-    )[:, 0]
+    b_center = cp.empty((ctx.n_nodes, 1), dtype=cp.float32)
+    basis_expand(b_terms, cp.asarray(coef_center[:, None], dtype=cp.float32), b_center, stream)
+    x_center = _solve_columns(pre, precond, b_center, coef_center, solver.tolerance, stream, 1)
     del b_center
     basis = _ReducedBasis(
-        pre, precond, b_base, b_tissue, x_center, coef_center, draws.spread, stream, width
+        pre, precond, b_terms, x_center, coef_center, draws.spread, stream, width
     )
     del x_center
 
@@ -580,11 +475,10 @@ def run_conductivity_uq(
     # part's read is shared across the block. A short last block repeats its final draw, which
     # costs a column and changes nothing, since columns are independent and the repeat is never
     # read back. The loop's buffers are allocated after the basis, whose build is the larger
-    # peak, and rewritten in place per block. Each block's guess goes into x_blk, which the solve
-    # takes as its start before it writes the answer there.
-    b_blk = cp.empty((n_red, width), dtype=cp.float64)
-    x_blk = cp.empty((n_red, width), dtype=cp.float64)
-    v_blk = cp.zeros((ctx.n_nodes, width), dtype=cp.float64)
+    # peak, and rewritten in place per block.
+    b_blk = cp.empty((ctx.n_nodes, width), dtype=cp.float32)
+    x0_blk = cp.empty((ctx.n_nodes, width), dtype=cp.float32)
+    x_blk = cp.empty((ctx.n_nodes, width), dtype=cp.float64)
 
     # Only magnitudes reach a statistic. With no recovery the reconstruct writes them alone; an
     # element-consuming recovery reads the raw E and writes its own magnitudes.
@@ -661,76 +555,73 @@ def run_conductivity_uq(
     # operator: only the ratios matter, and the common scale is projected out of the distance. A
     # draw's own result does not depend on the block it lands in, so the order changes no draw;
     # the moments are summed in it.
-    log_ratio = cp.log(sigmas / cp.asarray(center)[None, :])
+    log_ratio = np.log(sigmas / center)
     if not pre.affine_has_base:
-        log_ratio = log_ratio - log_ratio.mean(axis=1, keepdims=True)
-    log_dist = cp.asnumpy(cp.sqrt((log_ratio**2).sum(axis=1)))
-    del log_ratio
-    schedule = np.argsort(log_dist, kind="stable").tolist()
+        log_ratio -= log_ratio.mean(axis=1, keepdims=True)
+    schedule = np.argsort(np.sqrt((log_ratio**2).sum(axis=1)), kind="stable")
     schedule_dev = cp.asarray(schedule)
-    # Every draw's warm-start coordinates at once: each is its own draw's arithmetic, so forming
-    # them together gives the same values and keeps the host off the path between blocks.
-    coords = cp.asarray(
-        basis.coefficients(pre.affine_coefficients(sigmas_host)), dtype=cp.float32
+    blocks = np.append(schedule, np.repeat(schedule[-1:], -n_draws % width)).reshape(-1, width)
+    # Every draw's coefficients and warm-start coordinates at once: each is its own draw's
+    # arithmetic, so forming them together gives the same values and keeps the host off the path
+    # between blocks.
+    coefs = pre.affine_coefficients(sigmas)
+    coef_blocks, coord_blocks = (
+        cp.asarray(a[blocks].swapaxes(1, 2), dtype=cp.float32, order="C")
+        for a in (coefs, basis.coefficients(coefs))
     )
-    for start in range(0, n_draws, width):
-        block = schedule[start : start + width]
+    for i, cols in enumerate(blocks):
+        start = i * width
+        block = cols[: n_draws - start]
         if stage is not None:
             magn_stat[:] = [stage[staged + c] for c in range(width)]
-        cols = block + [block[-1]] * (width - len(block))
         # Each column's right-hand side and initial guess are the arithmetic a lone draw gets,
         # column by column, so neither depends on which block the draw landed in.
-        _rhs_into(b_blk, b_base, b_tissue, pre.idx, sig_f32[cp.asarray(cols)])
-        coef = pre.affine_coefficients(sigmas_host[cols])
-        basis.guess_into(coords[cp.asarray(cols)], x_blk, stream)
-        _, rels, _ = pcg.solve_affine_block(
+        basis_expand(b_terms, coef_blocks[i], b_blk, stream)
+        basis.guess_into(coord_blocks[i], x0_blk, stream)
+        _, rels, _ = solver.pcg.solve(
             precond,
-            pre.terms,
             b_blk,
             x_blk,
-            coef,
-            pre.solver.tolerance,
-            pre.solver.max_iters,
+            solver.tolerance,
+            solver.max_iters,
             stream,
-            x_blk,
+            x0_blk,
+            pre.terms,
+            coefs[cols],
         )
         for c, k in enumerate(block):
-            if rels[c] <= pre.solver.tolerance:
+            if rels[c] <= solver.tolerance:
                 continue
             # Rare extreme draw: the shared preconditioner missed tolerance, so build one matched
             # to this sample and restart from the failed iterate against the draw's own operator,
             # discarding the hierarchy afterwards.
-            draw_precond = pre.preconditioner_for(sigmas_host[k])
-            b_red = cp.ascontiguousarray(b_blk[:, c : c + 1])
-            x_red = cp.ascontiguousarray(x_blk[:, c : c + 1])
-            retry_iters, retry_rels, _ = pcg.solve_affine_block(
+            draw_precond = pre.preconditioner_for(sigmas[k])
+            x_draw = cp.ascontiguousarray(x_blk[:, c : c + 1])
+            retry_iters, retry_rels, _ = solver.pcg.solve(
                 draw_precond,
-                pre.terms,
-                b_red,
-                x_red,
-                pre.affine_coefficients(sigmas_host[k : k + 1]),
-                pre.solver.tolerance,
-                pre.solver.max_iters,
+                cp.ascontiguousarray(b_blk[:, c : c + 1]),
+                x_draw,
+                solver.tolerance,
+                solver.max_iters,
                 stream,
-                x_red,
+                x_draw.astype(cp.float32),
+                pre.terms,
+                coefs[[k]],
             )
-            if not retry_rels[0] <= pre.solver.tolerance:
-                raise SolverConvergenceError(
-                    int(retry_iters), retry_rels[0], pre.solver.tolerance
-                )
-            x_blk[:, c] = x_red[:, 0]
+            if not retry_rels[0] <= solver.tolerance:
+                raise SolverConvergenceError(int(retry_iters), retry_rels[0], solver.tolerance)
+            x_blk[:, c] = x_draw[:, 0]
 
-        v_blk[pre.idx] = x_blk
         if not on_potential:
             reconstruct_e_nodal_block(
-                v_blk, ctx.tet_nodes, ctx.g, dadt_shared, e_bufs, magns, stream
+                x_blk, ctx.tet_nodes, ctx.g, dadt_shared, e_bufs, magns, stream
             )
         if recovery is not None and rec is not None:
             apply_recovery_into(
                 recovery,
                 rec,
                 elements=None if on_potential else e_bufs,
-                potential=v_blk,
+                potential=x_blk,
                 dadt_nodes=dadt_shared if on_potential else None,
                 tissues=tissues,
             )
@@ -741,7 +632,7 @@ def run_conductivity_uq(
         if stage is not None:
             stage_weights[:, staged : staged + len(block)] = weights[:, drawn]
             staged += len(block)
-            if staged + width > stage.shape[0] or start + width >= n_draws:
+            if staged + width > stage.shape[0] or i + 1 == len(blocks):
                 stage_weights[:, staged:] = 0.0
                 _add_coefficients(*stage_weights.shape)(
                     stage,
@@ -763,7 +654,7 @@ def run_conductivity_uq(
             metrics.roi_means(fields, rois, roi_out[: len(block)])
             roi_s[drawn] = roi_out[: len(block)]
 
-    del b_blk, x_blk, v_blk, e_bufs, magns, rec, magn_stat
+    del b_blk, x0_blk, x_blk, e_bufs, magns, rec, magn_stat
     std = cp.sqrt(squares / max(n_draws - 1, 1))
     floor = 1e-12 * float(mean.max()) if n_mom else 0.0
     cov = cp.where(mean > floor, std / mean, cp.float32(0.0))
@@ -803,7 +694,7 @@ def run_conductivity_uq(
         mean_field=None if gm.empty else gm.summarize(mean),
         n_samples=n_draws,
         perturbed_tags=tuple(pre.perturbed_tags),
-        sigma_samples=sigmas_host,
+        sigma_samples=sigmas,
         config=draws.config,
         vols=ctx.vols,
         tet_tags=ctx.tet_tags,

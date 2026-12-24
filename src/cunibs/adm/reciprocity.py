@@ -26,7 +26,7 @@ from cunibs.fem.solve import (
     DEFAULT_TOLERANCE,
     SolverContext,
     context_of,
-    solve_reduced,
+    solve_potential,
 )
 from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
@@ -116,11 +116,8 @@ def build_reciprocity(
     target = resolve_target(ctx, target)
     tree = source_tree(ctx)
     # The operator is the forward one, so its hierarchy is too.
-    solver = ctx.solver
-    rhs = cp.ascontiguousarray(_adjoint_rhs(ctx, target)[solver.idx], dtype=cp.float64)
-    n_dir = int(rhs.shape[1])
-    potentials = cp.zeros((ctx.n_nodes, n_dir), dtype=cp.float64)
-    potentials[solver.idx], _ = solve_reduced(solver, rhs, tolerance=tolerance)
+    potentials, _ = solve_potential(ctx.solver, _adjoint_rhs(ctx, target), tolerance=tolerance)
+    n_dir = int(potentials.shape[1])
     stream = cp.cuda.get_current_stream().ptr
     records = cp.empty((tree.n_records, tree_record_floats(n_dir)), dtype=cp.float32)
     adjoint_records(

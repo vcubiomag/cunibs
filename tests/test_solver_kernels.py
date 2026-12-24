@@ -8,6 +8,8 @@ an indexing or scaling error is caught at the kernel rather than at the pipeline
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import pytest
 
@@ -181,23 +183,23 @@ def test_dadt_block_matches_analytic_dipoles(cp, planar):
 
 
 @pytest.mark.realmesh
-def test_native_aggregation_is_a_valid_partition(cp, patch_subject):
-    """Every level must map fine rows onto [0, n_coarse) with no empty aggregate.
+def test_aggregation_is_a_valid_partition(cp, patch_subject, stiffness):
+    """Fine rows must map onto [0, n_coarse) with no empty aggregate.
 
     An empty aggregate would give P a zero column, making the coarse Galerkin operator
     singular and the dense coarse inverse meaningless.
     """
     from cunibs.fem.solve import aggregation_levels
 
-    a = patch_subject.context.solver.matrix()
-    levels, _ = aggregation_levels(a.indptr, a.indices, a.data.astype(cp.float32))
-    assert levels, "the patch should coarsen at least once"
-
-    for i, level in enumerate(levels):
-        agg = cp.asnumpy(level.aggregates)
-        assert agg.min() >= 0, f"level {i} has a negative aggregate id"
-        assert agg.max() < level.n_coarse, f"level {i} exceeds the declared coarse size"
-        assert np.unique(agg).size == level.n_coarse, f"level {i} has an empty aggregate"
+    a = stiffness(patch_subject.context)
+    levels, coarse = aggregation_levels(
+        a.indptr, a.indices, a.data.astype(cp.float32), dense_rows=16
+    )
+    sizes = [level.a.shape[0] for level in levels] + [coarse.shape[0]]
+    assert all(1 < below < above // 5 for above, below in itertools.pairwise(sizes)), sizes
+    for level in levels:
+        rows_per_column = cp.bincount(level.p.indices, minlength=level.p.shape[1])
+        assert int(rows_per_column.min()) > 0
 
 
 def test_a_launch_names_the_most_rows_its_grid_takes(cp):
@@ -389,9 +391,9 @@ def test_tet_lowest_node_matches_a_numpy_gather(cp, refined_cube_mesh):
 
 
 @pytest.mark.parametrize("tolerance", [float("nan"), -1e-6])
-def test_solve_grounded_rejects_a_tolerance_it_cannot_stop_on(cp, cube_subject, tolerance):
-    from cunibs.fem import solve_grounded
+def test_solve_potential_rejects_a_tolerance_it_cannot_stop_on(cp, cube_subject, tolerance):
+    from cunibs.fem import solve_potential
 
     solver = cube_subject.context.solver
     with pytest.raises(ValueError, match="tolerance must be"):
-        solve_grounded(solver, cp.zeros(solver.n), tolerance=tolerance)
+        solve_potential(solver, cp.zeros((solver.pcg.n, 1)), tolerance=tolerance)

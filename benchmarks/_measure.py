@@ -3,9 +3,8 @@
 Timings bracket the work with a full device synchronise. A stream or event sync is not enough:
 the solver runs on its own stream and joins it back with an event.
 
-The CG iteration is captured into a CUDA graph on its second iteration, keyed on the
-preconditioner and the block width, so the first calls after changing either are not
-representative. ``timed`` always warms up first.
+The first calls fill the allocators' pools and load the kernels, so ``timed`` always warms up
+first.
 """
 
 from __future__ import annotations

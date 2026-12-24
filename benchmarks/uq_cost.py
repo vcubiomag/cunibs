@@ -33,11 +33,10 @@ def _naive_draw(subject, coil, placement, operator, tags):
 
     # Internal: the assembly and solver setup a draw-specific operator needs.
     from cunibs.fem.assembly import TISSUE_CONDUCTIVITY, assemble_stiffness, gradient_operator
-    from cunibs.fem.solve import build_rhs_operator, ground_node_of, prepare_grounded_solver
+    from cunibs.fem.solve import build_rhs_operator, prepare_solver
 
     ctx = subject.context
     g, vols = gradient_operator(ctx.nodes_mm, ctx.tet_nodes)
-    ground = ground_node_of(ctx.nodes_mm)
     nominal = np.zeros(max(TISSUE_CONDUCTIVITY) + 1)
     for tag, s in TISSUE_CONDUCTIVITY.items():
         nominal[tag] = s
@@ -56,7 +55,7 @@ def _naive_draw(subject, coil, placement, operator, tags):
         )
         rebuilt = dataclasses.replace(
             ctx,
-            solver=prepare_grounded_solver(a, ground),
+            solver=prepare_solver(a),
             rhs_op=build_rhs_operator(
                 a, g, -(vols * cond), ctx.tet_nodes, ctx.node2corner_ptr, ctx.node2corner_idx
             ),

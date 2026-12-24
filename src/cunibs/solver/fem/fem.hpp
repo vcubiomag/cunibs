@@ -167,29 +167,14 @@ void launch_accumulate_moments(const Pack<const float>& fields, int k, const int
                                int count, float* mean, float* squares, int n,
                                cudaStream_t stream);
 
-// out (n, k) fp64 = a s^T for fp32 a (n, p) and s (k, p), each entry summed in fp32 in term order.
-void launch_row_dot_f32(const float* a, const float* s, double* out, int n, int p, int k,
-                        cudaStream_t stream);
-
-// out (m, k) = v^T w for a tall, narrow fp64 v (n, m), with w given as column pieces in order, each
-// (n, k_i) or, transposed, (k_i, n). With `upper` (k == m) only a <= b is summed and mirrored.
-// Every entry is summed in an order set by n alone. work holds gram_work_size(m, k) doubles.
-inline constexpr int kGramMaxCols = 32;
-inline constexpr int kGramMaxPieces = 4;
-struct GramPieces {
-    const double* ptr[kGramMaxPieces];
-    int k[kGramMaxPieces];
-    bool transposed[kGramMaxPieces];
-    int n_pieces;
-};
-std::size_t gram_work_size(int m, int k);
-void launch_gram(const double* v, int n, int m, const GramPieces& w, bool upper, double* work,
-                 double* out, cudaStream_t stream);
-// x0 (n, k) = q (q^T b) for an A-orthonormal fp32 basis q (n, m) and b (n, k), each column's
-// arithmetic independent of k. work holds sweep_seed_work_size(n, m, k) doubles.
-std::int64_t sweep_seed_work_size(int n, int m, int k);
-void launch_sweep_seed(const float* q, const double* b, int n, int m, int k, double* work,
-                       double* x0, cudaStream_t stream);
+// y (m, k) = q^T b for q (n, m), b (n, k), all fp32, k <= kMaxStageBlock and each column's
+// arithmetic independent of k. partials (tiles, m, k) is scratch: the rows are summed in `tiles`
+// runs.
+void launch_basis_project(const float* q, const float* b, int n, int m, int k, int tiles,
+                          float* partials, float* y, cudaStream_t stream);
+// out (n, k) = q y for q (n, m) and y (m, k), under the same rules.
+void launch_basis_expand(const float* q, const float* y, int n, int m, int k, float* out,
+                         cudaStream_t stream);
 
 // An octree of point sources (tree.cu), mm about its centre. rec holds a record per source, a
 // position and n_dir weight vectors in tree_record_floats(n_dir) floats, then the

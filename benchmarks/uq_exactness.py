@@ -50,10 +50,11 @@ def run(ctx: _run.Context) -> dict:
         peak = r.percentile_samples["p99.9"]
         return peak, r.roi_samples["roi"], r.center_of_gravity_samples, r.mean_magnE
 
-    production = pre.solver.tolerance
+    solver = subject.context.solver
+    production = solver.tolerance
     peak, roi_mean, cog, mean = ensemble(pre)
     # Draws stop by the rule of the solver they run on, so the reference is set there.
-    pre.solver.tolerance = REFERENCE_TOLERANCE
+    solver.tolerance = REFERENCE_TOLERANCE
     peak_t, roi_mean_t, cog_t, mean_t = ensemble(pre)
 
     return {

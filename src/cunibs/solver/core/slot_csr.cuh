@@ -6,20 +6,21 @@
 
 #include <cstdint>
 
-// Column encoding for the CSRs the solve streams every iteration: the fp64 CG operator and every
-// V-cycle level. A node's neighbours sit close to it in the spatially ordered numbering, so a
-// column is stored as a 15-bit signed offset from its row, which covers 96% of a head mesh's
-// nonzeros and makes the column stream half the bytes of an int32 index.
+// The layout of the sparse operators the solve streams: the CG's and every V-cycle level's. Each is
+// a conductivity operator, whose rows sum to zero, so a row's product is
+//     (A x)_i = sum_{j != i} a_ij (x_j - x_i)
+// and the diagonal is not stored. The difference form is what makes fp32 enough: summed as a_ij x_j
+// the terms of a smooth x cancel down to a small fraction of their size, and their rounding leaves
+// A x with a relative error near 1e-5.
 //
-// The rest are the jumps a space-filling curve makes across its own cell boundaries. Such a
-// column takes two consecutive slots, high half then low half, 14 bits each, and the second slot
-// carries a zero value. The top two bits tag the three kinds, so every slot decodes on its own:
-//     00, 11   near: the offset itself, in [-16384, 16383]
+// A node's neighbours sit close to it in the spatially ordered numbering, so a column is one 16-bit
+// slot holding its offset from the row, which covers 96% of a head mesh's nonzeros. The rest are
+// the jumps a space-filling curve makes across its own cell boundaries. Such a column takes two
+// consecutive slots of 14 bits each, tagged in the top two bits:
+//     00, 11   near: the offset, in [-16384, 16383]
 //     10       far, high half
 //     01       far, low half
-// A low-half slot decodes to its own row. Its value is zero, so the term it adds is a signed zero
-// and no sum changes; what matters is that every kernel walks the same slots in the same lanes,
-// which keeps the CG kernels' association, and so block-width invariance, intact.
+// A low-half slot decodes to its own row, so the difference it multiplies is exactly zero.
 
 constexpr int kSlotNearMin = -16384;
 constexpr int kSlotNearMax = 16383;
@@ -28,128 +29,142 @@ constexpr int kSlotHalfMask = (1 << kSlotHalfBits) - 1;
 // Columns a far pair can address.
 constexpr std::int64_t kSlotMaxColumns = std::int64_t{1} << (2 * kSlotHalfBits);
 
-__device__ __forceinline__ int slot_column(const std::int16_t* __restrict__ cols, int j, int row) {
-    const int c = cols[j];
-    if (c > kSlotNearMax) return row;
-    if (c >= kSlotNearMin) return row + c;
-    return ((c & kSlotHalfMask) << kSlotHalfBits) | (cols[j + 1] & kSlotHalfMask);
+__device__ __forceinline__ bool slot_is_near(int row, int col) {
+    return col - row >= kSlotNearMin && col - row <= kSlotNearMax;
 }
 
-// The columns of the U slots j, j + stride, ... of one row, the slots at or past `end` left as the
-// row itself, read from cols less `off` (a staged copy starting at slot off). Every column load of
-// the round is issued before any is decoded, and a far pair's low half is a predicated load, not a
-// branch: a branch between the steps would hold each step's gather behind the one before it,
-// leaving a lane one load in flight where the bandwidth of a large GPU needs several.
-template <int U>
-__device__ __forceinline__ void slot_columns(const std::int16_t* __restrict__ cols, int row, int j,
-                                             int stride, int end, int (&col)[U], int (&c)[U],
-                                             int off = 0) {
-#pragma unroll
-    for (int u = 0; u < U; ++u) c[u] = (j + u * stride < end) ? cols[j + u * stride - off] : 0;
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-        const bool far_pair = c[u] < kSlotNearMin;
-        const int lo = far_pair ? cols[j + u * stride + 1 - off] : 0;
-        col[u] = c[u] > kSlotNearMax
-                     ? row
-                     : (far_pair
-                            ? (((c[u] & kSlotHalfMask) << kSlotHalfBits) | (lo & kSlotHalfMask))
-                            : row + c[u]);
+// The column of a slot of `row` that holds c, given the slot after it. Selects throughout, since a
+// branch per slot costs the products more than the arithmetic it skips.
+__device__ __forceinline__ int slot_column(int row, int c, int next) {
+    const int pair = ((c & kSlotHalfMask) << kSlotHalfBits) | (next & kSlotHalfMask);
+    const int col = c >= kSlotNearMin ? row + c : pair;
+    return c > kSlotNearMax ? row : col;
+}
+
+// Four consecutive elements read in one load, V being their vector type. They stay as loaded: an
+// element decoded where it is used holds fewer registers than four decoded ahead.
+template <typename V>
+struct Quad {
+    V v;
+    __device__ __forceinline__ explicit Quad(const void* p) : v(*static_cast<const V*>(p)) {}
+    __device__ __forceinline__ auto operator[](int u) const {
+        return u == 0 ? v.x : u == 1 ? v.y : u == 2 ? v.z : v.w;
     }
+};
+constexpr int kQuad = 4;
+
+// Rows of K values a lane gathers before it folds the first. More of them hide more latency, but
+// each holds its values in registers, and past some 32 registers a thread fewer warps fit on an SM.
+template <int K>
+constexpr int kRowsInFlight = K <= 2 ? 4 : 2;
+
+// Every TPR-th aligned quad of a row's slots [begin, end) from the s-th, summed as
+// weights(j)(u)[c] (x_j - x_i)[c] for K columns, u being a slot's place in the quad at j and
+// load(node) x's K values there. The quad at either end of the row can hold slots of the next one
+// along. They read as the row's own node, whose difference is exactly zero.
+template <int K, int TPR, typename Load, typename Weights>
+__device__ __forceinline__ cuda::std::array<float, K> slot_sum(
+    const std::int16_t* __restrict__ cols, int begin, int end, int row, int s, Load&& load,
+    Weights&& weights) {
+    constexpr int kFlight = kRowsInFlight<K>;
+    const auto xi = load(row);
+    cuda::std::array<float, K> sum{};
+    for (int j = (begin & -kQuad) + kQuad * s; j < end; j += kQuad * TPR) {
+        const Quad<short4> c(cols + j);
+        const int after = c[3] < kSlotNearMin ? cols[j + kQuad] : 0;
+        const auto weight = weights(j);
+#pragma unroll
+        for (int h = 0; h < kQuad; h += kFlight) {
+            cuda::std::array<float, K> w[kFlight], xj[kFlight];
+#pragma unroll
+            for (int f = 0; f < kFlight; ++f) {
+                const int u = h + f;
+                const bool own = j + u >= begin && j + u < end;
+                const int col = slot_column(row, c[u], u < 3 ? c[u + 1] : after);
+                w[f] = weight(u);
+                xj[f] = load(own ? col : row);
+            }
+#pragma unroll
+            for (int f = 0; f < kFlight; ++f) {
+#pragma unroll
+                for (int k = 0; k < K; ++k) sum[k] = fmaf(w[f][k], xj[f][k] - xi[k], sum[k]);
+            }
+        }
+    }
+    return sum;
 }
 
-template <int U>
-__device__ __forceinline__ void slot_columns(const std::int16_t* __restrict__ cols, int row, int j,
-                                             int stride, int end, int (&col)[U], int off = 0) {
-    int c[U];
-    slot_columns<U>(cols, row, j, stride, end, col, c, off);
-}
-
-// Whether this device's SMs hold at most 1536 resident threads (sm_75, sm_86/87/89, sm_120/121).
-// There the operator kernels run out of warps before bandwidth, and rounds of several slots per
-// lane, all of their loads in flight together, buy back the parallelism; an SM of 2048 threads
-// (sm_70/80/90/100) already has it, and the rounds' registers cost it occupancy instead.
-#if defined(__CUDA_ARCH__) &&                                               \
-    (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 860 || __CUDA_ARCH__ == 870 || \
-     __CUDA_ARCH__ == 890 || __CUDA_ARCH__ >= 1200)
-constexpr bool kFewWarpsPerSm = true;
-#else
-constexpr bool kFewWarpsPerSm = false;
-#endif
-
-// Slots a lane takes per round of a row loop over (n, K) operands with TPR lanes a row, all of
-// their loads in flight together. A round keeps each lane's slots in the order the plain strided
-// loop takes them, so the sums do not change, and whether a kernel rounds never moves a result. A
-// wide-row level is L2-resident and its lanes walk several slots each, so rounding shortens the
-// chain of round trips everywhere; a narrow-row level rounds only on SMs short of warps. A wide K
-// already gathers K floats per slot, and its round would cost the registers the occupancy floors
-// leave.
+// A thread's part in a kernel that sums over the entries of each of n rows, for K columns with TPR
+// threads to a row. A thread carries at most four columns, which is what one load returns. A row of
+// eight is split between adjacent threads, which then read each cache line once between them where
+// one thread would read it twice, and each takes two threads' shares of the entries. So a column's
+// sum has the same order at every K, and a placement the same field at every block width.
 template <int K, int TPR>
-constexpr int kRoundSlots =
-    (kFewWarpsPerSm || TPR >= 16) ? ((K <= 2) ? 4 : (K == 4 ? 2 : 1)) : 1;
+struct RowLane {
+    static constexpr int kColumns = K < 4 ? K : 4;
+    static constexpr int kHalves = K / kColumns;
+    using Values = cuda::std::array<float, kColumns>;
 
-// acc plus the term a slot adds: in the plain form v x_col; in the difference form (DIFF)
-// v (x_col - x_row), except for the diagonal slot (raw column 0), which holds the row's sum.
-template <bool DIFF>
-__device__ __forceinline__ float slot_term(int raw, float v, float xc, float xr, float acc) {
-    if constexpr (DIFF) return __fmaf_rn(v, (raw == 0) ? xc : xc - xr, acc);
-    return __fmaf_rn(v, xc, acc);
-}
+    int row, lane, half;
+    bool in;
 
-__device__ __forceinline__ float slot_value(float v) { return v; }
-__device__ __forceinline__ float slot_value(__half v) { return __half2float(v); }
-
-// One warp fraction per row of an fp32 or fp16 slot CSR: strided partial products over the row's
-// nonzeros, then a fixed-order shuffle reduction leaving the row total in lane 0. Threads whose
-// row is past the end still reach the shuffle with zero accumulators, which is why the mask is the
-// full warp. The fixed order is what keeps an apply run-to-run deterministic.
-//
-// TPR is a template argument so the strided loop and the shuffle tree fold. It is a property of
-// the operator and never of K, which is what keeps a placement's result identical at every block
-// width.
-template <int K, int TPR, bool DIFF, class V>
-__device__ __forceinline__ void row_spmv(int n, const int* __restrict__ row_ptr,
-                                         const std::int16_t* __restrict__ cols,
-                                         const V* __restrict__ vals,
-                                         const float* __restrict__ x, int row, int lane,
-                                         cuda::std::array<float, K>& sum) {
-    constexpr int U = kRoundSlots<K, TPR>;
-    sum = {};
-    if (row < n) {
-        const WidthView<const float, K> xv_rows(x, n);
-        cuda::std::array<float, K> xr{};
-        if constexpr (DIFF) load_row<K>(&xv_rows(row, 0), xr);
-        const int row_e = row_ptr[row + 1];
-        if constexpr (U == 1) {
-            for (int j = row_ptr[row] + lane; j < row_e; j += TPR) {
-                const float v = slot_value(vals[j]);
-                const int raw = DIFF ? cols[j] : 0;
-                cuda::std::array<float, K> xv;
-                load_row<K>(&xv_rows(slot_column(cols, j, row), 0), xv);
-#pragma unroll
-                for (int c = 0; c < K; ++c) sum[c] = slot_term<DIFF>(raw, v, xv[c], xr[c], sum[c]);
-            }
-        }
-        for (int j = row_ptr[row] + lane; U > 1 && j < row_e; j += U * TPR) {
-            int col[U], raw[U];
-            slot_columns<U>(cols, row, j, TPR, row_e, col, raw);
-            float v[U];
-            cuda::std::array<float, K> xv[U];
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                const bool in = j + u * TPR < row_e;
-                v[u] = in ? slot_value(vals[j + u * TPR]) : 0.0f;
-                if (in) load_row<K>(&xv_rows(col[u], 0), xv[u]);
-            }
-#pragma unroll
-            for (int u = 0; u < U; ++u) {
-                if (j + u * TPR < row_e) {
-#pragma unroll
-                    for (int c = 0; c < K; ++c)
-                        sum[c] = slot_term<DIFF>(raw[u], v[u], xv[u][c], xr[c], sum[c]);
-                }
-            }
-        }
+    __device__ __forceinline__ explicit RowLane(int n) {
+        const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        row = i / TPR;
+        lane = i % TPR;
+        half = lane % kHalves;
+        in = row < n;
     }
-    warp_reduce_sum<TPR>(sum);
+
+    // The thread's columns of node's row of a (n, K) array.
+    __device__ __forceinline__ Values load(const float* p, int node) const {
+        return load_row<kColumns>(p, std::int64_t{node} * kHalves + half);
+    }
+    __device__ __forceinline__ void store(float* p, const Values& v) const {
+        store_row<kColumns>(p, std::int64_t{row} * kHalves + half, v);
+    }
+
+    // Whether the thread is one of those that sum() leaves the row's total in.
+    __device__ __forceinline__ bool leads() const { return in && lane < kHalves; }
+
+    // share(s) is the sum over every TPR-th entry of the row from the s-th on.
+    template <typename Share>
+    __device__ __forceinline__ Values sum(Share&& share) const {
+        Values total{};
+        if (in) {
+            total = share(lane / kHalves);
+            if constexpr (kHalves == 2) {
+                const Values rest = share(lane / 2 + TPR / 2);
+#pragma unroll
+                for (int c = 0; c < kColumns; ++c) total[c] += rest[c];
+            }
+        }
+        warp_reduce_sum<TPR, kHalves>(total);
+        return total;
+    }
+};
+
+// Folds the threads' values for K columns into one partial per column and block, [column][block]. A
+// thread holds all K, or the half its RowLane carries. The tree within a warp runs in the values'
+// own precision, since fp64 runs at a sixty-fourth of fp32 on a GeForce part. Its order is fixed
+// and the same at every K, which is what makes a solve repeat from run to run and across block
+// widths.
+template <int K, typename T, cuda::std::size_t C>
+__device__ __forceinline__ void block_partials(cuda::std::array<T, C>& v,
+                                               double* __restrict__ partials, int n_blocks) {
+    constexpr int kWarps = kBlock / kWarp;
+    constexpr int kHalves = K / C;
+    __shared__ T s[kWarps][K];
+    warp_reduce_sum<kWarp, kHalves>(v);
+    if (const int half = threadIdx.x % kWarp; half < kHalves) {
+#pragma unroll
+        for (int c = 0; c < K / kHalves; ++c) s[threadIdx.x / kWarp][half * C + c] = v[c];
+    }
+    __syncthreads();
+    if (threadIdx.x < K) {
+        double total = 0.0;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) total += s[w][threadIdx.x];
+        partials[static_cast<std::int64_t>(threadIdx.x) * n_blocks + blockIdx.x] = total;
+    }
 }

@@ -43,9 +43,8 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/bindings.cpp
   src/cunibs/solver/amg/solver.cpp
   src/cunibs/solver/amg/vcycle.cu
-  src/cunibs/solver/amg/aggregate.cu
   src/cunibs/solver/amg/block_cg.cu
-  src/cunibs/solver/amg/l1.cu
+  src/cunibs/solver/amg/coarsen.cu
   src/cunibs/solver/amg/slot_csr.cu
   src/cunibs/solver/fem/gradient.cu
   src/cunibs/solver/fem/pattern.cu
@@ -57,9 +56,8 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/fem/raycast.cu
   src/cunibs/solver/fem/skin.cu
   src/cunibs/solver/fem/tree.cu
-  src/cunibs/solver/fem/moments.cu
   src/cunibs/solver/fem/region_stats.cu
-  src/cunibs/solver/fem/seed.cu
+  src/cunibs/solver/fem/warm_start.cu
   src/cunibs/solver/coil/dadt.cu
   src/cunibs/solver/coil/dadt_element.cu
   src/cunibs/solver/coil/place.cu

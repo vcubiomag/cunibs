@@ -32,9 +32,6 @@ using TriVertView =
 template <typename T, typename Index = int>
 using TetGradView =
     cuda::std::mdspan<T, cuda::std::extents<Index, cuda::std::dynamic_extent, 4, 3>>;
-// Dense row-major with both extents known only at run time.
-template <typename T>
-using Mat2View = cuda::std::mdspan<T, cuda::std::dextents<std::int64_t, 2>>;
 // (n, K) row-major with K a compiled width. The CG and V-cycle operands are these.
 template <typename T, int K>
 using WidthView =

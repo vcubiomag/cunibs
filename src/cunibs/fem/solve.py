@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
 
@@ -10,6 +9,8 @@ import cupy as cp
 import cupyx.scipy.sparse as csp
 import numpy as np
 import numpy.typing as npt
+from cupy.cuda.device import get_cusparse_handle
+from cupy_backends.cuda.libs import cusparse
 
 from cunibs._memory import Arena, build_arena
 from cunibs.fem.assembly import (
@@ -30,11 +31,10 @@ from cunibs.solver import (
     BLOCK_SIZES,
     NativeVCycle,
     PcgAmgSolver,
-    l1_dinv,
+    aggregate_rows,
     reconstruct_e_nodal_block,
     rhs_operator_apply,
     rhs_operator_fill,
-    select_size4,
     skin_normals,
     tet_lowest_node,
 )
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
     from cunibs.fem.sweep import SweepBasis
     from cunibs.simulation import Subject
+    from cunibs.solver import AffineTerms
 
 # Stopping criterion of the mixed PCG: ||r||_2 / ||b||_2 <= DEFAULT_TOLERANCE, on the fp64
 # residual. The solve error it leaves, 2.4e-6 relative L2 in gray matter at worst over six heads,
@@ -63,245 +64,152 @@ def _csr_f32(a: csp.csr_matrix) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
     )
 
 
-def _l1_dinv(a: csp.csr_matrix) -> cp.ndarray:
-    """l1-Jacobi smoother scaling: 1 / d, with d_i = sign(a_ii) * sum_j |a_ij|.
+def _aggregate(a: csp.csr_matrix) -> tuple[cp.ndarray, cp.ndarray, int]:
+    """The l1-Jacobi scaling of ``a``, the coarse row each of its rows joins, and how many there
+    are.
 
-    The diagonal is included in the L1 norm and the sign follows the diagonal, which is what
-    keeps the smoother positive definite and so the whole V-cycle a valid PCG preconditioner.
-
-    Including the diagonal in the row sum is also what bounds the smoother's spectrum. For SPD
-    ``a``, ``D - A`` is weakly diagonally dominant with a non-negative diagonal, hence PSD, so
+    The scaling is 1 / d, with d_i = sign(a_ii) * sum_j |a_ij|. The sign follows the diagonal,
+    which is what keeps the smoother positive definite and so the whole V-cycle a valid PCG
+    preconditioner. Including the diagonal in the sum is what bounds the smoother's spectrum: for
+    SPD ``a``, ``D - A`` is weakly diagonally dominant with a non-negative diagonal, hence PSD, so
     ``rho(D^-1 A) <= 1`` on every level with no estimate needed. Both the Chebyshev interval in
     vcycle.cu and the damping below rest on that bound.
-
-    The row sum is a kernel so that its summation order is fixed by the CSR: dinv scales every
-    entry of the smoothed prolongator and reaches every V-cycle level, so any drift in it reaches
-    the whole hierarchy. See l1.cu.
     """
     dinv = cp.empty(a.shape[0], dtype=cp.float32)
-    l1_dinv(*_csr_f32(a), dinv, cp.cuda.get_current_stream().ptr)
-    return dinv
+    agg = cp.empty(a.shape[0], dtype=cp.int32)
+    n_coarse = aggregate_rows(*_csr_f32(a), dinv, agg, cp.cuda.get_current_stream().ptr)
+    return dinv, agg, n_coarse
+
+
+def _product(a: csp.csr_matrix, b: csp.csr_matrix) -> csp.csr_matrix:
+    """``a b`` with sorted rows, on the current stream.
+
+    CuPy sets the stream of its cuSPARSE handle in every call but this one, so a thread's first
+    product would run on the default stream, in no order with the work before and after it.
+    """
+    cusparse.setStream(get_cusparse_handle(), cp.cuda.get_current_stream().ptr)
+    c = a @ b
+    # cuSPARSE does not promise an order within a row.
+    c.sum_duplicates()
+    return c
 
 
 # Damping for the prolongator smoother: 4 / (3 rho) minimises the largest eigenvalue the
-# smoothed basis leaves behind over [0, rho], and rho <= 1 by the bound in _l1_dinv.
+# smoothed basis leaves behind over [0, rho], and rho <= 1 by the bound in _aggregate.
 _SA_DAMPING = 4.0 / 3.0
 
 
-def _tentative_prolongator(agg: cp.ndarray, n_coarse: int) -> csp.csr_matrix:
-    """Piecewise-constant P over the aggregates, columns normalised to unit 2-norm.
-
-    The near-nullspace of a conductivity operator is the constant, so one column per aggregate
-    carrying the constant over it is the coarse basis to build from. Normalising rescales the
-    coarse unknowns rather than changing the space they span, and keeps the Galerkin operator's
-    rows on one scale when aggregates differ in size.
-    """
-    n = int(agg.shape[0])
-    # cp.bincount is unsafe here, as csr_offsets says; integer atomics count exactly in any order.
-    counts = cp.zeros(n_coarse, dtype=cp.int32)
-    cp.add.at(counts, agg, 1)
-    counts = counts.astype(cp.float32)
-    scale = cp.reciprocal(cp.sqrt(counts))
-    return csp.csr_matrix(
-        (scale[agg], agg, cp.arange(n + 1, dtype=cp.int32)), shape=(n, n_coarse)
-    )
-
-
-def _smooth_prolongator(
-    a: csp.csr_matrix, p_tent: csp.csr_matrix, dinv: cp.ndarray
+def _prolongator(
+    a: csp.csr_matrix, dinv: cp.ndarray, agg: cp.ndarray, n_coarse: int
 ) -> csp.csr_matrix:
-    """One damped Jacobi pass on the tentative prolongator: P = (I - (4/3) D^-1 A) P_tent.
+    """The piecewise-constant map from the aggregates to the rows, after one damped Jacobi pass:
+    P = (I - (4/3) D^-1 A) T.
 
     Smoothing gives each coarse basis function support that overlaps its neighbours' and a
     smooth profile across it, so the coarse space can represent the error the smoother leaves
     behind. It costs fill, in P and again in the Galerkin product built from it.
+
+    ``T`` reproduces the constant, the nullspace of a conductivity operator, and so does ``P``,
+    since A 1 = 0. Every Galerkin operator therefore has rows that sum to zero too.
     """
-    ap = a @ p_tent
-    scaled = csp.csr_matrix(
-        (ap.data * cp.repeat(dinv, cp.diff(ap.indptr)), ap.indices, ap.indptr), shape=ap.shape
+    n = a.shape[0]
+    row = cp.repeat(cp.arange(n, dtype=cp.int32), cp.diff(a.indptr))
+    values = (a.indices == row) - cp.float32(_SA_DAMPING) * dinv[row] * a.data
+    smooth = csp.csr_matrix((values, a.indices, a.indptr), shape=a.shape)
+    tentative = csp.csr_matrix(
+        (cp.ones(n, dtype=cp.float32), agg, cp.arange(n + 1, dtype=cp.int32)),
+        shape=(n, n_coarse),
     )
-    p = (p_tent - cp.float32(_SA_DAMPING) * scaled).tocsr()
-    p.sum_duplicates()
-    return p
+    return _product(smooth, tentative)
 
 
-def _galerkin(a: csp.csr_matrix, p: csp.csr_matrix) -> csp.csr_matrix:
-    """A_{l+1} = P^T A_l P."""
-    coarse = (p.T.tocsr() @ a @ p).tocsr()
-    coarse.sum_duplicates()
-    return coarse
-
-
-@dataclass(frozen=True)
-class AggregationParams:
-    """Hierarchy shape controls.
-
-    ``min_coarse_rows`` is the smallest coarse space an aggregation may produce: it applies to the
-    *next* level's size. ``dense_rows`` ends the hierarchy at the first level that small, which
-    is solved through its dense inverse, O(n^2) memory.
-    """
-
-    min_coarse_rows: int = 128
-    max_levels: int = 50
-    # A level this small is the coarsest and is solved densely, which costs one product with its
-    # inverse (64 MB at the limit) where smoothing it costs eight latency-bound launches per cycle.
-    dense_rows: int = 4096
-    # Pairwise passes composed into one level's aggregation. See _aggregate: smoothed
-    # aggregation over a single pass does not fit in memory on a head mesh.
-    rounds: int = 2
-
-
-@dataclass(frozen=True)
-class SmootherParams:
-    """Chebyshev smoother shape, over the interval ``[1 / lower_ratio, 1]``.
-
-    The top of that interval is the analytic bound ``rho(D^-1 A) <= 1`` that the l1 diagonal
-    gives (see ``_l1_dinv``), not an estimate, so no ``lower_ratio > 1`` can push the effective
-    weight to ``2 / rho``: the smoother is A-convergent and the V-cycle SPD by construction, at
-    every level and on every mesh.
-
-    ``degree`` is how many terms the polynomial runs. Degree 1 is relaxed Jacobi at the
-    interval's optimal weight; each further degree adds one SpMV-shaped kernel per level per
-    sweep, and degree 2 buys back more than that in iterations.
-    """
-
-    degree: int = 2
-    lower_ratio: float = 12.0
-
-
-def _select_once(a: csp.csr_matrix, stream: int) -> tuple[cp.ndarray, int]:
-    """One pairwise pass of the AMGx SIZE_4 selector over ``a``."""
-    agg = cp.empty(a.shape[0], dtype=cp.int32)
-    n_coarse = select_size4(*_csr_f32(a), agg, stream)
-    return agg, n_coarse
-
-
-def _aggregate(
-    a: csp.csr_matrix, params: AggregationParams, stream: int
-) -> tuple[cp.ndarray | None, int]:
-    """Compose ``params.rounds`` pairwise passes into one level's aggregate map.
-
-    SIZE_4 already pairs twice, so a single pass gives aggregates of ~4 and a coarsening ratio
-    of ~4.2, which is far too fine for smoothed aggregation in 3D: a fine row's ~14 neighbours
-    land in ~8 distinct aggregates, so the smoothed P carries ~8 nonzeros per row against a
-    coarse space only 4.2x smaller, and the Galerkin product densifies until a head mesh runs
-    out of memory one level down.
-
-    Composing passes fixes it from both ends. Bigger aggregates mean a row's neighbours fall
-    into fewer of them, so P gets *sparser* per row as the coarse space shrinks faster. The
-    intermediate operators exist only to aggregate on, so they are built with the cheap
-    tentative P and thrown away.
-
-    Returns ``(None, n_rows)`` when the level cannot coarsen.
-    """
-    cur = a
-    agg: cp.ndarray | None = None
-    n_coarse = a.shape[0]
-    for round_i in range(params.rounds):
-        step, nc = _select_once(cur, stream)
-        if nc == cur.shape[0] or nc < params.min_coarse_rows:
-            break
-        agg = step if agg is None else step[agg]
-        n_coarse = nc
-        if round_i + 1 < params.rounds:
-            cur = _galerkin(cur, _tentative_prolongator(step, nc))
-    return agg, n_coarse
+# A level this small is the coarsest and is solved densely, which costs one product with its inverse
+# (32 MB at the limit) where smoothing it costs several latency-bound launches per cycle.
+_DENSE_ROWS = 4096
 
 
 class AggregationLevel(NamedTuple):
-    """One coarsening step of the hierarchy, with its smoother's l1 diagonal."""
+    """One coarsening step of the hierarchy: its matrix, l1-Jacobi scaling, prolongator and the
+    prolongator's transpose, all with sorted rows."""
 
     a: csp.csr_matrix
-    aggregates: cp.ndarray
-    p: csp.csr_matrix
     dinv: cp.ndarray
-
-    @property
-    def n_coarse(self) -> int:
-        return int(self.p.shape[1])
+    p: csp.csr_matrix
+    r: csp.csr_matrix
 
 
 def aggregation_levels(
     row_ptr: cp.ndarray,
     col_idx: cp.ndarray,
     values_f32: cp.ndarray,
-    params: AggregationParams | None = None,
+    dense_rows: int = _DENSE_ROWS,
 ) -> tuple[list[AggregationLevel], csp.csr_matrix]:
-    """Coarsen until the dense-solve floor; return the per-level operators and the coarsest.
+    """Coarsen at least once, and until a level has at most ``dense_rows`` rows or can coarsen no
+    further.
 
-    Levels come out finest first. Coarsening stops when a level cannot coarsen at all or the
-    next level would undershoot ``min_coarse_rows``; that level is discarded and its matrix
-    becomes the coarsest.
-
-    Each level's prolongator is built here rather than by the caller because the next level's
-    operator is the Galerkin product over it, so the transfer and the coarse operator have to
-    agree.
+    Returns the levels above that one, finest first, and its matrix.
     """
-    if params is None:
-        params = AggregationParams()
     n = int(row_ptr.shape[0]) - 1
     a = csp.csr_matrix((values_f32, col_idx, row_ptr), shape=(n, n))
-    stream = cp.cuda.get_current_stream().ptr
     levels: list[AggregationLevel] = []
-    for _ in range(params.max_levels):
-        if a.shape[0] <= max(params.min_coarse_rows, params.dense_rows):
+    while a.shape[0] > dense_rows or not levels:
+        dinv, agg, n_coarse = _aggregate(a)
+        if n_coarse == a.shape[0]:
             break
-        agg, n_coarse = _aggregate(a, params, stream)
-        if agg is None:
-            break
-        dinv = _l1_dinv(a)
-        p = _smooth_prolongator(a, _tentative_prolongator(agg, n_coarse), dinv)
-        levels.append(AggregationLevel(a, agg, p, dinv))
-        a = _galerkin(a, p)
+        p = _prolongator(a, dinv, agg, n_coarse)
+        r = p.T.tocsr()
+        levels.append(AggregationLevel(a, dinv, p, r))
+        a = _product(_product(r, a), p)
     return levels, a
+
+
+def _coarse_inverse(a: cp.ndarray) -> cp.ndarray:
+    """A symmetric ``m`` with ``a m a = a`` for a dense symmetric ``a`` whose nullspace is the
+    constant.
+
+    The diagonal of a coarse matrix spans six decades and more, so what is inverted is ``a`` over
+    the square roots ``s`` of its diagonal. The nullspace of that is ``s``, and adding the projector
+    onto it changes the inverse by the projector alone.
+    """
+    if a.shape[0] == 1:
+        # What is left of a single node's matrix is rounding error about zero.
+        return cp.zeros_like(a)
+    s = cp.sqrt(cp.diag(a))
+    over = cp.outer(1.0 / s, 1.0 / s)
+    null = cp.outer(s, s) / cp.trace(a)
+    return (cp.linalg.inv(a * over + null) - null) * over
 
 
 def build_native_vcycle(
     row_ptr: cp.ndarray,
     col_idx: cp.ndarray,
     values_f32: cp.ndarray,
-    params: AggregationParams | None = None,
-    smoother: SmootherParams | None = None,
+    dense_rows: int = _DENSE_ROWS,
 ) -> NativeVCycle:
-    """Build the fp32 V-cycle preconditioner: aggregate, then upload each level's operators.
+    """Build the V-cycle preconditioner: aggregate, then upload each level's operators.
 
-    P and R = P^T both go up as sorted CSR, which is what fixes the summation order inside the
-    prolongate and restrict kernels: they walk their rows in index order.
+    The transfer kernels add up a row in the order it is stored, so the results are reproducible
+    because the rows are sorted.
 
     The V-cycle copies every level into memory of its own, so no CuPy array outlives the build and
     all of it runs in an arena: a rebuild inside a caller's scratch allocator leaves nothing there.
     """
-    if smoother is None:
-        smoother = SmootherParams()
+
+    def half(m: csp.csr_matrix) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+        ptr, cols, vals = _csr_f32(m)
+        return ptr, cols, vals.astype(cp.float16)
+
     with build_arena():
-        levels, coarse = aggregation_levels(row_ptr, col_idx, values_f32, params)
+        levels, coarse = aggregation_levels(row_ptr, col_idx, values_f32, dense_rows)
         stream = cp.cuda.get_current_stream().ptr
-        vc = NativeVCycle(smoother.degree, smoother.lower_ratio)
-        for level in levels:
-            a, p = level.a, level.p
-            r = p.T.tocsr()
-            r.sort_indices()
-            vc.add_level(*_csr_f32(a), level.dinv, *_csr_f32(p), *_csr_f32(r), stream)
-        ainv = cp.linalg.inv(coarse.todense().astype(cp.float32))
-        vc.set_coarse(cp.ascontiguousarray(ainv), stream)
+        vc = NativeVCycle()
+        for a, dinv, p, r in levels:
+            vc.add_level(*_csr_f32(a), dinv, *half(p), *half(r), stream)
+        ainv = _coarse_inverse(coarse.todense().astype(cp.float32))
+        scale = cp.maximum(cp.abs(ainv).max(axis=1), cp.finfo(cp.float32).tiny)
+        ainv = cp.ascontiguousarray((ainv / scale[:, None]).astype(cp.float16))
+        vc.set_coarse(ainv, scale, stream)
     return vc
-
-
-def ground_node_of(nodes_mm: cp.ndarray) -> int:
-    """The grounded DOF: the lowest node in z (shared by forward and adjoint systems)."""
-    return int(cp.argmin(nodes_mm[:, 2]))
-
-
-def grounded_index(n: int, ground_node: int) -> cp.ndarray:
-    """Row/column index that drops ``ground_node`` from an ``n``-DOF system.
-
-    The rows inherit the mesh's spatial order (see :func:`spatial_order`), which is what keeps
-    the SpMV gather over ``x`` local: on a head mesh 92% of the reduced operator's nonzeros sit
-    within a 4096-column window.
-    """
-    idx = cp.arange(n - 1, dtype=cp.int32)
-    idx[ground_node:] += 1
-    return idx
 
 
 # Morton keys quantise to a 2^21 grid per axis, which is the most that fits three ways into a
@@ -369,13 +277,6 @@ def spatial_order(
     return node_perm, inverse, tet_perm
 
 
-def reduce_matrix(a: csp.csr_matrix, idx: cp.ndarray) -> csp.csr_matrix:
-    """Remove the grounded DOF and canonicalise the reduced CSR."""
-    a_red = a[idx][:, idx].tocsr()
-    a_red.sum_duplicates()
-    return a_red
-
-
 class SolverConvergenceError(RuntimeError):
     """The mixed PCG missed tolerance within its iteration budget.
 
@@ -392,15 +293,10 @@ class SolverConvergenceError(RuntimeError):
         column: int | None = None,
     ) -> None:
         where = "" if column is None else f" (column {column} of the block)"
-        cause = (
-            ". A residual that is not finite means the field is outside fp32's range or part of "
-            "the mesh is not connected to the rest"
-            if not math.isfinite(relative_residual)
-            else ""
-        )
         super().__init__(
             f"PCG did not converge{where}: {iterations} iterations, relative residual "
-            f"{relative_residual:.3e} > tolerance {tolerance:.3e}{cause}"
+            f"{relative_residual:.3e} > tolerance {tolerance:.3e}. It needs more iterations, or "
+            "the field is outside fp32's range"
         )
         self.iterations = iterations
         self.relative_residual = relative_residual
@@ -420,96 +316,84 @@ class ColumnTelemetry(NamedTuple):
 
 
 @dataclass(eq=False)
-class GroundedSolver:
-    """Reduced SPD system with one grounded potential.
+class PotentialSolver:
+    """The stiffness matrix with its preconditioner, for the nodal potentials of one mesh.
 
-    Grounding removes the free additive constant in ``v``. It does not change
-    ``E = -grad(v) - dA/dt``.
-
-    The reduced matrix lives in ``pcg`` alone; :meth:`matrix` exports it for a caller that needs
-    it as a CSR. ``tolerance`` and ``max_iters`` are the stopping rule a solve uses unless it is
-    given its own.
+    The matrix fixes a potential up to a constant, which no field depends on, so none is imposed:
+    a solve returns the potential its iteration lands on, near zero mean. ``tolerance`` and
+    ``max_iters`` are the stopping rule a solve uses unless it is given its own.
     """
 
-    n: int
-    idx: cp.ndarray
-    # The fp32 apply inside the mixed-precision solve.
     precond: NativeVCycle
     pcg: PcgAmgSolver
     tolerance: float
     max_iters: int
 
-    def matrix(self, values: bool = True) -> csp.csr_matrix:
-        """The reduced matrix as an fp64 CSR with int32 indices, a fresh copy on every call.
 
-        ``values=False`` exports the pattern alone, with uninitialised data.
-        """
-        pcg = self.pcg
-        stream = cp.cuda.get_current_stream().ptr
-        indptr = cp.empty(pcg.n + 1, dtype=cp.int32)
-        indices = cp.empty(pcg.nnz, dtype=cp.int32)
-        data = cp.empty(pcg.nnz, dtype=cp.float64)
-        pcg.export_csr(indptr, indices, data if values else None, stream)
-        return csp.csr_matrix((data, indices, indptr), shape=(pcg.n, pcg.n))
-
-
-def prepare_grounded_solver(
+def prepare_solver(
     a: csp.csr_matrix,
-    ground_node: int,
     tolerance: float = DEFAULT_TOLERANCE,
     max_iters: int = DEFAULT_MAX_ITERS,
-) -> GroundedSolver:
-    """Remove the ground DOF and build the mixed-precision solver."""
-    n = a.shape[0]
-    with build_arena() as arena:
-        with arena.resident():
-            idx = grounded_index(n, ground_node)
-        a_red = reduce_matrix(a, idx)
-        row_ptr = a_red.indptr.astype(cp.int32, copy=False)
-        col_idx = a_red.indices.astype(cp.int32, copy=False)
-        values = a_red.data.astype(cp.float64, copy=False)
-        precond = build_native_vcycle(row_ptr, col_idx, values.astype(cp.float32))
-        pcg = PcgAmgSolver(row_ptr, col_idx, values, cp.cuda.get_current_stream().ptr)
-    return GroundedSolver(
-        n=n,
-        idx=idx,
-        precond=precond,
-        pcg=pcg,
-        tolerance=tolerance,
-        max_iters=max_iters,
-    )
+) -> PotentialSolver:
+    """Build the preconditioned solver for the stiffness matrix ``a``."""
+    with build_arena():
+        csr = _csr_f32(a)
+        precond = build_native_vcycle(*csr)
+        pcg = PcgAmgSolver(*csr, cp.cuda.get_current_stream().ptr)
+    return PotentialSolver(precond, pcg, tolerance, max_iters)
 
 
-def solve_reduced(
-    solver: GroundedSolver,
-    B: cp.ndarray,
-    seed: Callable[[cp.ndarray], cp.ndarray] | None = None,
+def apply_operator(
+    solver: PotentialSolver,
+    x: cp.ndarray,
+    terms: AffineTerms | None = None,
+    coef: np.ndarray | None = None,
+) -> cp.ndarray:
+    """``A x`` in fp32 for ``x`` ``(n_nodes, m)`` of any width, ``A`` being the solver's matrix, or
+    ``terms`` at the coefficients ``coef``."""
+
+    def apply(block: cp.ndarray) -> cp.ndarray:
+        y = cp.empty_like(block)
+        sigma = None if coef is None else np.tile(coef, (block.shape[1], 1))
+        solver.pcg.apply(block, y, cp.cuda.get_current_stream().ptr, terms, sigma)
+        return y
+
+    return by_blocks(apply, x)
+
+
+def solve_potential(
+    solver: PotentialSolver,
+    b: cp.ndarray,
+    x0: cp.ndarray | None = None,
     *,
     tolerance: float | None = None,
     max_iters: int | None = None,
 ) -> tuple[cp.ndarray, list[ColumnTelemetry]]:
-    """Solve the reduced system for the ``k`` columns of ``B`` ``(n_red, k)``; returns ``X`` and
-    each column's telemetry.
+    """Solve for the potentials of the ``k`` right-hand sides ``b`` ``(n_nodes, k)``, k up to
+    :data:`MAX_BLOCK`; returns them, ``(n_nodes, k)``, and each column's telemetry.
 
-    Each of the k chains is numerically independent: per-column reductions, and a column that
-    reaches tolerance freezes rather than being carried along to the block's slowest one, so it
-    stops exactly where it would have solved alone. They share only the stiffness and hierarchy
-    reads. ``seed`` maps the right-hand sides to a starting guess. ``tolerance`` and ``max_iters``
-    default to the solver's.
+    A right-hand side with a potential sums to zero, as one assembled from a field does; the mean
+    of any other is taken off. Each column is an independent solve that stops where it would have
+    alone, and they share the reads of the matrix and the hierarchy. ``x0`` ``(n_nodes, k)`` is
+    where they start, zero when not given. ``tolerance`` and ``max_iters`` default to the
+    solver's.
     """
+    n = solver.pcg.n
+    if b.ndim != 2 or b.shape[0] != n or not 1 <= b.shape[1] <= MAX_BLOCK:
+        raise ValueError(f"b must be ({n}, k), one row per mesh node, got {b.shape}.")
     tolerance = solver.tolerance if tolerance is None else tolerance
     max_iters = solver.max_iters if max_iters is None else max_iters
-    k = int(B.shape[1])
-    B = _pad_block(B, k)
-    X = cp.empty_like(B)
-    _, rels, iters = solver.pcg.solve_mixed_block(
+    k = int(b.shape[1])
+    b = _pad_block(b, k)
+    x = cp.empty(b.shape, dtype=cp.float64)
+    _, rels, iters = solver.pcg.solve(
         solver.precond,
-        B,
-        X,
+        b,
+        x,
         tolerance,
         max_iters,
         cp.cuda.get_current_stream().ptr,
-        None if seed is None else seed(B),
+        None if x0 is None else _pad_block(x0, k),
     )
     for c in range(k):
         # Written so that a NaN residual, from a field too small or large for fp32, is a miss.
@@ -517,48 +401,39 @@ def solve_reduced(
             raise SolverConvergenceError(
                 iters[c], rels[c], tolerance, column=c if k > 1 else None
             )
-    return X[:, :k], [ColumnTelemetry(iters[c], rels[c]) for c in range(k)]
-
-
-def solve_grounded(
-    solver: GroundedSolver,
-    b: cp.ndarray,
-    *,
-    tolerance: float | None = None,
-    max_iters: int | None = None,
-) -> tuple[cp.ndarray, ColumnTelemetry]:
-    """Solve one RHS on the prepared hierarchy; returns ``v`` and how the solve went.
-
-    ``b`` has one entry per mesh node. ``tolerance`` and ``max_iters`` default to the solver's.
-    """
-    if b.shape != (solver.n,):
-        raise ValueError(f"b must be ({solver.n},), one entry per mesh node, got {b.shape}.")
-    x, (telemetry,) = solve_reduced(
-        solver,
-        b[solver.idx, None].astype(cp.float64),
-        tolerance=tolerance,
-        max_iters=max_iters,
-    )
-    v = cp.zeros(solver.n, dtype=cp.float64)
-    v[solver.idx] = x[:, 0]
-    return v, telemetry
+    return cp.ascontiguousarray(x[:, :k]), [
+        ColumnTelemetry(iters[c], rels[c]) for c in range(k)
+    ]
 
 
 MAX_BLOCK = BLOCK_SIZES[-1]
 
 
 def _pad_block(B: cp.ndarray, k: int) -> cp.ndarray:
-    """Pad the (n_red, k) RHS matrix to a compiled block width by replicating a column.
+    """An (n, k) block in fp32, padded to a compiled solve width by replicating a column.
 
     A replicated column costs bandwidth but no extra matrix reads.
     """
     k_pad = next(s for s in BLOCK_SIZES if s >= k)
     if k_pad == k:
-        return cp.ascontiguousarray(B)
-    padded = cp.empty((int(B.shape[0]), k_pad), dtype=B.dtype)
+        return cp.ascontiguousarray(B, dtype=cp.float32)
+    padded = cp.empty((int(B.shape[0]), k_pad), dtype=cp.float32)
     padded[:, :k] = B
     padded[:, k:] = B[:, k - 1 : k]
     return padded
+
+
+def by_blocks(
+    f: Callable[[cp.ndarray], cp.ndarray], x: cp.ndarray, width: int = MAX_BLOCK
+) -> cp.ndarray:
+    """``f`` of each run of up to ``width`` columns of ``x`` ``(n, m)``, as an fp32 block of a
+    compiled width, with the columns it returns joined."""
+    out = []
+    for start in range(0, x.shape[1], width):
+        columns = x[:, start : start + width]
+        k = int(columns.shape[1])
+        out.append(f(_pad_block(columns, k))[:, :k])
+    return cp.ascontiguousarray(out[0] if len(out) == 1 else cp.concatenate(out, axis=1))
 
 
 def _assemble_rhs(ctx: SolverContext, dadt_block: cp.ndarray) -> cp.ndarray:
@@ -616,7 +491,7 @@ class SolverContext:
     # host, which costs a second on a head mesh, so device consumers take it from here.
     tet_barycenters_mm: cp.ndarray
     neg_vc: cp.ndarray
-    solver: GroundedSolver
+    solver: PotentialSolver
     node2corner_ptr: cp.ndarray
     node2corner_idx: cp.ndarray
     # The forward RHS operator from build_rhs_operator, over the stiffness pattern's rows.
@@ -749,7 +624,7 @@ def build_context(mesh: HeadMesh) -> SolverContext:
         neg_vc = arena.keep(-(vols32 * cond.astype(cp.float32)))
         del g, vols, cond
         with arena.resident():
-            solver = prepare_grounded_solver(stiffness, ground_node_of(nodes_mm))
+            solver = prepare_solver(stiffness)
         del stiffness
 
         with arena.resident():
@@ -908,7 +783,6 @@ def solve_placements_block(
             f"solve_placements_block: transforms must be (k, 4, 4), got {transforms.shape}"
         )
     k = int(transforms.shape[0])
-    solver = ctx.solver
     _check_operator(ctx, recovery, nodal, "solve_placements_block")
     if not 1 <= k <= MAX_BLOCK:
         raise ValueError(f"solve_placements_block: k={k} is outside [1, MAX_BLOCK={MAX_BLOCK}]")
@@ -922,17 +796,10 @@ def solve_placements_block(
     # and for the per-element field, which averages them onto each element as it reconstructs.
     dadt_block = coil_dadt_block(dip_pos_m, dip_moment, device_transforms, didt, ctx.nodes_mm)
 
-    b_block = _assemble_rhs(ctx, dadt_block)
-    X, telemetry = solve_reduced(
-        solver,
-        b_block[solver.idx, :].astype(cp.float64),
-        None if ctx.sweep_basis is None else ctx.sweep_basis.seed,
-    )
-    del b_block
-
-    v_block = cp.zeros((solver.n, k), dtype=cp.float64)
-    v_block[solver.idx, :] = X
-    del X
+    b = _assemble_rhs(ctx, dadt_block)
+    x0 = None if ctx.sweep_basis is None else ctx.sweep_basis.seed(b)
+    v_block, telemetry = solve_potential(ctx.solver, b, x0)
+    del b, x0
 
     # The potential path never reads the raw field, so it neither reconstructs nor allocates one.
     # An element-consuming recovery reads the raw E and replaces its magnitude, and with no

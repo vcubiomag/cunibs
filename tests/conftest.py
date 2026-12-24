@@ -359,6 +359,37 @@ def refined_cube_subject(refined_cube_mesh):
     return Subject(refined_cube_mesh)
 
 
+@pytest.fixture(scope="session")
+def stiffness():
+    """Assembles the stiffness matrix of a context's mesh in fp64, any tag's conductivity replaced."""
+
+    def assemble(ctx, sigma_by_tag=None):
+        import cupy as cp
+        import cupyx.scipy.sparse as csp
+
+        from cunibs.fem import TISSUE_CONDUCTIVITY
+
+        nodes, tets = ctx.nodes_mm, ctx.tet_nodes
+        a, b, c = (nodes[tets[:, i]] - nodes[tets[:, 0]] for i in (1, 2, 3))
+        g = cp.stack([cp.cross(b, c), cp.cross(c, a), cp.cross(a, b)], axis=1)
+        det = (a * g[:, 0]).sum(axis=1)
+        g *= 1e3 / det[:, None, None]
+        g = cp.concatenate([-g.sum(axis=1, keepdims=True), g], axis=1)
+
+        table = np.zeros(max(TISSUE_CONDUCTIVITY) + 1)
+        for tag, value in {**TISSUE_CONDUCTIVITY, **(sigma_by_tag or {})}.items():
+            table[tag] = value
+        vc = cp.abs(det) * 1e-9 / 6 * cp.asarray(table)[ctx.tet_tags]
+        values = cp.einsum("e,eic,ejc->eij", vc, g, g)
+        rows, cols = cp.repeat(tets, 4, axis=1), cp.tile(tets, (1, 4))
+        n = int(ctx.n_nodes)
+        return csp.coo_matrix(
+            (values.ravel(), (rows.ravel(), cols.ravel())), shape=(n, n)
+        ).tocsr()
+
+    return assemble
+
+
 @pytest.fixture
 def block_width(monkeypatch):
     """A context manager capping the chunk width of sweeps started inside it, as running out of

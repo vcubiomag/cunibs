@@ -19,7 +19,7 @@ def test_sweep_seed_tiles_a_basis_wider_than_a_block(cp):
     rng = np.random.default_rng(1)
     n, m = 3000, 1100
     q = cp.asarray((rng.standard_normal((n, m)) / np.sqrt(n)).astype(np.float32))
-    b = cp.asarray(rng.standard_normal((n, 2)))
+    b = cp.asarray(rng.standard_normal((n, 2)), dtype=cp.float32)
     got = cp.asnumpy(SweepBasis(q).seed(b))
     q64 = q.astype(cp.float64)
     np.testing.assert_allclose(got, cp.asnumpy(q64 @ (q64.T @ b)), rtol=1e-3, atol=1e-4)
@@ -32,7 +32,7 @@ def test_sweep_seed_is_the_projection_and_ignores_the_block(cp):
     rng = np.random.default_rng(0)
     n, m = 5000, 12
     q = cp.asarray(rng.standard_normal((n, m)).astype(np.float32))
-    b = cp.asarray(rng.standard_normal((n, 8)))
+    b = cp.asarray(rng.standard_normal((n, 8)), dtype=cp.float32)
     basis = SweepBasis(q)
 
     got = basis.seed(b)
@@ -40,8 +40,8 @@ def test_sweep_seed_is_the_projection_and_ignores_the_block(cp):
     np.testing.assert_allclose(
         cp.asnumpy(got), cp.asnumpy(q64 @ (q64.T @ b)), rtol=2e-4, atol=1e-3
     )
-    for k in (1, 2, 4):
-        for c0 in range(0, 8, k):
+    for k in (1, 2, 3, 4):
+        for c0 in range(0, 9 - k, k):
             part = basis.seed(cp.ascontiguousarray(b[:, c0 : c0 + k]))
             np.testing.assert_array_equal(cp.asnumpy(part), cp.asnumpy(got[:, c0 : c0 + k]))
 
@@ -91,7 +91,7 @@ def test_basis_handle_pairs_are_right_angles(fresh_subject, patch_mesh):
 
 @pytest.mark.realmesh
 def test_a_basis_past_the_fields_rank_stays_a_orthonormal(
-    cp, fresh_subject, patch_mesh, d70_coil
+    cp, fresh_subject, patch_mesh, d70_coil, stiffness
 ):
     """The patch's fields span far fewer directions than it has rows, so size 128 runs out."""
     from cunibs.fem import ensure_sweep_basis
@@ -100,13 +100,13 @@ def test_a_basis_past_the_fields_rank_stays_a_orthonormal(
     basis = ensure_sweep_basis(ctx, d70_coil, 128)
     assert basis.size < 128
     q = basis.q.astype(cp.float64)
-    gram = cp.asnumpy(q.T @ (ctx.solver.matrix() @ q))
+    gram = cp.asnumpy(q.T @ (stiffness(ctx) @ q))
     np.testing.assert_allclose(gram, np.eye(gram.shape[0]), atol=1e-2)
 
 
 @pytest.mark.realmesh
 def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
-    cp, fresh_subject, patch_mesh, d70_coil, magn
+    cp, fresh_subject, patch_mesh, d70_coil, magn, stiffness
 ):
     """A basis moves where CG starts, never what it converges to or what the block width does.
 
@@ -129,8 +129,7 @@ def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
     seeded_subject.prepare_sweep(d70_coil, size=16)
     ctx = seeded_subject.context
     q = ctx.sweep_basis.q.astype(cp.float64)
-    a = ctx.solver.matrix()
-    gram = cp.asnumpy(q.T @ (a @ q))
+    gram = cp.asnumpy(q.T @ (stiffness(ctx) @ q))
     np.testing.assert_allclose(gram, np.eye(gram.shape[0]), atol=1e-3)
 
     from cunibs.fem.solve import DEFAULT_TOLERANCE

@@ -4,7 +4,7 @@ Backs the anisotropic white-matter paragraph of the cuNIBS solver appendix and t
 statement that rests on it: anisotropic white-matter tensors enter the element matrices without
 changing the solver or the affine conductivity sampling. cuNIBS itself
 assigns one isotropic conductivity per tissue; this stage builds the anisotropic stiffness matrix
-outside the library and hands it to the library's grounded mixed-precision solver.
+outside the library and hands it to the library's mixed-precision solver.
 
 On the reference head, each white-matter element gets a volume-normalized tensor: eigenvalues
 ``sigma * (r**(2/3), r**(-1/3), r**(-1/3))``, whose geometric mean is the isotropic ``sigma``, as
@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from benchmarks import _data, _run
+from benchmarks import _data, _exact, _run
 
 WHITE_MATTER = 1
 RATIOS = (1.0, 2.0, 5.0, 10.0)
@@ -126,8 +126,7 @@ def run(ctx: _run.Context) -> dict:
     import cupy as cp
 
     from cunibs import Coil
-    from cunibs.fem.assembly import conductivity_per_tet, gradient_operator
-    from cunibs.fem.solve import ground_node_of, prepare_grounded_solver, solve_grounded
+    from cunibs.fem.solve import prepare_solver, solve_potential
 
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)
@@ -135,9 +134,8 @@ def run(ctx: _run.Context) -> dict:
     poses = _data.placements(subject, path, labels=labels)
     sc = subject.context
     nodes, tets, tags, n = sc.nodes_mm, sc.tet_nodes, sc.tet_tags, sc.n_nodes
-    g, vols = gradient_operator(nodes, tets)
-    cond = conductivity_per_tet(tags)
-    ground = ground_node_of(nodes)
+    g, vols = map(cp.asarray, _exact.p1_gradients(cp.asnumpy(nodes), cp.asnumpy(tets)))
+    cond = cp.asarray(_exact.sigma_of(cp.asnumpy(tags)))
     gm = tags == 2
 
     checks = []
@@ -147,8 +145,7 @@ def run(ctx: _run.Context) -> dict:
             tensors = _tensors(cond, tags, ratio, directions)
             k = _stiffness(g, vols, tensors, tets, n)
             row_sum = cp.abs(k @ cp.ones(n))
-            row_sum[ground] = 0.0
-            solver = prepare_grounded_solver(k, ground)
+            solver = prepare_solver(k)
 
             # The affine form: assembled at a white-matter scale against base plus scale times
             # the unit-scale white-matter term.
@@ -168,9 +165,9 @@ def run(ctx: _run.Context) -> dict:
             for label, pose in zip(labels, poses, strict=True):
                 dadt = _nodal_dadt(nodes, coil, pose.matrix)
                 b = _load(g, vols, tensors, tets, dadt, n)
-                v, telemetry = solve_grounded(solver, b)
-                keep = solver.idx
-                residual = float(cp.linalg.norm((b - k @ v)[keep]) / cp.linalg.norm(b[keep]))
+                x, (telemetry,) = solve_potential(solver, b[:, None].astype(cp.float32))
+                v = x[:, 0]
+                residual = float(cp.linalg.norm(b - k @ v) / cp.linalg.norm(b))
                 case = {
                     "directions": mode,
                     "ratio": ratio,

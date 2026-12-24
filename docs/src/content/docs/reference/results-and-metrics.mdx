@@ -12,7 +12,7 @@ The high-level forward methods return CPU NumPy arrays. Full-volume attributes a
 | `summary` | `FieldMetrics` or `None` | Default gray matter metrics. Empty when the mesh has no gray matter. |
 | `magnE` | `(M,)` | Field magnitude in V/m, with `magnitude=True`. |
 | `E` | `(M, 3)` | Field vectors in V/m, with `vectors=True`. |
-| `v` | `(N,)` | Electric potential in V, with `potential=True`. |
+| `v` | `(N,)` | Electric potential in V, defined up to a constant, with `potential=True`. |
 | `vols`, `tet_tags`, `barycenters_mm` | `(M,)`, `(M,)`, `(M, 3)` | Element volumes in m³, tissue tags, and centres in mm. Retained with `magnitude=True` or `nodal=True`. |
 | `E_slots`, `slot_node`, `slot_tag` | Slot arrays | Recovered field and node indices, plus tissue tags for tissue-specific recovery. Present with `nodal=True`, with `slot_tag=None` for global recovery. Usually read through `nodal_field`. |
 | `n_nodes`, `tet_nodes` | Node count and connectivity | With `nodal=True`, the result records the node count. It also keeps connectivity when the recovery uses global node slots. |

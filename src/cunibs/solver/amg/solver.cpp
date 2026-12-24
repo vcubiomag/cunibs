@@ -1,483 +1,187 @@
 #include "amg/solver.hpp"
 
+#include "amg/block_cg.hpp"
 #include "amg/vcycle.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
-#include <functional>
+#include <cstddef>
 #include <limits>
 #include <stdexcept>
-#include <utility>
-#include <vector>
 
 namespace {
 
-template <typename T>
-DeviceBuffer<T> alloc(std::size_t count, const char* what) {
-    return device_alloc<T>(count, "solver", what);
-}
+// How far a stage takes a column's recurrence below the true residual it started from.
+constexpr double kStageDrop = 1e-6;
+
+constexpr const char* kOrigin = "solver";
 
 template <typename T>
 void copy(T* dst, const T* src, std::size_t count, cudaStream_t stream, const char* what) {
-    copy_async(dst, src, count, stream, "solver", what);
+    copy_async(dst, src, count, stream, kOrigin, what);
 }
-
-template <typename T>
-void zero(T* dst, std::size_t count, cudaStream_t stream, const char* what) {
-    zero_async(dst, count, stream, "solver", what);
-}
-
-void sync(cudaStream_t stream, const char* what) {
-    sync_stream(stream, "solver", what);
-}
-
-// A row whose sum is more than this fraction of its l1 norm is a deflation support row, and keeps
-// its sum in the difference form. On a grounded conductivity operator these are the ground node's
-// neighbours; every other row sums to a rounding residue.
-constexpr double kSupportTol = 1e-10;
-
-// How far a column's fp32 recurrence may fall below the true residual it last restarted from before
-// it is checked against the fp64 operator. The recurrence tracks the true residual to a few percent
-// over six decades, so at the default tolerance a solve is one stage with one check. A tighter
-// tolerance is reached in stages, each restarted from the true residual. A stage drops p as well:
-// keeping it (van der Vorst and Ye's reliable update) diverges once a small system's fp32 Krylov
-// space is exhausted.
-constexpr double kStageDrop = 1e-6;
-
-// Restarts a column may take before its true residual is reported as it stands.
-constexpr int kMaxRestarts = 8;
-
-constexpr double kUnfrozen = 0.0;
-constexpr double kFrozen = 1.0;
-constexpr double kInfiniteRef = std::numeric_limits<double>::infinity();
 
 }  // namespace
 
-// Every member is a move-only owner, so a throw part way through releases what was already
-// taken and the destructor is the implicit one.
-PcgAmgSolver::PcgAmgSolver(int n, int nnz, const int* row_ptr, const int* col_idx,
-                           const double* values, cudaStream_t stream)
-    : n_(n), nnz_(nnz) {
-    if (n_ <= 0) throw std::invalid_argument("PcgAmgSolver: n must be positive");
-    if (nnz_ < 0) throw std::invalid_argument("PcgAmgSolver: nnz must not be negative");
+AffineTerms::AffineTerms(const Csr& parts, cudaStream_t stream)
+    : n_(parts.n),
+      n_terms_(parts.n_parts),
+      slots_(build_slot_csr<float>(parts, nullptr, true, stream, kOrigin)),
+      sigma_(device_alloc<float>(static_cast<std::size_t>(n_terms_) * kMaxStageBlock, kOrigin,
+                                 "sigma")) {}
 
-    row_ptr_ = device_clone(row_ptr, static_cast<size_t>(n_) + 1, stream, "solver", "row_ptr");
-    slots_ = build_slot_csr(n_, row_ptr, col_idx, stream, "solver");
-    values_ = alloc<double>(static_cast<size_t>(slots_.n_slots), "values");
-    launch_slot_scatter(n_, row_ptr_.get(), slots_.ptr.get(), slots_.cols.get(), values,
-                        values_.get(), stream);
-    {
-        const ScratchBuffer<float> full =
-            scratch_alloc<float>(static_cast<size_t>(slots_.n_slots), stream, "solver", "values32");
-        launch_diff_values(n_, slots_.ptr.get(), slots_.cols.get(), values_.get(), kSupportTol,
-                           full.get(), stream);
-        drop_empty_diagonals(n_, slots_.ptr.get(), slots_.cols.get(), full.get(), iter_,
-                             values32_, stream);
+SlotOperator AffineTerms::at(const double* sigma, int k, cudaStream_t stream) {
+    std::vector<float> by_term(static_cast<std::size_t>(n_terms_) * kMaxStageBlock);
+    for (int t = 0; t < n_terms_; ++t) {
+        for (int c = 0; c < k; ++c) {
+            by_term[t * kMaxStageBlock + c] = static_cast<float>(sigma[c * n_terms_ + t]);
+        }
     }
-
-    cudaStream_t solve_stream = nullptr;
-    check_cuda(cudaStreamCreateWithFlags(&solve_stream, cudaStreamNonBlocking), "solver",
-               "create(solve_stream)");
-    solve_stream_.reset(solve_stream);
-    cudaEvent_t event = nullptr;
-    check_cuda(cudaEventCreateWithFlags(&event, cudaEventDisableTiming), "solver",
-               "create(join_event)");
-    join_event_.reset(event);
-
-    // Everything here is on the caller's stream, which a non-blocking solve_stream_ does not
-    // wait for, so it is drained before any solve can start.
-    {
-        const ScratchBuffer<int> rows =
-            scratch_alloc<int>(static_cast<size_t>(n_), stream, "solver", "deflation rows");
-        defl_n_ = select_deflation_rows(n_, slots_.ptr.get(), values_.get(), kSupportTol,
-                                        rows.get(), stream);
-        defl_rows_ = alloc<int>(std::max(defl_n_, 1), "deflation rows");
-        copy(defl_rows_.get(), rows.get(), defl_n_, stream, "copy(deflation rows)");
-    }
-    defl_aw_ = alloc<double>(std::max<size_t>(defl_n_, 1) * kMaxStageBlock, "deflation aw");
-    defl_inv_e_ = alloc<double>(kMaxStageBlock, "deflation inv_e");
-    deflation_from_values(stream);
-    sync(stream, "sync(deflation setup)");
+    // A copy from pageable memory has read it by the time it returns.
+    copy(sigma_.get(), by_term.data(), by_term.size(), stream, "copy(sigma)");
+    return {slots_.ptr.get(), slots_.cols.get(), slots_.vals.get(), slots_.terms.get(),
+            sigma_.get()};
 }
 
-void PcgAmgSolver::deflation_from_values(cudaStream_t stream) {
-    // A low-half slot's value is zero, so a row sum over slots is the row sum over entries.
-    launch_bcg_defl_from_values(defl_n_, defl_rows_.get(), slots_.ptr.get(), values_.get(),
-                                defl_aw_.get(), defl_inv_e_.get(), stream);
-    defl_affine_ = false;
+PcgAmgSolver::PcgAmgSolver(const Csr& a, cudaStream_t stream)
+    : n_(a.n),
+      slots_(build_slot_csr<float>(a, nullptr, false, stream, kOrigin)),
+      scalars_(device_alloc<double>(4 * kMaxStageBlock, kOrigin, "scalars")),
+      steps_(device_alloc<float>(2 * kMaxStageBlock, kOrigin, "steps")),
+      host_(pinned_alloc<double>(3 * kMaxStageBlock, kOrigin, "host scalars")),
+      host_alpha_(pinned_alloc<float>(kMaxStageBlock, kOrigin, "host alpha")) {}
+
+SlotOperator PcgAmgSolver::matrix(AffineTerms* terms, const double* sigma, int k,
+                                  cudaStream_t stream) const {
+    if (terms == nullptr) return {slots_.ptr.get(), slots_.cols.get(), slots_.vals.get()};
+    if (terms->n() != n_) throw std::invalid_argument("solver: terms of another size");
+    return terms->at(sigma, k, stream);
 }
 
-// The solver's pattern and deflation rows are fixed at construction, so the parts built here stay
-// valid against it for both objects' lifetimes.
-AffineTerms::AffineTerms(const PcgAmgSolver& solver, int n_terms, const double* term_values,
-                         cudaStream_t stream)
-    : solver_(&solver),
-      n_(solver.n_),
-      slots_(build_affine_slots(solver.n_, solver.nnz_, solver.row_ptr_.get(),
-                                solver.slots_.ptr.get(), solver.slots_.cols.get(), term_values,
-                                n_terms, stream, "affine terms")) {
-    vals32_ = alloc<float>(static_cast<size_t>(slots_.n_slots), "affine vals32");
-    launch_diff_values(slots_.n_segs, slots_.seg_start.get(), slots_.cols.get(),
-                       slots_.vals.get(), kSupportTol, vals32_.get(), stream);
-    aw_t_ = alloc<double>(static_cast<size_t>(n_terms) * std::max(solver.defl_n_, 1),
-                          "affine aw_t");
-    launch_term_row_sums(solver.defl_n_, solver.defl_rows_.get(), solver.row_ptr_.get(),
-                         term_values, solver.nnz_, n_terms, aw_t_.get(), stream);
-    sigma_ = alloc<double>(static_cast<size_t>(kMaxStageBlock) * n_terms, "affine sigma");
-    sigma32_ = alloc<float>(static_cast<size_t>(kMaxStageBlock) * n_terms, "affine sigma32");
-    sync(stream, "sync(affine terms)");
-}
-
-int AffineTerms::nnz() const { return solver_->nnz(); }
-
-void AffineTerms::values(const double* sigma, double* out, cudaStream_t stream) const {
-    const int t = slots_.n_terms;
-    // A copy from pageable memory has read sigma by the time it returns, so the caller's array
-    // need not outlive the call.
-    const ScratchBuffer<double> d_sigma =
-        scratch_alloc<double>(static_cast<size_t>(t), stream, "affine terms", "sigma");
-    copy(d_sigma.get(), sigma, t, stream, "copy(values sigma)");
-    const PcgAmgSolver& s = *solver_;
-    launch_affine_values(s.n_, s.row_ptr_.get(), s.slots_.ptr.get(), s.slots_.cols.get(), slots_,
-                         d_sigma.get(), out, stream);
-}
-
-void AffineTerms::matmul(int term, const double* x, double* y, int m, cudaStream_t stream) const {
-    if (term < 0 || term >= slots_.n_terms) {
-        throw std::invalid_argument("AffineTerms::matmul: no such term");
-    }
-    launch_affine_term_matmul(n_, slots_, term, x, y, m, stream);
-}
-
-void PcgAmgSolver::export_csr(int* row_ptr, int* col_idx, double* values, cudaStream_t stream) {
-    const std::lock_guard lock(mutex_);
-    copy(row_ptr, row_ptr_.get(), static_cast<size_t>(n_) + 1, stream, "copy(export row_ptr)");
-    launch_slot_gather(n_, row_ptr_.get(), slots_.ptr.get(), slots_.cols.get(), values_.get(),
-                       col_idx, values, stream);
-}
-
-void PcgAmgSolver::apply_operator(int k, const AffineTerms* terms, const double* x, double* y,
-                                  cudaStream_t stream) {
-    if (terms != nullptr) {
-        launch_affine_spmv_block(n_, k, terms->slots_, terms->sigma_.get(), x, y, stream);
-    } else {
-        launch_bcsrmv_f64_block(n_, k, slots_.ptr.get(), slots_.cols.get(), values_.get(), x, y,
-                                stream);
-    }
-}
-
-void PcgAmgSolver::apply_operator(int k, const AffineTerms* terms, const float* x, float* y,
-                                  cudaStream_t stream) {
-    if (terms != nullptr) {
-        launch_affine_diff_block(n_, k, terms->slots_, terms->vals32_.get(),
-                                 terms->sigma32_.get(), x, y, stream);
-    } else {
-        launch_bcsrmv_diff_block(n_, k, iter_.ptr.get(), iter_.cols.get(), values32_.get(), x,
-                                 y, stream);
-    }
+void PcgAmgSolver::apply(const float* X, float* Y, int k, cudaStream_t stream, AffineTerms* terms,
+                         const double* sigma) {
+    const std::scoped_lock lock(mutex_);
+    ensure_block_buffers(k);
+    launch_cg_apply(n_, k, matrix(terms, sigma, k, stream), X, Y, partials_.get(), stream);
+    sync_stream(stream, kOrigin, "apply");
 }
 
 void PcgAmgSolver::ensure_block_buffers(int k) {
+    if (std::ranges::find(kBlockWidths, k) == kBlockWidths.end()) {
+        throw std::invalid_argument("the solver takes k in {1, 2, 4, 8}");
+    }
     if (block_k_ >= k) return;
-    // Drop the width before reallocating: if an allocation below throws, some old buffers are
-    // already gone and a retry at the same k must not take the early-out above.
+    // Until every allocation has succeeded the buffers fit no width.
     block_k_ = 0;
-    const size_t nk = static_cast<size_t>(n_) * k;
-    r_blk_ = alloc<float>(nk, "R_blk");
-    p_blk_ = alloc<float>(nk, "P_blk");
-    ap_blk_ = alloc<float>(nk, "AP_blk");
-    zf_blk_ = alloc<float>(nk, "ZF_blk");
-    x_int_blk_ = alloc<double>(nk, "X_int_blk");
-    ap64_blk_ = alloc<double>(nk, "AP64_blk");
-    scalars_blk_ = alloc<double>(static_cast<size_t>(11) * k + 1, "scalars_blk");
-    partials_blk_ =
-        alloc<double>(static_cast<size_t>(2) * k * bcg_partials_blocks(n_), "partials_blk");
-    h_norms_blk_ = pinned_alloc<double>(static_cast<size_t>(3) * k, "solver", "norms_blk");
+    const std::size_t nk = static_cast<std::size_t>(n_) * k;
+    r_ = device_alloc<float>(nk, kOrigin, "r");
+    z_ = device_alloc<float>(nk, kOrigin, "z");
+    p_ = device_alloc<float>(nk, kOrigin, "p");
+    ap_ = device_alloc<float>(nk, kOrigin, "Ap");
+    partials_ = device_alloc<double>(static_cast<std::size_t>(cg_partials(n_)) * k, kOrigin,
+                                     "partials");
     block_k_ = k;
-    ++block_buffers_;
 }
 
-PcgBlockResult PcgAmgSolver::solve_mixed_block(NativeVCycle& preconditioner, const double* B,
-                                               double* X, int k, double tolerance,
-                                               int max_iters, cudaStream_t stream,
-                                               const double* X0) {
+PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, double* X, int k,
+                              double tolerance, int max_iters, cudaStream_t stream,
+                              const float* X0, AffineTerms* terms, const double* sigma) {
     const std::scoped_lock lock(mutex_, preconditioner.mutex());
-    return solve_block(preconditioner, B, X, k, tolerance, max_iters, stream, X0);
-}
-
-PcgBlockResult PcgAmgSolver::solve_affine_block(NativeVCycle& preconditioner, AffineTerms& terms,
-                                                const double* B, double* X, int k,
-                                                const double* sigma, double tolerance,
-                                                int max_iters, cudaStream_t stream,
-                                                const double* X0) {
-    const std::scoped_lock lock(mutex_, preconditioner.mutex());
-    if (terms.solver_ != this) {
-        throw std::invalid_argument("solve_affine_block: the terms were built for another solver");
-    }
-    if (!is_block_width(k)) {
-        throw std::invalid_argument("solve_affine_block supports k in {1, 2, 4, 8}");
-    }
-    // Columns past k repeat the last, so the deflation state for every held column is defined.
-    const int t = terms.n_terms();
-    std::vector<double> padded(static_cast<size_t>(kMaxStageBlock) * t);
-    for (int c = 0; c < kMaxStageBlock; ++c) {
-        const int from = std::min(c, k - 1);
-        for (int j = 0; j < t; ++j) padded[c * t + j] = sigma[from * t + j];
-    }
-    copy(terms.sigma_.get(), padded.data(), padded.size(), stream, "copy(sigma)");
-    // Pageable, so the copy has read the host array by the time it returns.
-    const std::vector<float> padded32(padded.begin(), padded.end());
-    copy(terms.sigma32_.get(), padded32.data(), padded32.size(), stream, "copy(sigma32)");
-    launch_bcg_defl_affine(defl_n_, t, terms.aw_t_.get(), terms.sigma_.get(), defl_aw_.get(),
-                           defl_inv_e_.get(), stream);
-    defl_affine_ = true;
-    return solve_block(preconditioner, B, X, k, tolerance, max_iters, stream, X0, &terms);
-}
-
-PcgBlockResult PcgAmgSolver::solve_block(NativeVCycle& preconditioner, const double* B,
-                                         double* X, int k, double tolerance, int max_iters,
-                                         cudaStream_t stream, const double* X0,
-                                         AffineTerms* terms) {
-    if (max_iters <= 0) throw std::invalid_argument("solve_mixed_block: max_iters must be > 0");
-    if (!is_block_width(k)) {
-        throw std::invalid_argument("solve_mixed_block supports k in {1, 2, 4, 8}");
+    if (max_iters <= 0) throw std::invalid_argument("solve: max_iters must be > 0");
+    if (preconditioner.n() != n_) {
+        throw std::invalid_argument("solve: a preconditioner of another size");
     }
     ensure_block_buffers(k);
-    if (terms == nullptr && defl_affine_) deflation_from_values(stream);
-    cudaStream_t s = solve_stream_.get();
-    check_cuda(cudaEventRecord(join_event_.get(), stream), "solver", "block:record_in");
-    check_cuda(cudaStreamWaitEvent(s, join_event_.get(), 0), "solver", "block:wait_in");
+    const SlotOperator a = matrix(terms, sigma, k, stream);
+    const std::size_t nk = static_cast<std::size_t>(n_) * k;
+    float* const r = r_.get();
+    float* const z = z_.get();
+    float* const p = p_.get();
+    float* const ap = ap_.get();
+    double* const partials = partials_.get();
+    double* const rz = scalars_.get();
+    double* const rr = rz + kMaxStageBlock;
+    double* const target = rr + kMaxStageBlock;
+    double* const mean = target + kMaxStageBlock;
+    float* const alpha = steps_.get();
+    float* const beta = alpha + kMaxStageBlock;
+    double* const h_rr = host_.get();
+    double* const h_target = h_rr + kMaxStageBlock;
+    double* const h_rz = h_target + kMaxStageBlock;
+    float* const h_alpha = host_alpha_.get();
 
-    const size_t nk = static_cast<size_t>(n_) * k;
-    double* const scalars = scalars_blk_.get();
-    double* const d_rz = scalars + 0 * k;
-    double* const d_alpha = scalars + 1 * k;
-    double* const d_neg_alpha = scalars + 2 * k;
-    double* const d_norm = scalars + 3 * k;
-    double* const d_rsum = scalars + 4 * k;
-    double* const d_beta = scalars + 5 * k;
-    double* const d_shift = scalars + 6 * k;
-    double* const d_ref_sq = scalars + 7 * k;
-    double* const d_converged = scalars + 8 * k;
-    double* const d_true_sq = scalars + 9 * k;
-    double* const d_write = scalars + 10 * k;
-    double* const d_tolerance = scalars + 11 * k;
-    const Deflation defl{defl_n_, defl_rows_.get(), defl_aw_.get(), defl_inv_e_.get()};
-    double* const h_norm = h_norms_blk_.get();
-    double* const h_ref = h_norms_blk_.get() + k;
-    double* const h_true = h_norms_blk_.get() + 2 * k;
-    double* const partials = partials_blk_.get();
-    float* const R = r_blk_.get();
-    float* const P = p_blk_.get();
-    float* const AP = ap_blk_.get();
-    float* const ZF = zf_blk_.get();
-    double* const X_int = x_int_blk_.get();
-    double* const AP64 = ap64_blk_.get();
-
-    // Reference norms ‖b_c‖: convergence is measured against b, not the warm residual, so a warm
-    // start still drives to the same criterion. The squares stay on the device for the per-column
-    // freeze; the host copy drives the block's stopping test and the reported residuals.
-    launch_bcg_norm2(n_, k, B, partials, d_ref_sq, s);
-    // The freeze reads the tolerance from the device: a captured body replays whatever it was
-    // launched with, and the graph is shared by every solve at this width whatever its tolerance.
-    copy(d_tolerance, &tolerance, 1, s, "block:copy(tolerance)");
-    zero(d_write, k, s, "block:memset(write)");
-    copy(h_ref, d_ref_sq, k, s, "block:copy(ref_norms)");
-    sync(s, "block:sync(ref_norms)");
-    // A zero column's solution is exactly zero. It starts frozen at x = 0 with an infinite
-    // reference, so the freeze test keeps it there, and the other columns run as they would alone.
-    std::vector<double> norm_ref(k);
-    std::vector<double> frozen(k, 0.0);
-    int n_zero = 0;
-    for (int c = 0; c < k; ++c) {
-        norm_ref[c] = std::sqrt(h_ref[c]);
-        if (norm_ref[c] != 0.0) continue;
-        frozen[c] = 1.0;
-        h_ref[c] = kInfiniteRef;
-        ++n_zero;
-    }
-    if (n_zero == k) {
-        zero(X, nk, s, "memset(x_out)");
-        sync(s, "sync(x_out0)");
-        return {0, std::vector<double>(k, 0.0), std::vector<int>(k, 0)};
-    }
-    copy(d_converged, frozen.data(), k, s, "block:copy(converged)");
-    if (n_zero) copy(d_ref_sq, h_ref, k, s, "block:copy(ref_norms)");
-    std::vector<double> rel(k, 0.0);
-
-    // A-DEF2 is a CG preconditioner only from the deflated pair, whose residual is orthogonal to
-    // the constant. Every stage starts here, the first with all columns (`mask` null) and a
-    // restart with the columns it marks: a stage begun from the true residual alone need not
-    // converge. zf is dead between iterations, so every column's may be overwritten.
-    const auto start_stage = [&](const double* mask) {
-        launch_bcg_deflate_start(n_, k, defl, mask, X_int, R, partials, d_rsum, s);
-        preconditioner.apply_block(n_, k, R, ZF, s);
-        launch_bcg_dot_init(n_, k, ZF, R, defl, d_rsum, mask, partials, d_rz, d_shift, P, s);
+    const auto read_rr = [&] {
+        copy(h_rr, rr, k, stream, "copy(rr)");
+        sync_stream(stream, kOrigin, "rr");
+    };
+    const auto residual = [&](const double* x) {
+        launch_cg_residual(n_, k, a, B, mean, x, r, partials, rr, stream);
+        read_rr();
     };
 
+    launch_cg_mean(n_, k, B, partials, mean, stream);
+    residual(nullptr);
+    const std::vector<double> bb(h_rr, h_rr + k);
+    zero_async(X, nk, stream, kOrigin, "zero(x)");
+    // An iteration starts by adding alpha p to x, so a start is a p already stepped along: X0 with
+    // a step of one, or nothing. A zero b's solution is zero wherever it was to start.
+    const auto pend = [&](bool step) {
+        for (int c = 0; c < k; ++c) h_alpha[c] = step && bb[c] > 0.0 ? 1.f : 0.f;
+        copy(alpha, h_alpha, k, stream, "copy(alpha)");
+    };
+    pend(X0 != nullptr);
     if (X0 != nullptr) {
-        copy(X_int, X0, nk, s, "block:copy(X0)");
-        for (int c = 0; c < k; ++c) {
-            if (!frozen[c]) continue;
-            check_cuda(cudaMemset2DAsync(X_int + c, k * sizeof(double), 0, sizeof(double), n_, s),
-                       "solver", "block:zero(X0 column)");
-        }
-        apply_operator(k, terms, X_int, AP64, s);
-        launch_bcg_residual(n_, k, B, AP64, nullptr, R, partials, d_true_sq, s);
-        copy(h_true, d_true_sq, k, s, "copy(norm r0)");
-        sync(s, "sync(norm r0)");
-        // A column X0 already solves to tolerance is settled as it stands. Its residual can
-        // square to zero in fp32, and its first alpha would then be 0/0. With the residual
-        // cleared the deflation start leaves x alone, as it does a column X0 solves exactly.
-        bool settled = false;
-        for (int c = 0; c < k; ++c) {
-            if (frozen[c] != 0.0) continue;
-            const double true_rel = std::sqrt(h_true[c]) / norm_ref[c];
-            if (!(true_rel <= tolerance)) continue;
-            frozen[c] = 1.0;
-            h_ref[c] = kInfiniteRef;
-            rel[c] = true_rel;
-            settled = true;
-            check_cuda(cudaMemset2DAsync(R + c, k * sizeof(float), 0, sizeof(float), n_, s),
-                       "solver", "block:zero(settled residual)");
-        }
-        if (settled) {
-            copy(d_converged, frozen.data(), k, s, "block:copy(converged)");
-            copy(d_ref_sq, h_ref, k, s, "block:copy(ref_norms)");
-            if (std::ranges::all_of(frozen, [](double f) { return f != 0.0; })) {
-                copy(X, X_int, nk, s, "block:copy(X_out)");
-                sync(s, "block:sync(X_out)");
-                return {0, std::move(rel), std::vector<int>(k, 0)};
-            }
-        }
+        copy(p, X0, nk, stream, "copy(X0)");
+        launch_cg_apply(n_, k, a, p, ap, partials, stream);
+        launch_cg_update_r(n_, k, alpha, ap, r, partials, rr, stream);
+        read_rr();
     } else {
-        zero(X_int, nk, s, "block:memset(X)");
-        launch_bcg_residual(n_, k, B, nullptr, nullptr, R, partials, d_true_sq, s);
+        zero_async(p, nk, stream, kOrigin, "zero(p)");
     }
 
-    start_stage(nullptr);
-
-    auto run_body = [&]() {
-        apply_operator(k, terms, P, AP, s);
-        launch_bcg_dot_alpha(n_, k, P, AP, d_rz, d_converged, partials, d_alpha, d_neg_alpha, s);
-        launch_bcg_update_r_norm(n_, k, d_neg_alpha, AP, R, partials, d_norm, d_ref_sq,
-                                 d_tolerance, d_converged, s);
-        copy(h_norm, d_norm, k, s, "block:copy(norms)");
-        preconditioner.apply_block(n_, k, R, ZF, s);
-        launch_bcg_dot_beta(n_, k, ZF, R, defl, d_converged, d_rsum, partials, d_rz, d_beta,
-                            d_shift, s);
-        launch_bcg_update_p(n_, k, d_alpha, d_beta, d_shift, ZF, P, X_int, s);
+    PcgResult out{0, std::vector<double>(k), std::vector<int>(k, 0)};
+    std::vector<bool> running(k);
+    const auto any_running = [&] { return std::ranges::find(running, true) != running.end(); };
+    // Past fp32's range a residual is not finite, and no iteration brings it back.
+    const auto watch = [&] {
+        for (int c = 0; c < k; ++c) {
+            running[c] = h_rr[c] > h_target[c] && std::isfinite(h_rr[c]);
+        }
     };
-
-    GraphCache& graph = terms ? terms->graph_ : block_graph_;
-    const GraphCache::Key key{preconditioner.generation(), k, block_buffers_};
-    // max_iters for a column that never reaches tolerance.
-    std::vector<int> col_iters(k, max_iters);
-    // Whether the column's convergence has been settled: zero columns at the start, the rest once
-    // their true residual is checked.
-    std::vector<bool> done(k, false);
-    std::vector<int> restarts(k, 0);
-    // Iterations each column has run, which excludes any it spent frozen awaiting its check.
-    std::vector<int> ran(k, 0);
-    std::vector<bool> waiting(k, false);
-    // The true relative residual each column's current stage started from.
-    std::vector<double> stage(k, 1.0);
-    for (int c = 0; c < k; ++c) {
-        if (X0 != nullptr && !frozen[c]) stage[c] = std::sqrt(h_true[c]) / norm_ref[c];
-        if (!frozen[c]) continue;
-        col_iters[c] = 0;
-        done[c] = true;
-    }
-    const auto checkpoint = [&](int c) { return std::max(tolerance, kStageDrop * stage[c]); };
-    std::vector<double> write(k);
-    int result_iters = max_iters;
-    for (int it = 1; it <= max_iters; ++it) {
-        graph.run(s, key, it, run_body);
-        sync(s, "block:sync(iter)");
-        // A column whose recurrence met tolerance is frozen on the device, so its x cannot move
-        // and its check can wait for the block's other columns: a block then pays one fp64 SpMV
-        // for columns that converge a few iterations apart. A column at an intermediate
-        // checkpoint is still running and is checked at once, so that its arithmetic never
-        // depends on who it shares the block with.
-        bool check_now = false, all_waiting = true;
+    for (bool start = true;; start = false) {
+        bool done = true;
         for (int c = 0; c < k; ++c) {
-            if (done[c]) continue;
-            if (!waiting[c]) ++ran[c];
-            rel[c] = std::sqrt(h_norm[c]) / norm_ref[c];
-            // Past fp32's range the column is NaN from here on, and no iteration brings it back.
-            if (!std::isfinite(rel[c])) {
-                done[c] = true;
-                continue;
-            }
-            waiting[c] = rel[c] <= tolerance;
-            check_now = check_now || (!waiting[c] && rel[c] <= checkpoint(c));
-            all_waiting = all_waiting && waiting[c];
+            const double rel = bb[c] > 0.0 ? std::sqrt(h_rr[c] / bb[c]) : 0.0;
+            const bool misses = rel > tolerance && std::isfinite(rel) && out.iterations < max_iters;
+            // A stage's residual comes from fp64 and is good to its own last digits. A start's is
+            // b - A x0 taken in fp32, so only to b's.
+            const double goal = std::max(tolerance, kStageDrop * (start ? 1.0 : rel));
+            h_target[c] = misses ? goal * goal * bb[c] : std::numeric_limits<double>::infinity();
+            // Makes the stage's first beta zero.
+            h_rz[c] = std::numeric_limits<double>::infinity();
+            out.relative_residual[c] = rel;
+            done = done && !misses;
         }
-        if (check_now || all_waiting) {
-            // A column whose fp32 recurrence reaches its checkpoint is checked on the fp64
-            // operator. It is done if that meets tolerance; otherwise it restarts from the true
-            // residual, and its next stage is measured from there.
-            apply_operator(k, terms, X_int, AP64, s);
-            launch_bcg_residual(n_, k, B, AP64, d_write, R, partials, d_true_sq, s);
-            copy(h_true, d_true_sq, k, s, "block:copy(true norms)");
-            sync(s, "block:sync(true norms)");
-            bool restart = false;
-            for (int c = 0; c < k; ++c) {
-                write[c] = 0.0;
-                if (done[c] || rel[c] > checkpoint(c)) continue;
-                const double true_rel = std::sqrt(h_true[c]) / norm_ref[c];
-                if (true_rel <= tolerance || restarts[c] == kMaxRestarts) {
-                    rel[c] = true_rel;
-                    col_iters[c] = true_rel <= tolerance ? ran[c] : max_iters;
-                    done[c] = true;
-                    // The body freezes only on the recurrence, which can still be above tolerance
-                    // here. Left running, x would leave the residual just reported and depend on
-                    // the block's other columns. An infinite reference holds it as it does a zero
-                    // column.
-                    if (!waiting[c]) {
-                        copy(d_ref_sq + c, &kInfiniteRef, 1, s, "block:copy(settled ref)");
-                        copy(d_converged + c, &kFrozen, 1, s, "block:copy(settled)");
-                    }
-                    continue;
-                }
-                write[c] = 1.0;
-                ++restarts[c];
-                stage[c] = true_rel;
-                waiting[c] = false;
-                restart = true;
-            }
-            if (restart) {
-                copy(d_write, write.data(), k, s, "block:copy(write)");
-                launch_bcg_residual(n_, k, B, AP64, d_write, R, partials, d_true_sq, s);
-                start_stage(d_write);
-                for (int c = 0; c < k; ++c) {
-                    if (write[c] == 0.0) continue;
-                    copy(d_converged + c, &kUnfrozen, 1, s, "block:copy(unfreeze)");
-                }
-                zero(d_write, k, s, "block:memset(write)");
-            }
+        // x does not hold a start yet, and its residual is still to be confirmed.
+        if (done && !start) return out;
+        copy(target, h_target, k, stream, "copy(target)");
+        copy(rz, h_rz, k, stream, "copy(rz)");
+        watch();
+        while (any_running() && out.iterations < max_iters) {
+            preconditioner.apply(k, r, z, partials, stream);
+            launch_cg_beta(n_, k, partials, rr, target, rz, beta, stream);
+            launch_cg_update_p(n_, k, alpha, beta, z, p, X, stream);
+            launch_cg_apply(n_, k, a, p, ap, partials, stream);
+            launch_cg_alpha(n_, k, partials, rz, rr, target, alpha, stream);
+            launch_cg_update_r(n_, k, alpha, ap, r, partials, rr, stream);
+            read_rr();
+            ++out.iterations;
+            for (int c = 0; c < k; ++c) out.column_iterations[c] += running[c];
+            watch();
         }
-        if (std::ranges::all_of(done, std::identity{})) {
-            result_iters = it;
-            break;
-        }
+        // The last step's alpha p, with a beta of no consequence.
+        launch_cg_update_p(n_, k, alpha, beta, z, p, X, stream);
+        pend(false);
+        residual(X);
     }
-    if (!std::ranges::all_of(done, std::identity{})) {
-        // A column out of iterations reports its fp64 residual, never the fp32 recurrence, which
-        // can drift arbitrarily far below it.
-        apply_operator(k, terms, X_int, AP64, s);
-        launch_bcg_residual(n_, k, B, AP64, d_write, R, partials, d_true_sq, s);
-        copy(h_true, d_true_sq, k, s, "block:copy(final norms)");
-        sync(s, "block:sync(final norms)");
-        for (int c = 0; c < k; ++c) {
-            if (done[c]) continue;
-            rel[c] = std::sqrt(h_true[c]) / norm_ref[c];
-            if (rel[c] <= tolerance) col_iters[c] = ran[c];
-        }
-    }
-    copy(X, X_int, nk, s, "block:copy(X_out)");
-    sync(s, "block:sync(X_out)");
-    return {result_iters, std::move(rel), std::move(col_iters)};
 }
-

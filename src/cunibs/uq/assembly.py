@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
@@ -16,52 +17,45 @@ import numpy.typing as npt
 
 from cunibs._memory import build_arena
 from cunibs.fem.assembly import (
-    TISSUE_CONDUCTIVITY,
-    as_int32_tets,
+    assemble_stiffness,
     conductivity_per_tet,
     fill_stiffness_values,
     gradient_operator,
     stiffness_pattern,
 )
 from cunibs.fem.solve import (
-    GroundedSolver,
     SolverContext,
+    apply_operator,
     build_native_vcycle,
-    reduce_matrix,
 )
 from cunibs.solver import AffineTerms, NativeVCycle
+
+if TYPE_CHECKING:
+    import cupyx.scipy.sparse as csp
 
 
 @dataclass(eq=False)
 class ConductivityUQPrecompute:
     """Reusable state for conductivity UQ on one mesh, amortised across placements/samples.
 
-    The precompute solves on the forward solver: its ordering, pattern and buffers. What it adds is
-    the draws' operator ``A(sigma)`` as ``terms``, an affine operator on that solver, so a block of
-    draws is solved without any draw's matrix being assembled, and a hierarchy built at the
-    ensemble's centre (:attr:`~cunibs.uq.ConductivityDraws.center`), which every draw is
-    preconditioned with.
+    The precompute solves on the forward solver: its buffers and stopping rule. What it adds is
+    the draws' operator ``A(sigma)`` as ``terms``, so a block of draws is solved without any
+    draw's matrix being assembled, and a hierarchy built at the ensemble's centre
+    (:attr:`~cunibs.uq.ConductivityDraws.center`), which every draw is preconditioned with.
     """
 
     perturbed_tags: tuple[int, ...]
-    # The forward solver, whose ordering, pattern and stopping rule every draw uses.
-    solver: GroundedSolver
-    terms: AffineTerms  # the parts of A(sigma) on solver.pcg, base first when there is one
+    ctx: SolverContext
+    terms: AffineTerms  # the parts of A(sigma), base first when there is one
     affine_has_base: bool  # whether terms lead with the fixed base, absent when all vary
-    # Per tetrahedron, for the right-hand sides: the part it belongs to (the index of its tissue in
-    # perturbed_tags, or P for the fixed base) and -volume x conductivity, with conductivity one in
-    # a varying tissue.
+    # Per tetrahedron, for the right-hand sides: the term it belongs to and -volume x conductivity,
+    # with conductivity one in a varying tissue.
     tet_part: cp.ndarray  # (n_tet,) int8
     neg_vc: cp.ndarray  # (n_tet,) float32
     # The last ensemble centre and its hierarchy, so the placements of one sweep build it once.
     _center: bytes | None = field(default=None, init=False, repr=False)
     _center_precond: NativeVCycle | None = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
-
-    @property
-    def idx(self) -> cp.ndarray:
-        """The grounded row/col index, which drops the ground DOF in Morton order."""
-        return self.solver.idx
 
     def affine_coefficients(self, sigmas: npt.ArrayLike) -> npt.NDArray[np.float64]:
         """Host ``(k, n_terms)`` coefficients of the affine operator for draws ``sigmas``."""
@@ -73,28 +67,15 @@ class ConductivityUQPrecompute:
         return np.ascontiguousarray(np.hstack([np.ones((sig.shape[0], 1)), sig]))
 
     def apply_part(self, x: cp.ndarray, tissue: int | None) -> cp.ndarray:
-        """``A_t x`` for a dense ``x`` of one or two dimensions, over one part of the stiffness.
+        """``A_t x`` in fp32 for ``x`` ``(n_nodes, m)``, over one part of the stiffness.
 
         The part is perturbed tissue ``tissue``, an index into ``perturbed_tags``, at unit
-        conductivity, or the fixed base for ``None``. Each row is summed over the part's own
-        nonzeros in column order, as :func:`~cunibs.fem.assembly.csr_matmul` sums a CSR, so a
-        product with one part streams only that tissue's entries.
+        conductivity, or the fixed base for ``None``.
         """
         if tissue is None and not self.affine_has_base:
             raise ValueError("every tissue is perturbed, so there is no fixed base part")
         term = 0 if tissue is None else tissue + int(self.affine_has_base)
-        x2 = cp.ascontiguousarray(x.reshape(x.shape[0], -1), dtype=cp.float64)
-        y = cp.empty_like(x2)
-        self.terms.matmul(term, x2, y, cp.cuda.get_current_stream().ptr)
-        return y.reshape(x.shape)
-
-    def values(self, sigma: npt.ArrayLike) -> cp.ndarray:
-        """The reduced matrix values ``A(sigma)`` for one draw, in the solver's entry order."""
-        out = cp.empty(self.solver.pcg.nnz, dtype=cp.float64)
-        self.terms.values(
-            self.affine_coefficients(sigma)[0], out, cp.cuda.get_current_stream().ptr
-        )
-        return out
+        return apply_operator(self.ctx.solver, x, self.terms, np.eye(self.terms.n_terms)[term])
 
     def preconditioner_at_center(self, center: npt.NDArray[np.float64]) -> NativeVCycle:
         """The V-cycle every draw of an ensemble centred at ``center`` is preconditioned with.
@@ -117,66 +98,68 @@ class ConductivityUQPrecompute:
         A draw the shared preconditioner fails to converge gets one of its own, which is not
         cached: an extreme draw's hierarchy is no better a default for the next draw.
         """
+        ctx = self.ctx
         with build_arena():
-            pattern = self.solver.matrix(values=False)
-            sample = self.values(sigma).astype(cp.float32)
-            return build_native_vcycle(pattern.indptr, pattern.indices, sample)
+            cond = conductivity_per_tet(ctx.tet_tags)
+            for tag, value in zip(self.perturbed_tags, np.ravel(sigma), strict=True):
+                cond[ctx.tet_tags == tag] = value
+            g, vols = gradient_operator(ctx.nodes_mm, ctx.tet_nodes)
+            a = assemble_stiffness(
+                g,
+                vols,
+                cond,
+                int(ctx.n_nodes),
+                ctx.tet_nodes,
+                (ctx.node2corner_ptr, ctx.node2corner_idx),
+            )
+            return build_native_vcycle(a.indptr, a.indices, a.data)
 
 
-def _reduced_parts(ctx: SolverContext, perturbed_tags: tuple[int, ...]) -> cp.ndarray:
-    """The reduced stiffness split by tissue, ``(1 + P, nnz)``: the base (the tissues held fixed,
-    at nominal σ) then each perturbed tissue at unit σ, in the forward solver's entry order."""
-    g64, vols = gradient_operator(ctx.nodes_mm, ctx.tet_nodes)
-    tets = as_int32_tets(ctx.tet_nodes)
-    n2c_ptr, n2c_idx = ctx.node2corner_ptr, ctx.node2corner_idx
-    a_full = stiffness_pattern(tets, int(ctx.n_nodes), n2c_ptr, n2c_idx)
-
-    # Grounding selects a submatrix of a pattern that never moves, so every reduced nonzero comes
-    # from exactly one full nonzero. Reducing a matrix whose values are their own positions
-    # recovers that map once, which turns every component into a refill plus a gather. The
-    # forward solver was reduced with the same index, so this is its pattern.
-    a_full.data[:] = cp.arange(a_full.nnz, dtype=g64.dtype)
-    k_ref = reduce_matrix(a_full, ctx.solver.idx)
-    gather = k_ref.data.astype(cp.int32)
-    del k_ref
-
-    def reduced_data_for(cond: cp.ndarray, out: cp.ndarray) -> None:
-        fill_stiffness_values(a_full, g64, vols, cond, tets, n2c_ptr, n2c_idx)
-        cp.take(a_full.data, gather, out=out)
+def _stiffness_parts(
+    ctx: SolverContext, perturbed_tags: tuple[int, ...]
+) -> tuple[csp.csr_matrix, cp.ndarray]:
+    """The stiffness split by tissue: its pattern, and values ``(1 + P, nnz)``, the base (the
+    tissues held fixed, at nominal σ) then each perturbed tissue at unit σ."""
+    tets, ptr, idx = ctx.tet_nodes, ctx.node2corner_ptr, ctx.node2corner_idx
+    g, vols = gradient_operator(ctx.nodes_mm, tets)
+    pattern = stiffness_pattern(tets, int(ctx.n_nodes), ptr, idx)
 
     # Every component is assembled over the whole mesh with zero conductivity outside its own
-    # tets: the zeros keep the reference pattern and contribute nothing to its values.
-    parts = cp.empty((1 + len(perturbed_tags), int(gather.shape[0])), dtype=cp.float64)
-    for i, tag in enumerate(perturbed_tags):
-        reduced_data_for((ctx.tet_tags == tag).astype(cp.float64), out=parts[1 + i])
-    cond_nom = conductivity_per_tet(ctx.tet_tags)
-    perturbed_mask = cp.isin(ctx.tet_tags, cp.asarray(perturbed_tags))
-    reduced_data_for(cp.where(perturbed_mask, 0.0, cond_nom), out=parts[0])
-    return parts
+    # tets, which gives them all the one pattern.
+    parts = cp.empty((1 + len(perturbed_tags), pattern.nnz), dtype=cp.float32)
+    fixed = conductivity_per_tet(ctx.tet_tags)
+    fixed[cp.isin(ctx.tet_tags, cp.asarray(perturbed_tags))] = 0.0
+    conds = [fixed, *((ctx.tet_tags == tag).astype(cp.float64) for tag in perturbed_tags)]
+    for i, cond in enumerate(conds):
+        fill_stiffness_values(pattern, g, vols, cond, tets, ptr, idx)
+        parts[i] = pattern.data
+    return pattern, parts
 
 
 def build_conductivity_uq_precompute(
     ctx: SolverContext, perturbed_tags: tuple[int, ...]
 ) -> ConductivityUQPrecompute:
-    """Assemble the per-tissue stiffness components as affine terms on the forward solver."""
-    solver = ctx.solver
-    stream = cp.cuda.get_current_stream().ptr
+    """Assemble the per-tissue stiffness components as the terms of an affine operator."""
     with build_arena():
-        parts = _reduced_parts(ctx, perturbed_tags)
+        pattern, parts = _stiffness_parts(ctx, perturbed_tags)
         # The base is a part whose coefficient is always 1, and is left out when nothing is held
-        # fixed. It is row 0, so the parts handed to the solver are one contiguous block either
-        # way.
+        # fixed. It is row 0, so the parts handed over are one contiguous block either way.
         has_base = bool(cp.any(parts[0]))
-        terms = AffineTerms(solver.pcg, parts if has_base else parts[1:], stream)
+        terms = AffineTerms(
+            pattern.indptr,
+            pattern.indices,
+            parts if has_base else parts[1:],
+            cp.cuda.get_current_stream().ptr,
+        )
 
-    lut = cp.full(max(TISSUE_CONDUCTIVITY) + 1, len(perturbed_tags), dtype=cp.int8)
-    lut[cp.asarray(perturbed_tags)] = cp.arange(len(perturbed_tags), dtype=cp.int8)
-    tet_part = lut[ctx.tet_tags]
+    tet_part = cp.zeros(ctx.tet_tags.shape, dtype=cp.int8)
     cond = conductivity_per_tet(ctx.tet_tags).astype(cp.float32)
-    cond[tet_part < len(perturbed_tags)] = 1.0
+    for t, tag in enumerate(perturbed_tags):
+        tet_part[ctx.tet_tags == tag] = t + has_base
+        cond[ctx.tet_tags == tag] = 1.0
     return ConductivityUQPrecompute(
         perturbed_tags=perturbed_tags,
-        solver=solver,
+        ctx=ctx,
         terms=terms,
         affine_has_base=has_base,
         tet_part=tet_part,

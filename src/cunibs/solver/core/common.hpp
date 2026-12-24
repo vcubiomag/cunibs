@@ -54,10 +54,6 @@ inline constexpr std::array kStageWidths = {1, 2, 3, 4, 5, 6, 7, 8};
 // The adjoint directions of a target: one component of its field, or all three for the magnitude.
 inline constexpr std::array kTargetDirections = {1, 3};
 
-inline bool is_block_width(int k) {
-    return std::ranges::find(kBlockWidths, k) != kBlockWidths.end();
-}
-
 static_assert(kBlockWidths.back() <= kMaxStageBlock,
               "a solve width wider than a staging chunk could never be fed");
 static_assert(kStageWidths.size() == kMaxStageBlock && kStageWidths.back() == kMaxStageBlock);
@@ -134,11 +130,8 @@ void dispatch(int value, const char* what, F&& f) {
     if (!matched) throw std::invalid_argument(what);
 }
 
-// Owners for the CUDA resources this directory allocates. Setup takes a dozen of them in a row, so
-// wrapping them keeps a failure part way through from leaking the earlier ones and keeps every
-// destructor implicit.
-//
-// All release without checking: a free during interpreter teardown, after the context is
+// Owners for the memory this directory allocates, so that a failure part way through a setup leaks
+// nothing. They release without checking: a free during interpreter teardown, after the context is
 // gone, reports an error there is nothing useful to do with.
 namespace detail {
 template <auto Release>
@@ -158,17 +151,8 @@ template <typename T>
 using DeviceBuffer = std::unique_ptr<T, detail::Releaser<cudaFree>>;
 template <typename T>
 using PinnedBuffer = std::unique_ptr<T, detail::Releaser<cudaFreeHost>>;
-using CudaStream =
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, detail::Releaser<cudaStreamDestroy>>;
-using CudaEvent =
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, detail::Releaser<cudaEventDestroy>>;
-using CudaGraph =
-    std::unique_ptr<std::remove_pointer_t<cudaGraph_t>, detail::Releaser<cudaGraphDestroy>>;
-using CudaGraphExec =
-    std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, detail::Releaser<cudaGraphExecDestroy>>;
 // Scratch for one launcher's work, allocated and freed in order on its stream: neither waits for
-// the device, and the launcher need not synchronise before it goes out of scope. Stream-ordered
-// allocation is illegal inside a graph capture, so these are for setup and per-call stages only.
+// the device, and the launcher need not synchronise before it goes out of scope.
 template <typename T>
 using ScratchBuffer = std::unique_ptr<T, detail::FreeAsync>;
 
@@ -202,27 +186,6 @@ T read_back(const T* src, cudaStream_t stream, const char* origin, const char* w
     sync_stream(stream, origin, what);
     return host;
 }
-
-// Bump allocator over one device block. Sizing runs it against a null base first, so the
-// sizing pass and the pointer pass cannot drift apart. Every piece starts 256-byte aligned, as
-// CUB's temporary storage and the vector loads expect.
-class Bump {
-public:
-    explicit Bump(std::byte* base) : base_(base) {}
-
-    template <typename T>
-    T* take(std::size_t count) {
-        std::byte* p = base_ != nullptr ? base_ + used_ : nullptr;
-        used_ += (count * sizeof(T) + 255) / 256 * 256;
-        return reinterpret_cast<T*>(p);
-    }
-
-    std::size_t bytes() const { return used_; }
-
-private:
-    std::byte* base_;
-    std::size_t used_ = 0;
-};
 
 template <typename T>
 DeviceBuffer<T> device_alloc(std::size_t count, const char* origin, const char* what) {

@@ -69,141 +69,81 @@ def test_build_context_rejects_zero_volume_tetrahedra(nodes):
         build_context(mesh)
 
 
-def test_stiffness_symmetric_zero_rowsum(cp, cube_mesh):
-    from cunibs.fem.assembly import (
-        assemble_stiffness,
-        conductivity_per_tet,
-        gradient_operator,
-    )
-
-    nodes = cp.asarray(cube_mesh.nodes_mm)
-    tets = cp.asarray(cube_mesh.tet_nodes)
-    g, vols = gradient_operator(nodes, tets)
-    cond = conductivity_per_tet(cp.asarray(cube_mesh.tet_tags))
-    a = assemble_stiffness(g, vols, cond, cube_mesh.n_nodes, tets).toarray()
-    a = cp.asnumpy(a)
-    np.testing.assert_allclose(a, a.T, atol=1e-12)
-    np.testing.assert_allclose(a.sum(1), 0.0, atol=1e-10)
-
-
-def test_reduce_matrix_drops_row_and_col(cp, cube_mesh):
-    from cunibs.fem.assembly import (
-        assemble_stiffness,
-        conductivity_per_tet,
-        gradient_operator,
-    )
-    from cunibs.fem.solve import ground_node_of, grounded_index, reduce_matrix
-
-    nodes = cp.asarray(cube_mesh.nodes_mm)
-    tets = cp.asarray(cube_mesh.tet_nodes)
-    g, vols = gradient_operator(nodes, tets)
-    cond = conductivity_per_tet(cp.asarray(cube_mesh.tet_tags))
-    a = assemble_stiffness(g, vols, cond, cube_mesh.n_nodes, tets)
-
-    ground = ground_node_of(cp.asarray(cube_mesh.nodes_mm))
-    a_red = reduce_matrix(a, grounded_index(cube_mesh.n_nodes, ground))
-
-    dense = cp.asnumpy(a.toarray())
-    expected = np.delete(np.delete(dense, ground, axis=0), ground, axis=1)
-    np.testing.assert_allclose(cp.asnumpy(a_red.toarray()), expected, atol=1e-14)
-
-
-def test_l1_dinv_matches_dense_reference(cp, cube_subject):
+def test_a_levels_scaling_matches_a_dense_reference(cp, cube_subject, stiffness):
     """The JACOBI_L1 scaling is 1 / (sign(aᵢᵢ) · Σⱼ|aᵢⱼ|), diagonal included.
 
     Also pins the bound the Chebyshev interval rests on: with the diagonal in the row sum,
     D − A is weakly diagonally dominant with a non-negative diagonal, so ρ(D⁻¹A) ≤ 1.
     """
-    import cupyx.scipy.sparse as csp
+    from cunibs.fem.solve import aggregation_levels
 
-    from cunibs.fem.solve import _l1_dinv
-
-    a = cube_subject.context.solver.matrix()
-    a32 = csp.csr_matrix((a.data.astype(cp.float32), a.indices, a.indptr), shape=a.shape)
-    dense = cp.asnumpy(a32.toarray()).astype(np.float64)
+    a = stiffness(cube_subject.context)
+    (level, *_), _ = aggregation_levels(a.indptr, a.indices, a.data.astype(cp.float32))
+    dense = cp.asnumpy(level.a.toarray()).astype(np.float64)
+    dinv = cp.asnumpy(level.dinv).astype(np.float64)
     d = np.abs(dense).sum(axis=1) * np.sign(np.diag(dense))
-    np.testing.assert_allclose(cp.asnumpy(_l1_dinv(a32)), 1.0 / d, rtol=1e-6)
+    np.testing.assert_allclose(dinv, 1.0 / d, rtol=1e-6)
 
-    dinv = cp.asnumpy(_l1_dinv(a32)).astype(np.float64)
     rho = np.max(np.abs(np.linalg.eigvals(dinv[:, None] * dense)))
     assert rho <= 1.0 + 1e-6, f"rho(D^-1 A) = {rho} breaks the smoother interval's upper bound"
 
 
-def test_solve_grounded_matches_dense_solve(cp, cube_subject):
-    """The mixed-precision PCG must reproduce a dense fp64 solve of the reduced system."""
-    from cunibs.fem.solve import solve_grounded
+def _centered(x):
+    return x - x.mean(axis=0)
+
+
+def test_solve_potential_matches_a_dense_solve(cp, cube_subject, stiffness):
+    """The mixed-precision PCG must reproduce a dense fp64 solve, up to the free constant."""
+    from cunibs.fem import solve_potential
+
+    ctx = cube_subject.context
+    b = np.random.default_rng(0).standard_normal((ctx.n_nodes, 3))
+    v, _ = solve_potential(ctx.solver, cp.asarray(b), tolerance=1e-9)
+    want = np.linalg.pinv(cp.asnumpy(stiffness(ctx).toarray())) @ _centered(b)
+    # The solver holds the matrix in fp32.
+    assert np.linalg.norm(_centered(cp.asnumpy(v)) - want) <= 1e-6 * np.linalg.norm(want)
+
+
+@pytest.mark.parametrize("shape", [(-1, 1), (1, 1), (0, 0), (0, 9), (0, None)])
+def test_solve_potential_rejects_a_block_of_the_wrong_shape(cp, cube_subject, shape):
+    from cunibs.fem import solve_potential
 
     solver = cube_subject.context.solver
-    a_red = solver.matrix()
-    rng = np.random.default_rng(0)
-    b = cp.asarray(rng.standard_normal(solver.n))
-
-    v, _ = solve_grounded(solver, b)
-    assert float(v[int(np.argmin(cp.asnumpy(cube_subject.mesh.nodes_mm)[:, 2]))]) == 0.0
-
-    x_ref = np.linalg.solve(
-        cp.asnumpy(a_red.toarray()), cp.asnumpy(b[solver.idx]).astype(np.float64)
-    )
-    # This mesh has no level to coarsen, so the V-cycle is the dense coarse inverse and one step
-    # lands far inside the tolerance.
-    got = cp.asnumpy(v[solver.idx])
-    assert np.linalg.norm(got - x_ref) / np.linalg.norm(x_ref) <= 1e-6
+    n = solver.pcg.n + shape[0]
+    with pytest.raises(ValueError, match="one row per mesh node"):
+        solve_potential(solver, cp.ones(n if shape[1] is None else (n, shape[1])))
 
 
-@pytest.mark.parametrize("n_entries", [-1, 1])
-def test_solve_grounded_rejects_a_right_hand_side_of_the_wrong_length(
-    cp, cube_subject, n_entries
-):
-    """Indexing with the grounded row map wraps on the device, so a short b would solve silently."""
-    from cunibs.fem.solve import solve_grounded
+def test_vcycle_solves_every_block_width_to_the_dense_answer(cp, two_region_mesh, stiffness):
+    """Every compiled block width, through a V-cycle of several levels, reaches the dense solve.
 
-    solver = cube_subject.context.solver
-    with pytest.raises(ValueError, match="one entry per mesh node"):
-        solve_grounded(solver, cp.ones(solver.n + n_entries))
-
-
-def test_vcycle_solves_every_block_width_to_the_dense_answer(cp, two_region_mesh):
-    """Every compiled block width, through a V-cycle that smooths, reaches the dense solve.
-
-    A degree-d Chebyshev sweep is d out-of-place writes alternating between the level's two work
-    buffers, so the degree's parity decides which buffer the result lands in and which one the
-    next stage reads; every step from the second on also writes the buffer it reads x_prev from.
-    The aliasing between a step's output and its x_prev is per-column, so a K-wide bug can leave
-    some columns exact and others NaN at one width only. Get any of that wrong and the cycle
-    silently returns a corrupted correction, which shows up here as a wrong answer or a blown
-    iteration count rather than as a crash.
+    The steps of a smoothing sweep alternate between a level's two buffers, and every one from the
+    second on writes the buffer it reads its previous iterate from. That aliasing is per-column, so
+    a K-wide bug can leave some columns exact and others NaN at one width only.
     """
-    from cunibs.fem import build_context
-    from cunibs.fem.solve import BLOCK_SIZES, MAX_BLOCK, AggregationParams, build_native_vcycle
+    from cunibs.fem import build_context, solve_potential
+    from cunibs.fem.solve import BLOCK_SIZES, MAX_BLOCK, build_native_vcycle
 
-    solver = build_context(two_region_mesh).solver
-    # The mesh is small enough for production to solve it densely, which runs no smoother, so the
-    # hierarchy here coarsens regardless of size.
-    a = solver.matrix()
-    precond = build_native_vcycle(
-        a.indptr, a.indices, a.data.astype(cp.float32), AggregationParams(dense_rows=0)
+    ctx = build_context(two_region_mesh)
+    solver = ctx.solver
+    a = stiffness(ctx)
+    solver.precond = build_native_vcycle(
+        a.indptr, a.indices, a.data.astype(cp.float32), dense_rows=8
     )
-    assert precond.n_levels() >= 1
-    n = int(solver.idx.shape[0])
-    b = np.random.default_rng(0).standard_normal((n, MAX_BLOCK))
-    x_ref = np.linalg.solve(cp.asnumpy(a.toarray()), b)
-    tolerance = 1e-9
-    stream = cp.cuda.get_current_stream().ptr
+    assert solver.precond.n_levels >= 2
+    b = np.random.default_rng(0).standard_normal((ctx.n_nodes, MAX_BLOCK))
+    x_ref = np.linalg.pinv(cp.asnumpy(a.toarray())) @ _centered(b)
 
     widest = None
     for k in reversed(BLOCK_SIZES):
-        B = cp.ascontiguousarray(cp.asarray(b[:, :k]))
-        X = cp.empty_like(B)
-        iters, _, _ = solver.pcg.solve_mixed_block(
-            precond, B, X, tolerance, solver.max_iters, stream
-        )
-        assert iters <= 20, f"k={k}: {iters} iterations"
-        X = cp.asnumpy(X)
-        widest = X if widest is None else widest
+        x, telemetry = solve_potential(solver, cp.asarray(b[:, :k]), tolerance=1e-9)
+        assert max(t.iterations for t in telemetry) <= 20, f"k={k}: {telemetry}"
+        x = cp.asnumpy(x)
+        widest = x if widest is None else widest
         for c in range(k):
-            err = np.linalg.norm(X[:, c] - x_ref[:, c]) / np.linalg.norm(x_ref[:, c])
-            assert err <= 1e-8, f"k={k}, column {c}"
-            np.testing.assert_array_equal(X[:, c], widest[:, c], err_msg=f"k={k}, column {c}")
+            err = np.linalg.norm(_centered(x[:, c]) - x_ref[:, c])
+            assert err <= 1e-6 * np.linalg.norm(x_ref[:, c]), f"k={k}, column {c}"
+            np.testing.assert_array_equal(x[:, c], widest[:, c], err_msg=f"k={k}, column {c}")
 
 
 def test_solve_placement_is_linear_in_didt(cp, cube_subject, synthetic_coil):
@@ -264,46 +204,24 @@ def test_reconstruct_matches_numpy_reference(cp, cube_subject):
     )
 
 
-def test_csr_matmul_is_the_product_and_repeats_bitwise(cp):
-    """The basis products must not take their bits from a run-time choice of algorithm."""
-    import cupyx.scipy.sparse as csp
+def test_an_applied_operator_is_the_product(cp, two_tissue_subject, stiffness):
+    """At any width, by the solver's own matrix and by the parts an affine one sums."""
+    from cunibs.fem.solve import apply_operator
+    from cunibs.uq import build_conductivity_uq_precompute
 
-    from cunibs.fem.assembly import csr_matmul
+    ctx = two_tissue_subject.context
+    x = cp.random.default_rng(0).standard_normal((ctx.n_nodes, 11), dtype=cp.float32)
+    want = stiffness(ctx) @ x.astype(cp.float64)
+    got = apply_operator(ctx.solver, x)
+    assert float(cp.linalg.norm(got - want)) <= 1e-6 * float(cp.linalg.norm(want))
+    alone = apply_operator(ctx.solver, x[:, 9:10])
+    cp.testing.assert_array_equal(got[:, 9:10], alone)
 
-    rng = np.random.default_rng(0)
-    a = csp.random(4000, 4000, density=0.004, format="csr", dtype=cp.float64, random_state=1)
-    x = cp.asarray(rng.standard_normal((4000, 8)))
-    y = csr_matmul(a, x)
-    np.testing.assert_allclose(cp.asnumpy(y), cp.asnumpy(a @ x), rtol=1e-12, atol=1e-12)
-    for _ in range(3):
-        np.testing.assert_array_equal(cp.asnumpy(csr_matmul(a, x)), cp.asnumpy(y))
-
-
-def _with_a_detached_tetrahedron(mesh):
-    from cunibs.mesh import HeadMesh
-
-    far = mesh.nodes_mm.max(axis=0) + 500.0
-    extra = far + np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10.0]])
-    n = mesh.nodes_mm.shape[0]
-    return HeadMesh(
-        np.concatenate([mesh.nodes_mm, extra]),
-        np.concatenate([mesh.tet_nodes, np.arange(n, n + 4, dtype=np.int32)[None]]),
-        np.concatenate([mesh.tet_tags, mesh.tet_tags[:1]]),
-        mesh.surf_tris,
-        mesh.surf_tags,
-    )
-
-
-@pytest.mark.realmesh
-def test_a_disconnected_mesh_raises_and_says_why(patch_mesh, patch_placement, d70_coil):
-    from cunibs import Subject
-    from cunibs.fem.solve import SolverConvergenceError
-
-    with Subject(_with_a_detached_tetrahedron(patch_mesh)) as subject:
-        with pytest.raises(SolverConvergenceError, match="not connected to the rest"):
-            subject.simulate(d70_coil, patch_placement)
-        with pytest.raises(SolverConvergenceError, match="not connected to the rest"):
-            subject.prepare_sweep(d70_coil, 4)
+    pre = build_conductivity_uq_precompute(ctx, (2, 3))
+    for tissue, sigma in enumerate(({2: 1.0, 3: 0.0}, {2: 0.0, 3: 1.0})):
+        want = stiffness(ctx, sigma) @ x.astype(cp.float64)
+        got = pre.apply_part(x, tissue)
+        assert float(cp.linalg.norm(got - want)) <= 1e-6 * float(cp.linalg.norm(want))
 
 
 @pytest.mark.parametrize(

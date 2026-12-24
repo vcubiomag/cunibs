@@ -108,37 +108,24 @@ def test_patch_solve_converged(patch_subject, patch_top_mm, d70_coil):
 
 
 @pytest.mark.realmesh
-def test_patch_multilevel_solve_true_residual(cp, patch_subject, patch_placement, d70_coil):
-    """A multi-level V-cycle solve, checked against a freshly computed ``b - Ax``.
+def test_patch_solve_true_residual(cp, patch_subject, patch_placement, d70_coil, stiffness):
+    """A placement's solve, checked against a freshly computed ``b - Ax``.
 
-    The solver iterates in float32 and confirms convergence on the float64 residual itself;
-    this recomputes that residual independently, so the check cannot vouch for itself. The cube
-    fixture in ``test_solver.py`` already compares against a dense solve, but it is small
-    enough that the hierarchy has no coarse levels at all; this is the same guarantee at a
-    size where the V-cycle actually runs.
+    The solver iterates in float32 and confirms convergence on its own float64 residual; this
+    recomputes that residual independently, so the check cannot vouch for itself.
     """
+    from cunibs.fem import solve_potential
     from cunibs.fem.placement import coil_dadt_at_nodes
-    from cunibs.fem.solve import _assemble_rhs, solve_grounded
+    from cunibs.fem.solve import _assemble_rhs
 
     ctx = patch_subject.context
-    tf = patch_placement.matrix
     dadt_nodes = coil_dadt_at_nodes(
-        d70_coil.positions_m, d70_coil.moments, tf, 1e6, ctx.nodes_mm
+        d70_coil.positions_m, d70_coil.moments, patch_placement.matrix, 1e6, ctx.nodes_mm
     )
-    b = _assemble_rhs(ctx, dadt_nodes.reshape(ctx.n_nodes, 1, 3)).ravel()
-
-    solver = ctx.solver
-    v, _ = solve_grounded(solver, b)
-
-    a_red = solver.matrix()
-    b_red = cp.ascontiguousarray(b[solver.idx], dtype=cp.float64)
-    x_red = cp.ascontiguousarray(v[solver.idx])
-    true_residual = float(cp.linalg.norm(b_red - a_red @ x_red) / cp.linalg.norm(b_red))
-    assert true_residual <= solver.tolerance
-
-    # Guard the premise: at zero coarsening levels the V-cycle is just the dense coarse inverse,
-    # an exact solve, and this would silently become a re-test of the trivial case.
-    assert solver.precond.n_levels() >= 1, "the patch hierarchy should have coarse levels"
+    b = _assemble_rhs(ctx, dadt_nodes.reshape(ctx.n_nodes, 1, 3))
+    v, _ = solve_potential(ctx.solver, b)
+    residual = b.astype(cp.float64) - stiffness(ctx) @ v
+    assert float(cp.linalg.norm(residual) / cp.linalg.norm(b)) <= ctx.solver.tolerance
 
 
 @pytest.mark.realmesh

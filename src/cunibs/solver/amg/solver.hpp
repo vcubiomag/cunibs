@@ -1,239 +1,91 @@
 #pragma once
-
-#include <cstdint>
 #include <mutex>
 #include <vector>
 
-#include "amg/cg_kernels.hpp"
 #include "amg/slot_csr.hpp"
 #include "core/common.hpp"
 
-// Only ever held by reference or pointer here; solver.cpp includes vcycle.hpp for the calls.
 class NativeVCycle;
 
-struct PcgBlockResult {
-    int iterations = 0;                     // iterations the block ran, i.e. its slowest column
-    // Per-column final relative residual, of the fp64 operator.
+struct PcgResult {
+    // Iterations the block ran, which is what its slowest column took.
+    int iterations = 0;
+    // Per column: |b - A x| / |b| of the fp64 residual, and the iterations the column ran before
+    // it froze, which is what it would have taken alone.
     std::vector<double> relative_residual;
-    // Per-column iterations run until that column met tolerance, not counting any it spent frozen
-    // while the block's other columns caught up, so the count it would have taken solving alone.
-    // max_iters for a column that never reached it.
     std::vector<int> column_iterations;
 };
 
-// A captured CG iteration body, replayed until the preconditioner it was captured against
-// changes. The body only touches solver-owned buffers, so a graph captured in an earlier
-// solve stays valid across solves; `key` is what identifies "the same body".
-class GraphCache {
-public:
-    struct Key {
-        // The preconditioner's generation, which no other cycle's ever equals.
-        int generation = 0;
-        int k = 0;
-        // The solver's block buffers the body reads, which ensure_block_buffers replaces.
-        int buffers = 0;
-        bool operator==(const Key&) const = default;
-    };
-
-    // Runs `body` once on `stream`, replaying the cached graph when there is one.
-    //
-    // `iteration` is the caller's 1-based loop counter. Capture is attempted on the second, so a
-    // solve that stops after one pays for no graph, and abandoned for the rest of the solve if it
-    // fails: an invalidated capture records without executing, which PcgAmgSolver has to survive
-    // rather than propagate.
-    template <typename Body>
-    void run(cudaStream_t stream, const Key& key, int iteration, Body&& body);
-
-private:
-    // Records `body` into a fresh executable graph. Returns false, with the stream out of capture
-    // mode and no error left pending, if anything along the way failed.
-    template <typename Body>
-    bool capture(cudaStream_t stream, Body& body);
-
-    CudaGraphExec exec_;
-    Key key_{};
-    bool capture_failed_ = false;
-};
-
-template <typename Body>
-bool GraphCache::capture(cudaStream_t stream, Body& body) {
-    if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    bool recorded = true;
-    try {
-        body();
-    } catch (...) {
-        // A call inside an invalidated capture reports the invalidation as its own failure. The
-        // capture still has to be ended, or the stream stays in capture mode for good.
-        recorded = false;
-    }
-    cudaGraph_t raw = nullptr;
-    const bool ended = cudaStreamEndCapture(stream, &raw) == cudaSuccess;
-    const CudaGraph graph(raw);
-    cudaGraphExec_t exec = nullptr;
-    if (recorded && ended && graph && cudaGraphInstantiate(&exec, graph.get(), 0) == cudaSuccess) {
-        exec_.reset(exec);
-        return true;
-    }
-    (void)cudaGetLastError();
-    return false;
-}
-
-template <typename Body>
-void GraphCache::run(cudaStream_t stream, const Key& key, int iteration, Body&& body) {
-    // A failed capture is given up on for the rest of that solve but retried by the next one,
-    // since whatever invalidated it is usually not a property of this body.
-    if (iteration == 1) capture_failed_ = false;
-    if (exec_ && key_ == key) {
-        check_cuda(cudaGraphLaunch(exec_.get(), stream), "solver", "graph_launch");
-        return;
-    }
-    exec_.reset();
-    if (iteration == 1 || capture_failed_) {
-        body();
-        return;
-    }
-    if (!capture(stream, body)) {
-        // The capture recorded without executing, so this iteration still has to run for real.
-        capture_failed_ = true;
-        body();
-        return;
-    }
-    key_ = key;
-    check_cuda(cudaGraphLaunch(exec_.get(), stream), "solver", "graph_launch_first");
-}
-
-class PcgAmgSolver;
-
-// An operator affine in per-column coefficients over one solver's pattern,
-// A(sigma) = sum_t sigma_t A_t, for PcgAmgSolver::solve_affine_block. A solver can serve any
-// number of them; each holds its own parts, the coefficients a block runs with, and its captured
-// CG graph, and only the solver it was built on can solve with it.
+// An operator affine in per-column coefficients, A(sigma) = sum_t sigma_t A_t, on one pattern.
 class AffineTerms {
 public:
-    // term_values is (n_terms, nnz) in the solver's entry order. Runs on `stream` and
-    // synchronises it, so the caller may drop term_values on return.
-    AffineTerms(const PcgAmgSolver& solver, int n_terms, const double* term_values,
-                cudaStream_t stream);
+    // A slot names its part in a byte.
+    static constexpr int kMaxTerms = 256;
 
-    int n_terms() const { return slots_.n_terms; }
-    // Rows of the solver's matrix.
+    // Every part's rows sum to zero. Runs on `stream` and synchronises it.
+    AffineTerms(const Csr& parts, cudaStream_t stream);
+
     int n() const { return n_; }
-    // Nonzeros of the solver's entry CSR.
-    int nnz() const;
-    // out (nnz, entry order) = sum_t sigma[t] A_t, for host sigma (n_terms).
-    void values(const double* sigma, double* out, cudaStream_t stream) const;
-    // y (n, m) = A_term x for row-major (n, m) x, each row summed over the part's own nonzeros in
-    // column order.
-    void matmul(int term, const double* x, double* y, int m, cudaStream_t stream) const;
+    int n_terms() const { return n_terms_; }
 
 private:
     friend class PcgAmgSolver;
-    const PcgAmgSolver* solver_;
+    // The operator whose column c is A(sigma[c]), for a host sigma (k, n_terms).
+    SlotOperator at(const double* sigma, int k, cudaStream_t stream);
+
     int n_;
-    AffineSlots slots_;
-    // slots_.vals in the fp32 difference form the CG iterates with (launch_diff_values).
-    DeviceBuffer<float> vals32_;
-    // Each part's Aw on the solver's deflation rows (n_terms, defl_n_).
-    DeviceBuffer<double> aw_t_;
-    // The per-column coefficients a block runs with, [column][term], and their fp32 copy.
-    DeviceBuffer<double> sigma_;
-    DeviceBuffer<float> sigma32_;
-    GraphCache graph_;
+    int n_terms_;
+    SlotCsr<float> slots_;
+    DeviceBuffer<float> sigma_;
 };
 
+// Preconditioned CG for A x = b with A symmetric, its rows summing to zero. The potential such an
+// operator determines is free by a constant, and b must sum to zero for there to be one: its mean
+// is taken off.
+//
+// The iteration runs in fp32 on an fp64 x. Its recurrence tracks the true residual over about six
+// decades, so a solve is a sequence of stages, each run until every column has dropped by
+// kStageDrop or met tolerance by the recurrence, then checked against the fp64 residual and, where
+// that has not met tolerance, continued from it.
 class PcgAmgSolver {
 public:
-    // Setup runs on `stream` and synchronises it, so the caller may drop its arrays on return.
-    PcgAmgSolver(int n, int nnz, const int* row_ptr, const int* col_idx, const double* values,
-                 cudaStream_t stream);
+    // Runs on `stream` and synchronises it, so the caller may drop its arrays on return.
+    PcgAmgSolver(const Csr& a, cudaStream_t stream);
 
-    // Dimensions of the matrix this was built on, so callers can validate their arrays.
     int n() const { return n_; }
-    int nnz() const { return nnz_; }
 
-    // Block solve: k independent CG chains in lockstep over row-major (n, k) operands, sharing
-    // every stiffness-matrix read (block SpMV + block V-cycle). The block runs until its worst
-    // column reaches tolerance, but each column freezes at its own, so a column's answer does
-    // not depend on who it was batched with, nor does its cost. Per-column residuals and
-    // iteration counts are reported so callers can fall back per column. k in {1, 2, 4, 8}.
-    PcgBlockResult solve_mixed_block(NativeVCycle& preconditioner, const double* B, double* X,
-                                     int k, double tolerance, int max_iters,
-                                     cudaStream_t stream, const double* X0 = nullptr);
+    // k independent solves in lockstep over row-major (n, k) operands, k in kBlockWidths, which
+    // share every read of the operator and the preconditioner. X0, null for zero, is where they
+    // start. `terms`, when given, replaces the solver's own matrix: column c's is
+    // terms->A(sigma[c]).
+    PcgResult solve(NativeVCycle& preconditioner, const float* B, double* X, int k,
+                    double tolerance, int max_iters, cudaStream_t stream, const float* X0,
+                    AffineTerms* terms, const double* sigma);
 
-    // A block solve in which column c's operator is A(sigma[c]) from `terms`, sigma host
-    // (k, n_terms): every column a different matrix, sharing each part's reads and the
-    // preconditioner. The solver's own values are left as they are.
-    PcgBlockResult solve_affine_block(NativeVCycle& preconditioner, AffineTerms& terms,
-                                      const double* B, double* X, int k, const double* sigma,
-                                      double tolerance, int max_iters, cudaStream_t stream,
-                                      const double* X0 = nullptr);
-
-    // The matrix as the entry CSR it was built from: row_ptr (n + 1), and col_idx and values
-    // (nnz each), either of which may be null. Runs on `stream`.
-    void export_csr(int* row_ptr, int* col_idx, double* values, cudaStream_t stream);
+    // Y = A X for row-major (n, k) operands, in the arithmetic an iteration applies A in. `terms`
+    // and `sigma` are solve's. Synchronises `stream`.
+    void apply(const float* X, float* Y, int k, cudaStream_t stream, AffineTerms* terms,
+               const double* sigma);
 
 private:
-    friend class AffineTerms;
     void ensure_block_buffers(int k);
-    // Sets the deflation state from values_.
-    void deflation_from_values(cudaStream_t stream);
-    // `terms` is the affine operator to apply, or null for values_: in fp64, and in the fp32
-    // difference form the iteration uses.
-    void apply_operator(int k, const AffineTerms* terms, const double* x, double* y,
-                        cudaStream_t stream);
-    void apply_operator(int k, const AffineTerms* terms, const float* x, float* y,
-                        cudaStream_t stream);
-    PcgBlockResult solve_block(NativeVCycle& preconditioner, const double* B, double* X, int k,
-                               double tolerance, int max_iters, cudaStream_t stream,
-                               const double* X0, AffineTerms* terms = nullptr);
+    SlotOperator matrix(AffineTerms* terms, const double* sigma, int k, cudaStream_t stream) const;
 
-    // Serialises every call that touches the solver's buffers, since the bindings release the GIL.
+    // Serialises the calls, which share the buffers below; the bindings release the GIL.
     std::mutex mutex_;
-    int n_ = 0;
-    int nnz_ = 0;
-    // The entry CSR's row pointer, kept to lay new values into slots, and the slot CSR the
-    // SpMV streams. values_ is in slot order.
-    DeviceBuffer<int> row_ptr_;
-    SlotCsr slots_;
-    DeviceBuffer<double> values_;
-    // values_ in the fp32 difference form the CG iterates with (launch_diff_values), over iter_,
-    // which is slots_ less the diagonals that carry no row sum.
-    SlotCsr iter_;
-    DeviceBuffer<float> values32_;
-    // Deflation of the constant vector (block_cg.cu): the rows where A 1 is nonzero, then Aw on
-    // them per column and 1/E per column. It holds either values_' state or one affine block's; the
-    // flag says which.
-    int defl_n_ = 0;
-    DeviceBuffer<int> defl_rows_;
-    DeviceBuffer<double> defl_aw_;
-    DeviceBuffer<double> defl_inv_e_;
-    bool defl_affine_ = false;
-    // Solves run on this internal, capture-capable stream because the caller's is usually the
-    // un-capturable legacy default stream; b/x are handed off via join_event_. The iteration body
-    // only touches solver-owned buffers (the internal x, not the caller's), so a captured graph
-    // is reused across solves as long as its key holds.
-    CudaStream solve_stream_;
-    CudaEvent join_event_;
-    // Block-solve state: (n, k) row-major work buffers, lazily sized to the largest k seen.
-    // block_buffers_ counts their allocations and is part of every graph's key.
+    int n_;
+    SlotCsr<float> slots_;
+
+    // (n, k) work buffers for the widest block so far.
     int block_k_ = 0;
-    int block_buffers_ = 0;
-    DeviceBuffer<float> r_blk_;
-    DeviceBuffer<float> p_blk_;
-    DeviceBuffer<float> ap_blk_;
-    DeviceBuffer<float> zf_blk_;
-    DeviceBuffer<double> x_int_blk_;
-    // A X in fp64, for the residuals convergence is decided on.
-    DeviceBuffer<double> ap64_blk_;
-    // Layout: [rz | alpha | neg_alpha | norm | rsum | beta | shift | ref_sq | converged | true_sq |
-    // write], each k wide, then the solve's tolerance. norm and rsum are adjacent because the
-    // residual update writes them as one 2k-wide run.
-    DeviceBuffer<double> scalars_blk_;
-    DeviceBuffer<double> partials_blk_;
-    // pinned: k recurrence norms, k reference norms, k true-residual norms
-    PinnedBuffer<double> h_norms_blk_;
-    GraphCache block_graph_;
+    DeviceBuffer<float> r_;
+    DeviceBuffer<float> z_;
+    DeviceBuffer<float> p_;
+    DeviceBuffer<float> ap_;
+    DeviceBuffer<double> partials_;
+    // kMaxStageBlock entries per scalar.
+    DeviceBuffer<double> scalars_;
+    DeviceBuffer<float> steps_;
+    PinnedBuffer<double> host_;
+    PinnedBuffer<float> host_alpha_;
 };

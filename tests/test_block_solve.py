@@ -14,8 +14,8 @@ import pytest
 from cunibs.fem import (
     MAX_BLOCK,
     compute_coil_transforms,
-    solve_grounded,
     solve_placements_block,
+    solve_potential,
 )
 
 pytestmark = pytest.mark.gpu
@@ -66,32 +66,20 @@ def patch_sites(patch_mesh):
 
 def block(ctx, coil, sites):
     centers, handles, distances = (np.array(a) for a in zip(*sites, strict=True))
-    transforms = compute_coil_transforms(ctx, centers, handles, distances).get()
+    transforms = compute_coil_transforms(ctx, centers, handles, distances)
     return solve_placements_block(ctx, coil.positions_m, coil.moments, transforms, DIDT)
 
 
 def test_a_zero_column_solves_to_zero_beside_a_live_one(cube_subject):
     """A zero right-hand side has the exact solution zero, and its column changes no other."""
-    import cupy as cp
-
     solver = cube_subject.context.solver
-    n = int(solver.idx.shape[0])
-    stream = cp.cuda.get_current_stream().ptr
-    b = cp.sin(cp.arange(n, dtype=cp.float64) * 0.5) + 2.0
+    b = cp.sin(cp.arange(solver.pcg.n) * 0.5)
 
-    def solve(B):
-        X = cp.empty_like(B)
-        _, rels, iters = solver.pcg.solve_mixed_block(
-            solver.precond, B, X, solver.tolerance, solver.max_iters, stream
-        )
-        return X, rels, iters
-
-    alone, _, _ = solve(cp.ascontiguousarray(b[:, None]))
-    mixed, rels, iters = solve(cp.ascontiguousarray(cp.stack([b, cp.zeros(n)], axis=1)))
+    alone, _ = solve_potential(solver, b[:, None])
+    mixed, telemetry = solve_potential(solver, cp.stack([b, cp.zeros_like(b)], axis=1))
     np.testing.assert_array_equal(cp.asnumpy(mixed[:, 0]), cp.asnumpy(alone[:, 0]))
     assert not bool(mixed[:, 1].any())
-    assert rels[1] == 0.0
-    assert iters[1] == 0
+    assert telemetry[1] == (0, 0.0)
 
 
 def test_block_k_above_max_raises(cube_subject, synthetic_coil):
@@ -198,23 +186,17 @@ def test_simulate_default_width_matches_serial(
         np.testing.assert_array_equal(b.center_of_gravity_mm(), s.center_of_gravity_mm())
 
 
-def _solve_two(solver, cp, left, right):
-    """Solve a k=2 block; returns its columns, the block's count, and each column's own."""
-    b = cp.ascontiguousarray(cp.stack([left, right], axis=1))
-    x = cp.empty_like(b)
-    iters, _, col_iters = solver.pcg.solve_mixed_block(
-        solver.precond,
-        b,
-        x,
-        solver.tolerance,
-        solver.max_iters,
-        cp.cuda.get_current_stream().ptr,
-    )
-    return x, int(iters), [int(i) for i in col_iters]
+def _two_spectra(n):
+    """A two-point source and a slow sine, which take different numbers of iterations."""
+    fast = cp.zeros(n)
+    fast[n // 3] = 1.0
+    fast[2 * n // 3] = -1.0
+    return fast, cp.sin(cp.arange(n) * (2 * np.pi / n))
 
 
 @pytest.mark.realmesh
-def test_a_column_stops_on_its_own_residual(cp, fresh_subject, patch_mesh):
+@pytest.mark.parametrize("tolerance", [1e-5, 1e-11])
+def test_a_column_stops_on_its_own_residual(patch_subject, tolerance):
     """Neither a column's answer nor its cost may depend on how fast its block-mates converge.
 
     A column carried past its own tolerance by a slower block-mate lands further inside the
@@ -222,26 +204,18 @@ def test_a_column_stops_on_its_own_residual(cp, fresh_subject, patch_mesh):
     function of who else was in the batch, which a caller can neither control nor reproduce.
 
     Placements on the patch converge within an iteration of each other, so composition alone
-    barely shows this. Two synthetic right-hand sides with different spectra can: the sine
-    needs 12 iterations and the two-point source 10, and the extra steps move the fast column
-    by ~1e-6, orders above anything the arithmetic contributes.
+    barely shows this. Two synthetic right-hand sides with different spectra can. The tighter
+    tolerance is past what fp32 reaches in one stage, so there the columns also restart together
+    from stages they ended at different iterations.
     """
-    solver = fresh_subject(patch_mesh).context.solver
-    n = int(solver.idx.shape[0])
-
-    fast = cp.zeros(n, dtype=cp.float64)
-    fast[n // 3] = 1.0
-    fast[2 * n // 3] = -1.0
-    slow = cp.sin(cp.arange(n, dtype=cp.float64) * (2 * np.pi / n))
-
-    with_twin, twin_iters, twin_cols = _solve_two(solver, cp, fast, fast)
-    with_slow, slow_iters, cols = _solve_two(solver, cp, fast, slow)
-    assert slow_iters > twin_iters, "the companion must actually take longer"
-
-    np.testing.assert_array_equal(cp.asnumpy(with_slow[:, 0]), cp.asnumpy(with_twin[:, 0]))
-    assert twin_cols == [twin_iters, twin_iters]
-    # The fast column is charged what it cost alone, and the block runs as long as its slowest.
-    assert cols == [twin_iters, slow_iters]
+    solver = patch_subject.context.solver
+    both = cp.stack(_two_spectra(solver.pcg.n), axis=1)
+    x, telemetry = solve_potential(solver, both, tolerance=tolerance)
+    assert telemetry[0].iterations != telemetry[1].iterations
+    for c in range(2):
+        alone, (own,) = solve_potential(solver, both[:, c : c + 1], tolerance=tolerance)
+        np.testing.assert_array_equal(cp.asnumpy(x[:, c]), cp.asnumpy(alone[:, 0]))
+        assert telemetry[c] == own
 
 
 def test_a_chunk_that_runs_out_of_memory_is_retried_narrower(
@@ -286,7 +260,7 @@ def test_running_out_of_memory_at_one_placement_still_raises(
 
 
 def test_a_native_allocation_failure_is_a_memory_error(
-    cp, fresh_subject, cube_mesh, synthetic_coil, cube_pose
+    cp, fresh_subject, cube_mesh, synthetic_coil, cube_pose, stiffness
 ):
     """Out of memory is a MemoryError a caller can recover from, and leaves nothing behind."""
     from cuda.core import CUDAOutOfMemoryError
@@ -294,7 +268,8 @@ def test_a_native_allocation_failure_is_a_memory_error(
     from cunibs.solver import PcgAmgSolver
 
     subject = fresh_subject(cube_mesh)
-    a = subject.context.solver.matrix()
+    a = stiffness(subject.context)
+    values = a.data.astype(cp.float32)
     cp.get_default_memory_pool().free_all_blocks()
     # Take what the device has left, a shrinking piece at a time, straight from the driver.
     held = []
@@ -306,7 +281,7 @@ def test_a_native_allocation_failure_is_a_memory_error(
             piece //= 2
     try:
         with pytest.raises(MemoryError) as raised:
-            PcgAmgSolver(a.indptr, a.indices, a.data, cp.cuda.get_current_stream().ptr)
+            PcgAmgSolver(a.indptr, a.indices, values, cp.cuda.get_current_stream().ptr)
         assert isinstance(raised.value, CUDAOutOfMemoryError)
         with pytest.raises(MemoryError):
             cp.empty(1 << 30, dtype=cp.uint8)
@@ -318,17 +293,13 @@ def test_a_native_allocation_failure_is_a_memory_error(
 
 @pytest.mark.realmesh
 def test_unreachable_tolerance_raises(cp, fresh_subject, patch_mesh, d70_coil, patch_sites):
-    """Reporting a converged solve that did not converge is the one outcome worse than raising.
-
-    A merely tiny tolerance is not enough: the mixed solver reaches ~5e-17 relative residual on
-    this system. Only a target of exactly zero is unreachable.
-    """
+    """Reporting a converged solve that did not converge is the one outcome worse than raising."""
     from cunibs.fem import SolverConvergenceError
 
     ctx = fresh_subject(patch_mesh).context
-    b = cp.sin(cp.arange(ctx.n_nodes, dtype=cp.float64) * 0.5) + 2.0
+    b = cp.sin(cp.arange(ctx.n_nodes) * 0.5)[:, None]
     with pytest.raises(SolverConvergenceError) as excinfo:
-        solve_grounded(ctx.solver, b, tolerance=0.0, max_iters=25)
+        solve_potential(ctx.solver, b, tolerance=0.0, max_iters=25)
     assert excinfo.value.relative_residual > 0.0
     assert excinfo.value.tolerance == 0.0
     assert excinfo.value.column is None, "there is no block to be a column of"
@@ -346,18 +317,15 @@ def test_unreachable_tolerance_raises(cp, fresh_subject, patch_mesh, d70_coil, p
 
 @pytest.mark.realmesh
 def test_another_hierarchy_reaches_the_same_field(
-    cp, fresh_subject, patch_mesh, d70_coil, patch_sites
+    cp, fresh_subject, patch_mesh, d70_coil, patch_sites, stiffness
 ):
-    """The preconditioner cannot move the fixed point: swapping the hierarchy changes the rate.
+    """The preconditioner cannot move the fixed point, only the path to it.
 
-    The substitute is a hierarchy built from single pairwise passes rather than the composed
-    pairs production uses, so on the patch it coarsens 9280 -> 2108 -> 519 where production goes
-    straight to 505. Two coarsening levels against one over the same matrix: a different rate
-    reaching the same answer. dense_rows=0 keeps the substitute coarsening past 2108. It also
-    covers the multi-level recursion, which the patch's own hierarchy does not reach.
+    The substitute coarsens on where production solves its second level densely, so it also covers
+    a cycle of more than one sparse level, which the patch's own hierarchy does not reach.
     """
     from cunibs.fem import solve_placement
-    from cunibs.fem.solve import AggregationParams, build_native_vcycle
+    from cunibs.fem.solve import build_native_vcycle
 
     ctx = fresh_subject(patch_mesh).context
 
@@ -368,57 +336,27 @@ def test_another_hierarchy_reaches_the_same_field(
         )  # fmt: skip
 
     reference = solve()
-    a = ctx.solver.matrix()
-    other = build_native_vcycle(
-        a.indptr,
-        a.indices,
-        a.data.astype(cp.float32),
-        AggregationParams(rounds=1, dense_rows=0),
-    )
-    assert other.n_levels() > ctx.solver.precond.n_levels() >= 1
+    a = stiffness(ctx)
+    other = build_native_vcycle(a.indptr, a.indices, a.data.astype(cp.float32), dense_rows=64)
+    assert other.n_levels > ctx.solver.precond.n_levels >= 1
     ctx.solver.precond = other
 
     swapped = solve()
     assert swapped["relative_residual"] <= ctx.solver.tolerance
-    assert swapped["iterations"] != reference["iterations"]
+    assert not bool((swapped["magnE"] == reference["magnE"]).all())
     assert rel_l2(swapped["magnE"], reference["magnE"]) <= PARITY
 
 
 @pytest.mark.realmesh
-def test_a_block_solve_honours_its_own_tolerance(cp, fresh_subject, patch_mesh):
-    """A solve must stop on its own tolerance whatever tolerance the solver last ran at.
-
-    The iteration body is captured once and replayed, so anything it bakes in from one solve
-    reaches the next, and ``build_reciprocity(tolerance=)`` shares the forward solver at any
-    tolerance. Both orders matter: a loose capture replayed at a tight tolerance freezes columns
-    the host still waits on and runs to max_iters, and a tight one replayed loose carries columns
-    past their own crossing, which makes them depend on their block.
-    """
-    n = int(fresh_subject(patch_mesh).context.solver.idx.shape[0])
-    b = cp.ascontiguousarray(
-        cp.stack(
-            [cp.sin(cp.arange(n, dtype=cp.float64) * 0.5) + 2.0, cp.cos(cp.arange(n) * 0.3)], 1
-        )
-    )
-    stream = cp.cuda.get_current_stream().ptr
-
-    def solve(solver, tol):
-        x = cp.empty_like(b)
-        iters, rels, _ = solver.pcg.solve_mixed_block(
-            solver.precond, b, x, tol, solver.max_iters, stream
-        )
-        return x, int(iters), max(rels)
-
-    for first, second in [(1e-3, 1e-9), (1e-9, 1e-3)]:
-        shared = fresh_subject(patch_mesh).context.solver
-        solve(shared, first)
-        got, iters, rel = solve(shared, second)
-        ref, ref_iters, _ = solve(fresh_subject(patch_mesh).context.solver, second)
-        assert rel <= second, (
-            f"after a solve at {first}, a solve at {second} ended at {rel:.2e}"
-        )
-        assert iters == ref_iters
-        np.testing.assert_array_equal(cp.asnumpy(got), cp.asnumpy(ref))
+def test_a_solve_does_not_depend_on_the_ones_before_it(cp, fresh_subject, patch_mesh):
+    """The buffers a solve leaves behind, at another width and tolerance, are not read."""
+    solver = fresh_subject(patch_mesh).context.solver
+    both = cp.stack(_two_spectra(solver.pcg.n), axis=1)
+    want, telemetry = solve_potential(solver, both, tolerance=1e-9)
+    solve_potential(solver, cp.concatenate([both] * 4, axis=1), tolerance=1e-3)
+    got, again = solve_potential(solver, both, tolerance=1e-9)
+    np.testing.assert_array_equal(cp.asnumpy(got), cp.asnumpy(want))
+    assert again == telemetry
 
 
 @pytest.mark.realmesh
@@ -443,93 +381,39 @@ def test_block_solve_keeps_a_zero_column_with_a_zero_x0_at_zero(cp, refined_cube
     """A zero placement in a seeded sweep: its residual is exactly zero, and the first CG step of
     such a column would be 0/0."""
     solver = refined_cube_subject.context.solver
-    n = solver.pcg.n
-    stream = cp.cuda.get_current_stream().ptr
-    b = np.zeros((n, 2))
-    b[:, 1] = np.random.default_rng(0).standard_normal(n)
-    x0 = cp.zeros((n, 2), dtype=cp.float64)
+    b = cp.zeros((solver.pcg.n, 2))
+    b[:, 1] = cp.asarray(np.random.default_rng(0).standard_normal(solver.pcg.n))
+    x0 = cp.zeros_like(b)
 
-    x = cp.empty((n, 2), dtype=cp.float64)
-    _, rels, col_iters = solver.pcg.solve_mixed_block(
-        solver.precond, cp.asarray(b), x, 1e-6, 200, stream, x0
-    )
-    assert col_iters[0] == 0
-    assert rels[0] == 0.0
+    x, telemetry = solve_potential(solver, b, x0)
+    assert telemetry[0] == (0, 0.0)
     assert not bool(x[:, 0].any())
-
-    alone = cp.empty((n, 1), dtype=cp.float64)
-    solver.pcg.solve_mixed_block(
-        solver.precond, cp.asarray(b[:, 1:]), alone, 1e-6, 200, stream, x0[:, 1:].copy()
-    )
+    alone, _ = solve_potential(solver, b[:, 1:], x0[:, 1:])
     np.testing.assert_array_equal(cp.asnumpy(x[:, 1]), cp.asnumpy(alone[:, 0]))
 
 
 def test_block_solve_keeps_a_column_x0_already_solves_to_tolerance(cp, refined_cube_subject):
-    """On a system of small magnitude its residual can square to zero in fp32, so stepping it
-    would be 0/0. It is also what a sweep's warm start hands over when two poses coincide."""
+    """It is what a sweep's warm start hands over when two poses coincide."""
     solver = refined_cube_subject.context.solver
-    n = solver.pcg.n
-    a = solver.matrix()
-    stream = cp.cuda.get_current_stream().ptr
-    b = 1e-10 * np.random.default_rng(0).standard_normal((n, 2))
-    tight = cp.empty((n, 2), dtype=cp.float64)
-    solver.pcg.solve_mixed_block(solver.precond, cp.asarray(b), tight, 1e-12, 200, stream)
-    x0 = cp.asnumpy(tight)
+    b = cp.asarray(np.random.default_rng(0).standard_normal((solver.pcg.n, 2)))
+    x0 = solve_potential(solver, b, tolerance=1e-9)[0].astype(cp.float32)
+    both, telemetry = solve_potential(solver, b, x0)
+    assert [t.iterations for t in telemetry] == [0, 0]
+    assert 0.0 < max(t.relative_residual for t in telemetry) <= solver.tolerance
+    np.testing.assert_array_equal(cp.asnumpy(both), cp.asnumpy(x0))
+
     x0[:, 1] = 0.0
-
-    x = cp.empty((n, 2), dtype=cp.float64)
-    iters, rels, col_iters = solver.pcg.solve_mixed_block(
-        solver.precond, cp.asarray(b), x, 1e-6, 200, stream, cp.asarray(x0)
-    )
-    true_rel = np.linalg.norm(b - cp.asnumpy(a @ x), axis=0) / np.linalg.norm(b, axis=0)
-    assert col_iters[0] == 0 and 0 < col_iters[1] == iters < 200
-    assert 0.0 < rels[0] <= 1e-11 and rels[0] == pytest.approx(true_rel[0], rel=1e-3)
-    assert true_rel[1] <= 1e-6
-    np.testing.assert_array_equal(cp.asnumpy(x[:, 0]), x0[:, 0])
-
-    both = cp.empty((n, 2), dtype=cp.float64)
-    iters, _, col_iters = solver.pcg.solve_mixed_block(
-        solver.precond, cp.asarray(b), both, 1e-6, 200, stream, tight
-    )
-    assert iters == 0 and col_iters == [0, 0]
-    np.testing.assert_array_equal(cp.asnumpy(both), cp.asnumpy(tight))
+    x, telemetry = solve_potential(solver, b, x0)
+    assert telemetry[0].iterations == 0 < telemetry[1].iterations
+    np.testing.assert_array_equal(cp.asnumpy(x[:, 0]), cp.asnumpy(x0[:, 0]))
 
 
 @pytest.mark.realmesh
-def test_a_restart_is_a_warm_start_from_the_same_iterate(cp, fresh_subject, patch_mesh):
-    """Below the fp32 stage a solve restarts from its fp64 residual, and that restart has to begin
-    as a solve does. The deflation is a preconditioner only from its own start, and a stage begun
-    without it stalled on a head mesh with degenerate elements.
-
-    The two right-hand sides end their first stage at different iterations, so in the block each
-    restarts while the other is mid-stage and must leave it alone.
-    """
-    solver = fresh_subject(patch_mesh).context.solver
-    n = int(solver.idx.shape[0])
-    b = np.zeros((n, 2))
-    b[n // 3, 0] = 1.0
-    b[2 * n // 3, 0] = -1.0
-    b[:, 1] = np.sin(np.arange(n) * (2 * np.pi / n))
-    stream = cp.cuda.get_current_stream().ptr
-
-    def solve(columns, tolerance, x0=None):
-        rhs = cp.asarray(np.ascontiguousarray(b[:, columns]))
-        x = cp.empty_like(rhs)
-        _, rels, col_iters = solver.pcg.solve_mixed_block(
-            solver.precond, rhs, x, tolerance, solver.max_iters, stream, x0
-        )
-        return x, rels, col_iters
-
-    block, _, block_iters = solve([0, 1], 1e-11)
-    stage_ends = []
-    for c in range(2):
-        staged, rels, staged_iters = solve([c], 1e-11)
-        assert rels[0] <= 1e-11
-        first, _, first_iters = solve([c], 1e-6)
-        resumed, _, resumed_iters = solve([c], 1e-11, first)
-        assert staged_iters[0] == first_iters[0] + resumed_iters[0]
-        np.testing.assert_array_equal(cp.asnumpy(staged), cp.asnumpy(resumed))
-        assert block_iters[c] == staged_iters[0]
-        np.testing.assert_array_equal(cp.asnumpy(block[:, c]), cp.asnumpy(staged[:, 0]))
-        stage_ends.append(first_iters[0])
-    assert stage_ends[0] != stage_ends[1], "the columns must restart at different iterations"
+def test_a_warm_start_reaches_a_tolerance_past_its_own_precision(cp, patch_subject):
+    """An fp32 start leaves a residual that is only right to fp32 of b, however small it is."""
+    solver = patch_subject.context.solver
+    b = cp.stack(_two_spectra(solver.pcg.n), axis=1)
+    cold, _ = solve_potential(solver, b, tolerance=1e-11)
+    warm, telemetry = solve_potential(solver, b, cold.astype(cp.float32), tolerance=1e-11)
+    assert max(t.relative_residual for t in telemetry) <= 1e-11
+    assert rel_l2(warm - warm.mean(axis=0), cold - cold.mean(axis=0)) <= 1e-9

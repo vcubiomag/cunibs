@@ -33,82 +33,42 @@ def pose(cube_pose):
     return cube_pose(_TOP, [50.0, 100.0, 100.0])
 
 
-def _direct_reduced_stiffness(ctx, sigma_by_tag):
-    """Assemble the grounded stiffness from scratch at explicit per-tag conductivities."""
-    import cupy as cp
-
-    from cunibs.fem.assembly import assemble_stiffness, gradient_operator
-    from cunibs.fem.solve import ground_node_of, grounded_index, reduce_matrix
-
-    g64, vols = gradient_operator(ctx.nodes_mm, ctx.tet_nodes)
-    cond = cp.zeros(int(ctx.tet_nodes.shape[0]), dtype=cp.float64)
-    for tag, value in sigma_by_tag.items():
-        cond[ctx.tet_tags == tag] = value
-    k = assemble_stiffness(g64, vols, cond, ctx.n_nodes, ctx.tet_nodes)
-    return reduce_matrix(k, grounded_index(ctx.n_nodes, ground_node_of(ctx.nodes_mm)))
-
-
-def test_uq_precompute_matches_direct_nominal_assembly(cp, two_tissue_subject):
-    """base + Σ σ_nom·K_t must equal an independently assembled nominal stiffness.
-
-    The reference is rebuilt from ``gradient_operator``/``assemble_stiffness``. The forward
-    solver the draws run on must hold that same matrix exactly.
-    """
-    from cunibs.fem.assembly import TISSUE_CONDUCTIVITY
-    from cunibs.uq.assembly import build_conductivity_uq_precompute
+@pytest.mark.parametrize("sigma", [(0.275, 1.654), (0.4, 2.1), (1e-3, 5.0)])
+def test_the_affine_operator_is_the_stiffness_at_its_conductivities(
+    cp, two_tissue_subject, sigma, stiffness
+):
+    from cunibs.uq import build_conductivity_uq_precompute
 
     ctx = two_tissue_subject.context
     pre = build_conductivity_uq_precompute(ctx, (2, 3))
-    ref = _direct_reduced_stiffness(ctx, {t: TISSUE_CONDUCTIVITY[t] for t in (2, 3)})
-
-    forward = pre.solver.matrix()
-    np.testing.assert_array_equal(cp.asnumpy(forward.indptr), cp.asnumpy(ref.indptr))
-    np.testing.assert_array_equal(cp.asnumpy(forward.indices), cp.asnumpy(ref.indices))
-    np.testing.assert_array_equal(cp.asnumpy(forward.data), cp.asnumpy(ref.data))
-    recon = pre.values(_nominal())
-    rel = float(cp.linalg.norm(recon - ref.data) / cp.linalg.norm(ref.data))
-    assert rel <= 1e-12
+    x = cp.random.default_rng(0).standard_normal((ctx.n_nodes, 2), dtype=cp.float32)
+    got = sum(s * pre.apply_part(x, t) for t, s in enumerate(sigma))
+    want = stiffness(ctx, dict(zip((2, 3), sigma, strict=True))) @ x
+    assert float(cp.linalg.norm(got - want)) <= 1e-6 * float(cp.linalg.norm(want))
 
 
-@pytest.mark.parametrize("sigma", [(0.4, 2.1), (1e-3, 5.0), (1.0, 1.0)])
-def test_uq_combine_matches_direct_assembly_at_nonnominal_sigma(cp, two_tissue_subject, sigma):
-    """``values`` away from nominal."""
-    from cunibs.uq.assembly import build_conductivity_uq_precompute
-
-    ctx = two_tissue_subject.context
-    pre = build_conductivity_uq_precompute(ctx, (2, 3))
-    got = pre.values(np.asarray(sigma, dtype=np.float64))
-    ref = _direct_reduced_stiffness(ctx, {2: sigma[0], 3: sigma[1]})
-    rel = float(cp.linalg.norm(got - ref.data) / cp.linalg.norm(ref.data))
-    assert rel <= 1e-12
-
-
-def _dense_gray_matter_peak(cp, ctx, coil, placement, sigma_by_tag):
+def _dense_gray_matter_peak(cp, ctx, coil, placement, stiffness, sigma_by_tag):
     """The gray-matter peak ``|E|`` of a dense fp64 solve at explicit per-tag conductivities."""
     from cunibs.fem.assembly import gradient_operator
     from cunibs.fem.placement import coil_dadt_at_nodes
-    from cunibs.fem.solve import ground_node_of, grounded_index
 
     transform = placement.matrix
     dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, transform, 1e6, ctx.nodes_mm)
-    g, vols = (cp.asnumpy(a) for a in gradient_operator(ctx.nodes_mm, ctx.tet_nodes))
+    g, vols = map(cp.asnumpy, gradient_operator(ctx.nodes_mm, ctx.tet_nodes))
     tets, tags = cp.asnumpy(ctx.tet_nodes), cp.asnumpy(ctx.tet_tags)
     dadt_elm = cp.asnumpy(dadt).astype(np.float64)[tets].mean(axis=1)
     sigma = np.array([sigma_by_tag[int(t)] for t in tags])
 
     b = np.zeros(ctx.n_nodes)
     np.add.at(b, tets, -(vols * sigma)[:, None] * np.einsum("eik,ek->ei", g, dadt_elm))
-    idx = cp.asnumpy(grounded_index(ctx.n_nodes, ground_node_of(ctx.nodes_mm)))
-    stiffness = cp.asnumpy(_direct_reduced_stiffness(ctx, sigma_by_tag).toarray())
-    v = np.zeros(ctx.n_nodes)
-    v[idx] = np.linalg.solve(stiffness, b[idx])
+    v = np.linalg.pinv(cp.asnumpy(stiffness(ctx, sigma_by_tag).toarray())) @ b
     e = -np.einsum("ei,eik->ek", v[tets], g) - dadt_elm
     return float(np.linalg.norm(e, axis=1)[tags == 2].max())
 
 
 @pytest.mark.parametrize("perturbed", [(2, 3), (3,)])
 def test_every_draw_solves_at_its_own_conductivities(
-    cp, two_tissue_subject, perturbed, synthetic_coil, pose
+    cp, two_tissue_subject, perturbed, synthetic_coil, pose, stiffness
 ):
     """Each draw's peak against a dense solve assembled from scratch at that draw's sigma.
 
@@ -137,6 +97,7 @@ def test_every_draw_solves_at_its_own_conductivities(
             ctx,
             coil,
             placement,
+            stiffness,
             TISSUE_CONDUCTIVITY | dict(zip(perturbed, sigma, strict=True)),
         )
         for sigma in r.sigma_samples.tolist()
@@ -523,52 +484,39 @@ def test_uq_reduced_basis_guess_tracks_the_solution(
     """
     from cunibs.fem.placement import coil_dadt_at_nodes
     from cunibs.uq.assembly import build_conductivity_uq_precompute
-    from cunibs.uq.run import _dadt_node_to_elm, _placement_rhs, _ReducedBasis
+    from cunibs.uq.run import _placement_rhs, _ReducedBasis
 
     ctx = two_tissue_subject.context
     pre = build_conductivity_uq_precompute(ctx, (2, 3))
-    n_red = int(pre.idx.shape[0])
+    shape = (ctx.n_nodes, 1)
     stream = cp.cuda.get_current_stream().ptr
 
     coil = synthetic_coil
-    dadt_elm = _dadt_node_to_elm(
-        coil_dadt_at_nodes(coil.positions_m, coil.moments, pose.matrix, 1e6, ctx.nodes_mm),
-        ctx.tet_nodes,
-    )
-    b_base, b_tissue = _placement_rhs(ctx, pre, dadt_elm)
+    dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, pose.matrix, 1e6, ctx.nodes_mm)
+    b_terms = _placement_rhs(ctx, pre, dadt)
 
     def solve_at(sigma):
-        b = cp.ascontiguousarray(
-            (b_base + cp.asarray(sigma, dtype=cp.float32) @ b_tissue)[pre.idx][:, None],
-            dtype=cp.float64,
+        b = b_terms @ cp.asarray(pre.affine_coefficients(sigma).T, dtype=cp.float32)
+        x = cp.empty(shape)
+        coefficients = pre.affine_coefficients(sigma[None])
+        ctx.solver.pcg.solve(
+            ctx.solver.precond, b, x, 1e-11, 200, stream, None, pre.terms, coefficients
         )
-        x = cp.empty((n_red, 1), dtype=cp.float64)
-        pre.solver.pcg.solve_affine_block(
-            pre.solver.precond,
-            pre.terms,
-            b,
-            x,
-            pre.affine_coefficients(sigma[None]),
-            1e-11,
-            pre.solver.max_iters,
-            stream,
-        )
-        return x[:, 0]
+        return x[:, 0] - x.mean()
 
     def guess_at(basis, sigma):
         y = basis.coefficients(pre.affine_coefficients(sigma[None]))
-        out = cp.empty((n_red, 1), dtype=cp.float64)
-        basis.guess_into(cp.asarray(y), out, stream)
-        return out[:, 0]
+        out = cp.empty(shape, dtype=cp.float32)
+        basis.guess_into(cp.asarray(y.T, dtype=cp.float32), out, stream)
+        return out[:, 0] - out.mean()
 
     nominal = _nominal()
     x_nom = solve_at(nominal)
     basis = _ReducedBasis(
         pre,
-        pre.solver.precond,
-        b_base,
-        b_tissue,
-        x_nom,
+        ctx.solver.precond,
+        b_terms,
+        x_nom[:, None].astype(cp.float32),
         pre.affine_coefficients(nominal[None])[0],
         0.15 * nominal,
         stream,
@@ -660,9 +608,9 @@ class _FirstBlockMisses:
     def __getattr__(self, name):
         return getattr(self._pcg, name)
 
-    def solve_affine_block(self, *args):
-        iters, rels, column_iters = self._pcg.solve_affine_block(*args)
-        b, tolerance = args[2], args[5]
+    def solve(self, *args):
+        iters, rels, column_iters = self._pcg.solve(*args)
+        b, tolerance = args[1], args[3]
         if self._first and b.shape[1] == 8 and tolerance == self._tolerance:
             self._first = False
             rels = [float("inf")] * len(rels)
@@ -685,9 +633,8 @@ def test_uq_retried_draws_solve_against_their_own_matrix(
     rebuilds = []
     build = pre.preconditioner_for
     monkeypatch.setattr(pre, "preconditioner_for", lambda s: rebuilds.append(s) or build(s))
-    monkeypatch.setattr(
-        pre.solver, "pcg", _FirstBlockMisses(pre.solver.pcg, pre.solver.tolerance)
-    )
+    solver = subj.context.solver
+    monkeypatch.setattr(solver, "pcg", _FirstBlockMisses(solver.pcg, solver.tolerance))
     got = subj.simulate_conductivity_uq(synthetic_coil, pose, config).percentile_samples
 
     assert len(rebuilds) == 8
@@ -707,26 +654,25 @@ def test_uq_draw_preconditioner_solves_its_own_sample(
 
     # Apart in ratio, since a preconditioner is blind to a common scale.
     extreme = _nominal() * np.array([5.0, 0.2])
-    n_red = int(pre.idx.shape[0])
-    rng = cp.random.default_rng(0)
-    b = cp.ascontiguousarray(rng.standard_normal((n_red, 1), dtype=cp.float64))
+    solver = subj.context.solver
+    b = cp.random.default_rng(0).standard_normal((solver.pcg.n, 1), dtype=cp.float32)
 
     def solve_with(precond):
-        x = cp.empty((n_red, 1), dtype=cp.float64)
-        iters, rels, _ = pre.solver.pcg.solve_affine_block(
+        iters, rels, _ = solver.pcg.solve(
             precond,
-            pre.terms,
             b,
-            x,
-            pre.affine_coefficients(extreme[None]),
-            pre.solver.tolerance,
-            pre.solver.max_iters,
+            cp.empty(b.shape),
+            solver.tolerance,
+            solver.max_iters,
             cp.cuda.get_current_stream().ptr,
+            None,
+            pre.terms,
+            pre.affine_coefficients(extreme[None]),
         )
-        assert rels[0] <= pre.solver.tolerance
-        return int(iters)
+        assert rels[0] <= solver.tolerance
+        return iters
 
-    assert solve_with(pre.preconditioner_for(extreme)) < solve_with(pre.solver.precond)
+    assert solve_with(pre.preconditioner_for(extreme)) < solve_with(solver.precond)
 
 
 def test_uq_result_save_load(tmp_path, two_tissue_subject, synthetic_coil, pose):
@@ -762,75 +708,38 @@ def test_uq_result_saves_its_sobol_maps(tmp_path, two_tissue_subject, synthetic_
     np.testing.assert_array_equal(loaded.total, r.sobol_maps.total)
 
 
-def test_affine_block_solves_each_draw_against_its_own_matrix(cp, two_tissue_subject):
-    """A column of the affine block solve is the draw's own system, and not its neighbours'.
-
-    Every column carries a different A(sigma) built from the per-tissue parts on the fly, so it
-    has to land where an ordinary solve of that column's assembled matrix does.
-    """
-    from cunibs.solver import PcgAmgSolver
+def test_affine_block_solves_each_draw_against_its_own_matrix(
+    cp, two_tissue_subject, stiffness
+):
+    """A column of the affine block solve is the draw's own system, and not its neighbours'."""
     from cunibs.uq import build_conductivity_uq_precompute
 
     ctx = two_tissue_subject.context
+    solver = ctx.solver
     pre = build_conductivity_uq_precompute(ctx, (2, 3))
-    n_red = int(pre.idx.shape[0])
-    stream = cp.cuda.get_current_stream().ptr
     rng = np.random.default_rng(3)
     sigmas = _nominal() * rng.lognormal(0.0, 0.3, size=(4, 2))
-    b = cp.asarray(rng.standard_normal((n_red, 4)))
+    b = rng.standard_normal((ctx.n_nodes, 4))
+    b -= b.mean(axis=0)
 
-    pcg, precond = pre.solver.pcg, pre.solver.precond
-    x = cp.empty_like(b)
-    _, rels, _ = pcg.solve_affine_block(
-        precond,
-        pre.terms,
-        b,
+    x = cp.empty(b.shape)
+    _, rels, _ = solver.pcg.solve(
+        solver.precond,
+        cp.asarray(b, dtype=cp.float32),
         x,
-        pre.affine_coefficients(sigmas),
         1e-10,
-        pre.solver.max_iters,
-        stream,
+        solver.max_iters,
+        cp.cuda.get_current_stream().ptr,
+        None,
+        pre.terms,
+        pre.affine_coefficients(sigmas),
     )
     assert max(rels) <= 1e-10
-
-    pattern = pre.solver.matrix(values=False)
-    for c in range(4):
-        assembled = PcgAmgSolver(pattern.indptr, pattern.indices, pre.values(sigmas[c]), stream)
-        ref = cp.empty((n_red, 1), dtype=cp.float64)
-        assembled.solve_mixed_block(
-            precond,
-            cp.ascontiguousarray(b[:, c : c + 1]),
-            ref,
-            1e-12,
-            pre.solver.max_iters,
-            stream,
-        )
-        np.testing.assert_allclose(
-            cp.asnumpy(x[:, c]), cp.asnumpy(ref[:, 0]), rtol=1e-7, atol=1e-12
-        )
-
-
-def test_a_block_solve_after_a_wider_one_reads_the_current_buffers(
-    fresh_subject, two_tissue_cube_mesh, synthetic_coil, cube_pose, pose
-):
-    """A wider solve reallocates the block buffers that a narrower solve's captured graph reads.
-
-    A fresh subject, so the one- and two-column solves capture their graphs before the draws'
-    eight-column block replaces the buffers under them.
-    """
-    poses = [pose, cube_pose(_TOP, [100.0, 50.0, 100.0])]
-
-    def narrow(subj):
-        single = subj.simulate(synthetic_coil, poses[0], magnitude=True).magnE
-        pair = [r.magnE for r in subj.iter_simulate(synthetic_coil, poses, magnitude=True)]
-        return [single, *pair]
-
-    subj = fresh_subject(two_tissue_cube_mesh)
-    narrow(subj)
-    subj.simulate_conductivity_uq(synthetic_coil, poses[0], _config(8))
-    after = narrow(subj)
-    for got, want in zip(after, narrow(fresh_subject(two_tissue_cube_mesh)), strict=True):
-        np.testing.assert_array_equal(got, want)
+    x = cp.asnumpy(x)
+    for c, sigma in enumerate(sigmas):
+        own = cp.asnumpy(stiffness(ctx, dict(zip((2, 3), sigma, strict=True))).toarray())
+        want = np.linalg.pinv(own) @ b[:, c]
+        np.testing.assert_allclose(x[:, c] - x[:, c].mean(), want, rtol=1e-5)
 
 
 def _uq_arrays(result):

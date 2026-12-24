@@ -18,15 +18,15 @@ from cunibs.mesh import HeadMesh
 def main() -> None:
     subject = Subject(HeadMesh.load(Path(sys.argv[1])))
     solver = subject.context.solver
-    n = int(solver.idx.shape[0])
-    b = cp.asarray(np.random.default_rng(0).standard_normal((n, 8)))
-    x = cp.empty_like(b)
+    shape = (solver.pcg.n, 8)
+    b = cp.asarray(np.random.default_rng(0).standard_normal(shape), dtype=cp.float32)
+    x = cp.empty(shape, dtype=cp.float64)
     stream = cp.cuda.get_current_stream().ptr
 
     def solve() -> float:
         cp.cuda.Device().synchronize()
         t = time.perf_counter()
-        solver.pcg.solve_mixed_block(solver.precond, b, x, 1e-30, 400, stream)
+        solver.pcg.solve(solver.precond, b, x, 1e-30, 400, stream)
         return time.perf_counter() - t
 
     solve()

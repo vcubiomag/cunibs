@@ -17,14 +17,20 @@
 #include <type_traits>
 #include <utility>
 
-#include "amg/aggregate.hpp"
-#include "amg/l1.hpp"
+#include "amg/coarsen.hpp"
 #include "amg/solver.hpp"
 #include "amg/vcycle.hpp"
 #include "coil/coil.hpp"
 #include "fem/fem.hpp"
 
 namespace nb = nanobind;
+
+template <>
+struct nanobind::detail::dtype_traits<__half> {
+    static constexpr dlpack::dtype value{static_cast<std::uint8_t>(dlpack::dtype_code::Float), 16,
+                                         1};
+    static constexpr auto name = const_name("float16");
+};
 
 // Device arrays reach CUDA as raw pointers, so every one must be C-contiguous. A fixed trailing
 // extent is part of the type, so nanobind rejects a wrong shape before the call is made.
@@ -44,6 +50,8 @@ using In = typename ReadOnly<A>::type;
 
 using f64_1d = Dev<double, -1>;
 using f64_2d = Dev<double, -1, -1>;
+using f16_1d = Dev<__half, -1>;
+using f16_2d = Dev<__half, -1, -1>;
 using f32_1d = Dev<float, -1>;
 using f32_2d = Dev<float, -1, -1>;
 using f32_3d = Dev<float, -1, -1, -1>;
@@ -68,8 +76,7 @@ using Affines = Dev<float, -1, 3, 4>;
 using FieldLevels = Dev<int64_t, -1, kFieldLevelWords>;
 // An interleaved (n_nodes, k, 3) nodal block.
 using Interleaved = Dev<float, -1, -1, 3>;
-template <int Ndim>
-using Host = nb::ndarray<const double, nb::ndim<Ndim>, nb::c_contig, nb::device::cpu>;
+using HostMatrix = nb::ndarray<const double, nb::ndim<2>, nb::c_contig, nb::device::cpu>;
 
 // The caller's stream, passed from Python as its integer handle.
 struct Stream {
@@ -211,10 +218,27 @@ void translate_out_of_memory(const std::exception_ptr& p, void*) {
     }
 }
 
+// The matrix whose values are (nnz,), or the parts of one whose are (n_parts, nnz).
+template <typename Values>
+Csr csr(const In<i32_1d>& row_ptr, const In<i32_1d>& col_idx, const Values& values) {
+    const std::size_t last = values.ndim() - 1;
+    require(col_idx.shape(0) == values.shape(last), "a CSR must have one column per value");
+    return {extent(row_ptr) - 1, extent(col_idx), row_ptr.data(), col_idx.data(), values.data(),
+            last == 0 ? 1 : extent(values)};
+}
+
 using BlockResult = std::tuple<int, std::vector<double>, std::vector<int>>;
 
-BlockResult as_tuple(PcgBlockResult r) {
+BlockResult as_tuple(PcgResult r) {
     return {r.iterations, std::move(r.relative_residual), std::move(r.column_iterations)};
+}
+
+void require_sigma(const AffineTerms* terms, const std::optional<HostMatrix>& sigma,
+                   std::size_t k) {
+    require(terms == nullptr
+                ? !sigma
+                : sigma && sigma->shape(0) == k && extent(*sigma, 1) == terms->n_terms(),
+            "sigma must be (k, n_terms) and come with terms");
 }
 
 SourceTree source_tree(const In<Rows4f>& box, const In<Rows4i>& link,
@@ -235,164 +259,120 @@ NB_MODULE(_solver_ext, m) {
         std::apply([](auto... w) { return nb::make_tuple(w...); }, kBlockWidths);
 
     nb::class_<NativeVCycle>(m, "NativeVCycle")
-        .def(nb::init<int, float>(), nb::arg("degree"), nb::arg("lower_ratio"),
-             "An empty hierarchy smoothed by Chebyshev of this degree, the lower end of its "
-             "interval a divisor of the smoother's spectral upper bound.")
+        .def(nb::init<>(), "An empty hierarchy.")
         .def(
             "add_level",
             [](NativeVCycle& self, const In<i32_1d>& row_ptr, const In<i32_1d>& col_idx,
-               const In<f32_1d>& values, const In<f32_1d>& dinv, const In<i32_1d>& p_row_ptr,
-               const In<i32_1d>& p_col_idx, const In<f32_1d>& p_values, const In<i32_1d>& r_row_ptr,
-               const In<i32_1d>& r_col_idx, const In<f32_1d>& r_values, Stream stream) {
-                const int n_rows = extent(row_ptr) - 1;
-                require(col_idx.shape(0) == values.shape(0) &&
-                            p_col_idx.shape(0) == p_values.shape(0) &&
-                            r_col_idx.shape(0) == r_values.shape(0),
+               const In<f32_1d>& values, const In<f32_1d>& dinv, const In<i32_1d>& p_ptr,
+               const In<i32_1d>& p_cols, const In<f16_1d>& p_vals, const In<i32_1d>& r_ptr,
+               const In<i32_1d>& r_cols, const In<f16_1d>& r_vals, Stream stream) {
+                require(p_cols.shape(0) == p_vals.shape(0) && r_cols.shape(0) == r_vals.shape(0),
                         "each CSR must have one column per value");
                 require(dinv.shape(0) + 1 == row_ptr.shape(0), "dinv must have one entry per row");
-                require(r_values.shape(0) == p_values.shape(0), "R must be the transpose of P");
-                require(p_row_ptr.shape(0) == row_ptr.shape(0),
-                        "P must have one row per fine row");
-                self.add_level(n_rows, extent(values), extent(r_row_ptr) - 1, extent(p_values),
-                               row_ptr.data(), col_idx.data(), values.data(), dinv.data(),
-                               p_row_ptr.data(), p_col_idx.data(), p_values.data(),
-                               r_row_ptr.data(), r_col_idx.data(), r_values.data(), stream);
+                require(r_vals.shape(0) == p_vals.shape(0), "R must be the transpose of P");
+                require(p_ptr.shape(0) == row_ptr.shape(0), "P must have one row per fine row");
+                self.add_level(csr(row_ptr, col_idx, values), extent(r_ptr) - 1, dinv.data(),
+                               extent(p_vals), p_ptr.data(), p_cols.data(), p_vals.data(),
+                               r_ptr.data(), r_cols.data(), r_vals.data(), stream);
             },
-            native_call, dev("row_ptr"), dev("col_idx"), dev("values"), dev("dinv"),
-            dev("p_row_ptr"), dev("p_col_idx"), dev("p_values"), dev("r_row_ptr"), dev("r_col_idx"),
-            dev("r_values"), nb::arg("stream"),
-            "Append one non-coarsest level (fp32 CSR, 1/guard(d), prolongator CSR and its "
-            "transpose); device arrays are copied into solver-owned buffers.")
+            native_call, dev("row_ptr"), dev("col_idx"), dev("values"), dev("dinv"), dev("p_ptr"),
+            dev("p_cols"), dev("p_vals"), dev("r_ptr"), dev("r_cols"), dev("r_vals"),
+            nb::arg("stream"),
+            "Append a level, finest first: its matrix as an fp32 CSR whose rows sum to zero, the "
+            "l1-Jacobi scaling, and the prolongator and its transpose as fp16 CSRs with sorted "
+            "columns. The arrays are copied.")
         .def(
             "set_coarse",
-            [](NativeVCycle& self, const In<f32_2d>& ainv, Stream stream) {
+            [](NativeVCycle& self, const In<f16_2d>& ainv, const In<f32_1d>& scale, Stream stream) {
                 require(ainv.shape(0) == ainv.shape(1), "coarse inverse must be square");
-                self.set_coarse(extent(ainv), ainv.data(), stream);
+                require(scale.shape(0) == ainv.shape(0), "scale must have one entry per row");
+                self.set_coarse(extent(ainv), ainv.data(), scale.data(), stream);
             },
-            native_call, dev("ainv"), nb::arg("stream"),
-            "Set the dense (row-major) inverse of the coarsest matrix, which completes the "
-            "hierarchy.")
-        .def("n_levels", &NativeVCycle::n_levels,
-             "Number of coarsening levels, excluding the coarsest (dense-inverse) one.");
+            native_call, dev("ainv"), dev("scale"), nb::arg("stream"),
+            "Set the coarsest level's inverse, whose row i is scale[i] * ainv[i], which completes "
+            "the hierarchy.")
+        .def_prop_ro("n_levels", &NativeVCycle::n_levels, "Sparse levels above the coarsest.");
 
     m.def(
-        "select_size4",
+        "aggregate_rows",
         [](const In<i32_1d>& row_ptr, const In<i32_1d>& col_idx, const In<f32_1d>& values,
-           const i32_1d& aggregates, Stream stream) {
-            const int n_rows = extent(row_ptr) - 1;
-            require(extent(aggregates) == n_rows, "aggregates must have one entry per row");
-            require(col_idx.shape(0) == values.shape(0),
-                    "col_idx and values must have one entry per nonzero");
-            return select_size4(n_rows, extent(values), row_ptr.data(), col_idx.data(),
-                                values.data(), aggregates.data(), stream);
+           const f32_1d& dinv, const i32_1d& aggregates, Stream stream) {
+            const Csr a = csr(row_ptr, col_idx, values);
+            require(extent(dinv) == a.n && extent(aggregates) == a.n,
+                    "dinv and aggregates must have one entry per row");
+            return aggregate_rows(a, dinv.data(), aggregates.data(), stream);
         },
-        native_call, dev("row_ptr"), dev("col_idx"), dev("values"), dev("aggregates"),
+        native_call, dev("row_ptr"), dev("col_idx"), dev("values"), dev("dinv"), dev("aggregates"),
         nb::arg("stream"),
-        "Unsmoothed pairwise aggregation (AMGx SIZE_4). Fills `aggregates` with a surjective "
-        "row -> aggregate map and returns the aggregate count. Synchronises the stream.");
+        "Fills dinv with a CSR matrix's l1-Jacobi scaling 1 / (sign(a_ii) sum_j |a_ij|) and "
+        "aggregates with the coarse row each row joins, by strength of coupling relative to those "
+        "sums. Returns the number of coarse rows.");
+
+    nb::class_<AffineTerms>(m, "AffineTerms")
+        .def(
+            "__init__",
+            [](AffineTerms* self, const In<i32_1d>& row_ptr, const In<i32_1d>& col_idx,
+               const In<f32_2d>& values, Stream stream) {
+                const Csr parts = csr(row_ptr, col_idx, values);
+                require(parts.n_parts >= 1 && parts.n_parts <= AffineTerms::kMaxTerms,
+                        "AffineTerms: between 1 and 256 parts");
+                new (self) AffineTerms(parts, stream);
+            },
+            native_call, dev("row_ptr"), dev("col_idx"), dev("values"), nb::arg("stream"),
+            "The operator A(sigma) = sum_t sigma_t A_t from its parts' values (n_terms, nnz) on "
+            "one CSR pattern. Every part's rows must sum to zero.")
+        .def_prop_ro("n_terms", &AffineTerms::n_terms, "Parts of the operator.");
 
     nb::class_<PcgAmgSolver>(m, "PcgAmgSolver")
         .def(
             "__init__",
             [](PcgAmgSolver* self, const In<i32_1d>& row_ptr, const In<i32_1d>& col_idx,
-               const In<f64_1d>& values, Stream stream) {
-                require(col_idx.shape(0) == values.shape(0), "CSR must have one column per value");
-                new (self) PcgAmgSolver(extent(row_ptr) - 1, extent(values), row_ptr.data(),
-                                        col_idx.data(), values.data(), stream);
-            },
-            native_call, dev("row_ptr"), dev("col_idx"), dev("values"), nb::arg("stream"))
-        .def_prop_ro("n", &PcgAmgSolver::n, "Rows of the matrix.")
-        .def_prop_ro("nnz", &PcgAmgSolver::nnz, "Nonzeros of the matrix's entry CSR.")
-        .def(
-            "export_csr",
-            [](PcgAmgSolver& self, const i32_1d& row_ptr, const i32_1d& col_idx,
-               const std::optional<f64_1d>& values, Stream stream) {
-                require(extent(row_ptr) == self.n() + 1 && extent(col_idx) == self.nnz() &&
-                            (!values || extent(*values) == self.nnz()),
-                        "export_csr: row_ptr must be (n + 1), col_idx and values (nnz)");
-                self.export_csr(row_ptr.data(), col_idx.data(), data_or_null(values), stream);
+               const In<f32_1d>& values, Stream stream) {
+                new (self) PcgAmgSolver(csr(row_ptr, col_idx, values), stream);
             },
             native_call, dev("row_ptr"), dev("col_idx"), dev("values"), nb::arg("stream"),
-            "Write the matrix's entry CSR into caller arrays; values may be None.")
+            "A symmetric matrix whose rows sum to zero. Its diagonal is implied and not read.")
+        .def_prop_ro("n", &PcgAmgSolver::n, "Rows of the matrix.")
         .def(
-            "solve_mixed_block",
-            [](PcgAmgSolver& self, NativeVCycle& preconditioner, const In<f64_2d>& B,
+            "apply",
+            [](PcgAmgSolver& self, const In<f32_2d>& X, const f32_2d& Y, Stream stream,
+               AffineTerms* terms, const std::optional<HostMatrix>& sigma) {
+                const std::size_t k = X.shape(1);
+                require(extent(X) == self.n() && Y.shape(0) == X.shape(0) && Y.shape(1) == k,
+                        "X and Y must both be (n, k)");
+                require_sigma(terms, sigma, k);
+                self.apply(X.data(), Y.data(), narrow(k), stream, terms, data_or_null(sigma));
+            },
+            native_call, dev("X"), dev("Y"), nb::arg("stream"), nb::arg("terms") = nb::none(),
+            dev("sigma") = nb::none(),
+            "Y = A X for fp32 (n, k) operands, k in BLOCK_SIZES, in the arithmetic a solve applies "
+            "A in. terms and sigma replace the matrix as in solve. A column's product does not "
+            "depend on the block's others.")
+        .def(
+            "solve",
+            [](PcgAmgSolver& self, NativeVCycle& preconditioner, const In<f32_2d>& B,
                const f64_2d& X, double tolerance, int max_iters, Stream stream,
-               const std::optional<In<f64_2d>>& X0) {
+               const std::optional<In<f32_2d>>& X0, AffineTerms* terms,
+               const std::optional<HostMatrix>& sigma) {
                 require_tolerance(tolerance);
                 const std::size_t n = self.n();
                 const std::size_t k = B.shape(1);
                 require(B.shape(0) == n && X.shape(0) == n && X.shape(1) == k &&
                             (!X0 || (X0->shape(0) == n && X0->shape(1) == k)),
                         "B, X and X0 must all be (n, k)");
-                return as_tuple(self.solve_mixed_block(preconditioner, B.data(), X.data(),
-                                                       narrow(k), tolerance, max_iters, stream,
-                                                       data_or_null(X0)));
+                require_sigma(terms, sigma, k);
+                return as_tuple(self.solve(preconditioner, B.data(), X.data(), narrow(k),
+                                           tolerance, max_iters, stream, data_or_null(X0), terms,
+                                           data_or_null(sigma)));
             },
             native_call, nb::arg("preconditioner"), dev("B"), dev("X"), nb::arg("tolerance"),
             nb::arg("max_iters"), nb::arg("stream"), dev("X0") = nb::none(),
-            "Lockstep k-RHS mixed-precision PCG over row-major (n, k) operands; returns "
-            "(block iterations, per-column relative residuals, per-column iteration counts). A "
-            "column freezes once its own residual meets tolerance, so it stops where it would "
-            "have solved alone. k in {1, 2, 4, 8}.")
-        .def(
-            "solve_affine_block",
-            [](PcgAmgSolver& self, NativeVCycle& preconditioner, AffineTerms& terms,
-               const In<f64_2d>& B, const f64_2d& X, const Host<2>& sigma, double tolerance,
-               int max_iters, Stream stream, const std::optional<In<f64_2d>>& X0) {
-                require_tolerance(tolerance);
-                const std::size_t n = self.n();
-                const std::size_t k = B.shape(1);
-                require(B.shape(0) == n && X.shape(0) == n && X.shape(1) == k &&
-                            sigma.shape(0) == k && extent(sigma, 1) == terms.n_terms() &&
-                            (!X0 || (X0->shape(0) == n && X0->shape(1) == k)),
-                        "B, X and X0 must be (n, k) and sigma (k, n_terms)");
-                return as_tuple(self.solve_affine_block(preconditioner, terms, B.data(), X.data(),
-                                                        narrow(k), sigma.data(), tolerance,
-                                                        max_iters, stream, data_or_null(X0)));
-            },
-            native_call, nb::arg("preconditioner"), nb::arg("terms"), dev("B"), dev("X"),
-            dev("sigma"), nb::arg("tolerance"), nb::arg("max_iters"), nb::arg("stream"),
-            dev("X0") = nb::none(),
-            "The block solve with column c's operator A(sigma[c]) from `terms`: every column its "
-            "own matrix, sharing the parts' reads and the preconditioner. sigma is a host "
-            "(k, n_terms) float64 array. X0 may be X itself. Returns what solve_mixed_block "
-            "does.");
-
-    nb::class_<AffineTerms>(m, "AffineTerms")
-        .def(
-            "__init__",
-            [](AffineTerms* self, const PcgAmgSolver& solver, const In<f64_2d>& terms,
-               Stream stream) {
-                require(extent(terms, 1) == solver.nnz(), "affine terms must be (n_terms, nnz)");
-                new (self) AffineTerms(solver, extent(terms), terms.data(), stream);
-            },
-            native_call, nb::keep_alive<1, 2>(), nb::arg("solver"), dev("terms"), nb::arg("stream"),
-            "An operator affine in per-column coefficients over solver's pattern, "
-            "A(sigma) = sum_t sigma_t A_t, from its parts' values in entry order (n_terms, nnz). "
-            "Keeps solver alive.")
-        .def(
-            "values",
-            [](const AffineTerms& self, const Host<1>& sigma, const f64_1d& out, Stream stream) {
-                require(extent(sigma) == self.n_terms(),
-                        "values: sigma must have one entry per term");
-                require(extent(out) == self.nnz(), "values: out must have one entry per nonzero");
-                self.values(sigma.data(), out.data(), stream);
-            },
-            native_call, dev("sigma"), dev("out"), nb::arg("stream"),
-            "out = sum_t sigma[t] A_t in the solver's entry order, for host sigma (n_terms,).")
-        .def(
-            "matmul",
-            [](const AffineTerms& self, int term, const In<f64_2d>& x, const f64_2d& y,
-               Stream stream) {
-                require(
-                    extent(x) == self.n() && y.shape(0) == x.shape(0) && y.shape(1) == x.shape(1),
-                    "matmul: x and y must both be (n, m)");
-                self.matmul(term, x.data(), y.data(), extent(x, 1), stream);
-            },
-            native_call, nb::arg("term"), dev("x"), dev("y"), nb::arg("stream"),
-            "y = A_term x for row-major (n, m) float64 x, each row summed over the part's own "
-            "nonzeros in column order with one fused multiply-add per entry.");
+            nb::arg("terms") = nb::none(), dev("sigma") = nb::none(),
+            "Solve A X = B for the k columns of (n, k) operands, k in BLOCK_SIZES, from X0 or "
+            "zero. B and X0 are fp32 and X fp64. Given terms and a host sigma (k, n_terms), column "
+            "c's matrix is terms' A(sigma[c]) instead. Returns the block's iterations and each "
+            "column's relative residual and iterations. A column's result does not depend on the "
+            "block's others.");
 
     m.def(
         "p1_gradients",
@@ -572,20 +552,6 @@ NB_MODULE(_solver_ext, m) {
         native_call, dev("g"), dev("scale"), dev("tet_nodes"), dev("ptr"), dev("idx"),
         dev("indptr"), dev("indices"), dev("data"), nb::arg("stream"),
         "Fill a CSR pattern's values with the stiffness matrix, one thread per row.");
-
-    m.def(
-        "l1_dinv",
-        [](const In<i32_1d>& indptr, const In<i32_1d>& indices, const In<f32_1d>& data,
-           const f32_1d& dinv, Stream stream) {
-            const std::size_t n_rows = indptr.shape(0) - 1;
-            require(dinv.shape(0) == n_rows, "dinv must have one entry per row");
-            require(indices.shape(0) == data.shape(0),
-                    "indices and data must have one entry per nonzero");
-            launch_l1_dinv(indptr.data(), indices.data(), data.data(), dinv.data(), narrow(n_rows),
-                           stream);
-        },
-        native_call, dev("indptr"), dev("indices"), dev("data"), dev("dinv"), nb::arg("stream"),
-        "l1-Jacobi smoother scaling 1 / (sign(a_ii) * sum_j |a_ij|), one thread per row.");
 
     m.def(
         "reconstruct_e_nodal_block",
@@ -861,73 +827,32 @@ NB_MODULE(_solver_ext, m) {
         "out (k, n_roi): each field's weighted mean over each ROI, summed in a fixed order.");
 
     m.def(
-        "row_dot_f32",
-        [](const In<f32_2d>& a, const In<f32_2d>& s, const f64_2d& out, Stream stream) {
-            const std::size_t n = a.shape(0);
-            const std::size_t p = a.shape(1);
-            const std::size_t k = s.shape(0);
-            require(s.shape(1) == p && out.shape(0) == n && out.shape(1) == k,
-                    "row_dot_f32: a must be (n, p), s (k, p) and out (n, k)");
-            launch_row_dot_f32(a.data(), s.data(), out.data(), narrow(n), narrow(p), narrow(k),
-                               stream);
-        },
-        native_call, dev("a"), dev("s"), dev("out"), nb::arg("stream"),
-        "out = a @ s.T in fp32 for a tall, narrow fp32 a, each entry summed in term order and "
-        "widened to fp64. A column's result does not depend on k.");
-
-    m.def("gram_work_size", &gram_work_size, nb::arg("m"), nb::arg("k"),
-          "Doubles of scratch gram needs for an (n, m) v and k columns of w.");
-    m.def(
-        "gram",
-        [](const In<f64_2d>& v, const std::vector<In<f64_2d>>& pieces,
-           const std::vector<bool>& transposed, bool upper, const f64_1d& work, const f64_2d& out,
+        "basis_project",
+        [](const In<f32_2d>& q, const In<f32_2d>& b, const f32_3d& partials, const f32_2d& y,
            Stream stream) {
-            const std::size_t n = v.shape(0);
-            require(!pieces.empty() && pieces.size() <= kGramMaxPieces &&
-                        transposed.size() == pieces.size(),
-                    "gram: between 1 and 4 pieces of w, each with a transposed flag");
-            GramPieces w{};
-            w.n_pieces = narrow(pieces.size());
-            int k = 0;
-            for (std::size_t i = 0; i < pieces.size(); ++i) {
-                const auto& piece = pieces[i];
-                const std::size_t rows = transposed[i] ? piece.shape(1) : piece.shape(0);
-                require(rows == n, "gram: every piece of w must have v's n rows");
-                w.ptr[i] = piece.data();
-                w.k[i] = narrow(transposed[i] ? piece.shape(0) : piece.shape(1));
-                w.transposed[i] = transposed[i];
-                k += w.k[i];
-            }
-            const int m = narrow(v.shape(1));
-            require(extent(out) == m && extent(out, 1) == k, "gram: out must be (m, k)");
-            require(work.shape(0) >= gram_work_size(m, k), "gram: workspace too small");
-            launch_gram(v.data(), narrow(n), m, w, upper, work.data(), out.data(), stream);
+            const std::size_t mq = q.shape(1);
+            const std::size_t k = b.shape(1);
+            require(b.shape(0) == q.shape(0) && y.shape(0) == mq && y.shape(1) == k &&
+                        partials.shape(0) > 0 && partials.shape(1) == mq && partials.shape(2) == k,
+                    "basis_project: q (n, m), b (n, k), partials (tiles, m, k), y (m, k)");
+            launch_basis_project(q.data(), b.data(), extent(q), narrow(mq), narrow(k),
+                                 extent(partials), partials.data(), y.data(), stream);
         },
-        native_call, dev("v"), dev("pieces"), nb::arg("transposed"), nb::arg("upper"), dev("work"),
-        dev("out"), nb::arg("stream"),
-        "out = v^T w for a tall, narrow v, with w given as column pieces, each (n, k_i) or "
-        "transposed (k_i, n); every entry summed in an order set by n alone. With upper, only "
-        "a <= b is summed and mirrored.");
-
-    m.def("sweep_seed_work_size", &sweep_seed_work_size, nb::arg("n"), nb::arg("m"), nb::arg("k"),
-          "Doubles of scratch sweep_seed needs for an (n, m) basis and k columns.");
+        native_call, dev("q"), dev("b"), dev("partials"), dev("y"), nb::arg("stream"),
+        "y = q^T b in fp32 for up to 8 columns, summed over the rows in partials.shape[0] runs; a "
+        "column's result does not depend on k.");
 
     m.def(
-        "sweep_seed",
-        [](const In<f32_2d>& q, const In<f64_2d>& b, const f64_1d& work, const f64_2d& x0,
-           Stream stream) {
-            const int n = extent(q);
-            const int m_basis = extent(q, 1);
-            const int k = extent(b, 1);
-            require(
-                extent(b) == n && extent(x0) == n && extent(x0, 1) == k &&
-                    static_cast<std::int64_t>(work.shape(0)) >= sweep_seed_work_size(n, m_basis, k),
-                "sweep_seed: q (n, m), b and x0 (n, k), work sweep_seed_work_size(n, m, k)");
-            launch_sweep_seed(q.data(), b.data(), n, m_basis, k, work.data(), x0.data(), stream);
+        "basis_expand",
+        [](const In<f32_2d>& q, const In<f32_2d>& y, const f32_2d& out, Stream stream) {
+            require(y.shape(0) == q.shape(1) && out.shape(0) == q.shape(0) &&
+                        out.shape(1) == y.shape(1),
+                    "basis_expand: q (n, m), y (m, k), out (n, k)");
+            launch_basis_expand(q.data(), y.data(), extent(q), extent(q, 1), extent(y, 1),
+                                out.data(), stream);
         },
-        native_call, dev("q"), dev("b"), dev("work"), dev("x0"), nb::arg("stream"),
-        "x0 = q (q^T b) per column for an A-orthonormal fp32 basis; a column's result does not "
-        "depend on k.");
+        native_call, dev("q"), dev("y"), dev("out"), nb::arg("stream"),
+        "out = q y in fp32 for up to 8 columns; a column's result does not depend on k.");
 
     m.def(
         "place_transforms",

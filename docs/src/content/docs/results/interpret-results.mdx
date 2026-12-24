@@ -33,7 +33,7 @@ Pass one or more of these keyword arguments to `simulate` or `iter_simulate`.
 | --- | --- | --- |
 | `magnitude=True` | `magnE`, V/m per tetrahedron, plus volume, tissue tag, and centre arrays | Make a field map, compute a custom focality fraction, or summarize a different tissue. |
 | `vectors=True` | `E`, three components per tetrahedron in V/m | Analyze orientation or a signed field component. |
-| `potential=True` | `v`, volts per node | Inspect the finite-element potential. |
+| `potential=True` | `v`, volts per node, defined up to a constant | Inspect the finite-element potential. |
 | `nodal=True` | `nodal_field(region)`, three components per node in V/m | Retrieve recovered nodal values for use in tissue or surface interpolation. |
 | `record_rois={"name": roi}` | `roi_means`, one scalar per named region in V/m | Record volume-weighted mean field magnitudes without keeping the full field. |
 

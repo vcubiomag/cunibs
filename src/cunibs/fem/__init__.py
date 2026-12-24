@@ -25,9 +25,9 @@ from cunibs.fem.solve import (
     SolverContext,
     SolverConvergenceError,
     build_context,
-    solve_grounded,
     solve_placement,
     solve_placements_block,
+    solve_potential,
 )
 from cunibs.fem.sweep import ensure_sweep_basis
 
@@ -51,9 +51,9 @@ __all__ = [
     "ensure_recovery",
     "ensure_sweep_basis",
     "outer_boundary_nodes",
-    "solve_grounded",
     "solve_placement",
     "solve_placements_block",
+    "solve_potential",
     "tissue_boundary_nodes",
     "validate_recovery",
 ]
