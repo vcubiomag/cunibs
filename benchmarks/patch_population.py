@@ -14,17 +14,15 @@ Nothing here solves a placement: these are properties of the mesh and the recove
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _fields, _measure, _run
+from cunibs import Subject
+from cunibs.fem import ensure_recovery
 
 
 def _subject(path) -> dict:
-    import cupy as cp
-
-    from cunibs import Subject
-    from cunibs.fem import ensure_recovery
-
     subject = Subject.from_mesh(path)
     ctx = subject.context
     tissue = ensure_recovery(ctx, "spr_tissue")

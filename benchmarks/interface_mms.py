@@ -17,9 +17,11 @@ field, and its largest relative difference from ``spr_global`` is reported.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _exact, _measure, _run
+from cunibs.fem import ensure_recovery
 
 MODES = ("spr_global", "spr_tissue", "harmonic")
 JITTERS = (0.25, 0.1, 0.0)
@@ -41,10 +43,6 @@ def _raw_errors(s: _exact.Solved) -> dict[str, float]:
 
 
 def _rung(problem, simnibs) -> dict:
-    import cupy as cp
-
-    from cunibs.fem import ensure_recovery
-
     s = _exact.solve(problem)
     fields = {m: s.recover(m) for m in MODES}
     if simnibs is not None:

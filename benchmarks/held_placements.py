@@ -24,9 +24,16 @@ import os
 import warnings
 from pathlib import Path
 
+import cupy as cp
+import h5py
 import numpy as np
 
 from benchmarks import _data, _objective, _run
+from cunibs import Coil, CoilPose, Placement, Subject
+from cunibs.adm import Target, resolve_target
+from cunibs.head import project_to_scalp
+from cunibs.placement.contact import press_frames
+from cunibs.placement.rest import handle_axis
 
 COIL = "MagVenture_MCF-B65"
 STRIDE = 5
@@ -60,14 +67,6 @@ def _spread(x) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    import h5py
-
-    from cunibs import Coil, CoilPose, Placement, Subject
-    from cunibs.adm import Target, resolve_target
-    from cunibs.head import project_to_scalp
-    from cunibs.placement.contact import press_frames
-    from cunibs.placement.rest import handle_axis
-
     root = _root()
     subject = Subject.from_mesh(root / MESH)
     coil = Coil.load(COIL)
@@ -111,8 +110,6 @@ def run(ctx: _run.Context) -> dict:
     ]
 
     def objective(stack: np.ndarray) -> np.ndarray:
-        import cupy as cp
-
         fields = _objective.forward_fields(subject, coil, stack)
         return np.array(
             [

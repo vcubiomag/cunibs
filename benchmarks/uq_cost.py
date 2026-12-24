@@ -17,9 +17,20 @@ from __future__ import annotations
 
 import dataclasses
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _measure, _objective, _run
+from cunibs import Coil
+from cunibs.adm import resolve_target
+from cunibs.fem import ensure_recovery
+from cunibs.fem.assembly import TISSUE_CONDUCTIVITY, fill_stiffness, stiffness_pattern
+from cunibs.fem.potential import prepare_solver
+from cunibs.uq import (
+    ConductivityUQConfig,
+    build_conductivity_uq_precompute,
+    run_conductivity_uq,
+)
 
 N_SWEEP = (50, 100, 200, 500, 1000)
 NAIVE_DRAWS = 10
@@ -29,12 +40,8 @@ REPEATS = 5
 
 def _naive_draw(subject, coil, placement, operator, tags):
     """A function solving one draw with nothing reused but the geometry and recovery operator."""
-    import cupy as cp
 
     # Internal: the assembly and solver setup a draw-specific operator needs.
-    from cunibs.fem.assembly import TISSUE_CONDUCTIVITY, fill_stiffness, stiffness_pattern
-    from cunibs.fem.potential import prepare_solver
-
     ctx = subject.context
     nominal = np.zeros(max(TISSUE_CONDUCTIVITY) + 1)
     for tag, s in TISSUE_CONDUCTIVITY.items():
@@ -60,15 +67,6 @@ def _naive_draw(subject, coil, placement, operator, tags):
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil
-    from cunibs.adm import resolve_target
-    from cunibs.fem import ensure_recovery
-    from cunibs.uq import (
-        ConductivityUQConfig,
-        build_conductivity_uq_precompute,
-        run_conductivity_uq,
-    )
-
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)
     (placement,) = _data.placements(subject, path, labels=("C3",))

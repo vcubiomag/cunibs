@@ -15,18 +15,16 @@ from __future__ import annotations
 
 from itertools import combinations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
+from cunibs import Coil, HeadMesh, Subject
 
 FILENAME = "cross_hardware.npz"
 
 
 def _save(ctx: _run.Context) -> None:
-    import cupy as cp
-
-    from cunibs import Coil, HeadMesh, Subject
-
     path = ctx.data.mesh(ctx.data.reference_subject)
     mesh = HeadMesh.load(path)
     subject = Subject(mesh)

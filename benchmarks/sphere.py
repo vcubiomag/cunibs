@@ -21,14 +21,13 @@ import numpy as np
 from benchmarks import _data, _exact, _fields, _measure, _run
 from benchmarks._simnibs import mesh_arrays
 from cunibs import RECOVERY_MODES as MODES
+from cunibs import Coil, Placement, Subject
 
 SUBDIVISIONS = (2, 3, 4, 5)
 CLEARANCE_MM = 10.0
 
 
 def _level(ctx: _run.Context, subdivisions: int, coil) -> dict:
-    from cunibs import Placement, Subject
-
     radius = _exact.BALL_RADII_MM[-1]
     # The ball faces +y with its left at -x; the handle points anterior over the pole.
     fiducials = {"LPA": [-radius, 0.0, 0.0], "RPA": [radius, 0.0, 0.0]}
@@ -79,8 +78,6 @@ def _level(ctx: _run.Context, subdivisions: int, coil) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil
-
     coil = Coil.load(_data.COIL)
     rows = [_level(ctx, s, coil) for s in SUBDIVISIONS[: 3 if ctx.quick else None]]
     h = [r["h_mm"] for r in rows]

@@ -20,10 +20,14 @@ equal clearance.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run, placement_search
 from benchmarks._simnibs import mesh_arrays
+from cunibs import Coil, Subject
+from cunibs.adm import resolve_target
+from cunibs.placement.clearance import pose_clearances
 
 COILS = ("MagVenture_C-B70", "MagStim_D70")
 RADIUS_MM = 25.0
@@ -45,8 +49,6 @@ GOALS = ("mean_vector", "mean_magnitude")
 def _scores(subject, coil, frames: np.ndarray, roi) -> dict[str, np.ndarray]:
     """Both goals' values at each frame: the magnitude of the volume-weighted ROI mean E and the
     unweighted ROI mean of |E|."""
-    import cupy as cp
-
     out: dict[str, list[float]] = {g: [] for g in GOALS}
     for field in _objective.forward_fields(subject, coil, frames):
         e = field[roi.elem_idx].astype(cp.float64)
@@ -67,8 +69,6 @@ def _search(subject, coil, roi, clearance_mm: float):
 
 
 def _case(subject, coil, roi, responses: dict) -> dict:
-    from cunibs.placement.clearance import pose_clearances
-
     found = _search(subject, coil, roi, _data.CLEARANCE_MM)
     theirs = np.stack([responses[g][1]["matrix"] for g in GOALS])
     reached = pose_clearances(subject.context, coil, theirs)
@@ -151,9 +151,6 @@ def _summary(cases: list[dict]) -> dict:
 
 
 def run(ctx: _run.Context) -> dict | None:
-    from cunibs import Coil, Subject
-    from cunibs.adm import resolve_target
-
     subjects, labels, coils = placement_search.subjects(ctx), _data.TARGETS, COILS
     if ctx.quick:
         subjects, labels, coils = ctx.data.subjects[:1], labels[:1], coils[:1]

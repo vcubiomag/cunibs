@@ -23,6 +23,16 @@ import itertools
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
+from cunibs import Coil, Subject
+from cunibs.adm import resolve_target
+from cunibs.fem import ensure_recovery
+from cunibs.mesh import VOLUME_KEY_TO_LABEL
+from cunibs.uq import (
+    ConductivityUQConfig,
+    build_conductivity_uq_precompute,
+    fit_sobol,
+    run_conductivity_uq,
+)
 
 N_DRAWS = 500
 # The 98th percentile is the one Saturnino et al. report; the maximum is the recovery paper's.
@@ -58,8 +68,6 @@ def _sobol(config, groups: dict, names: dict[int, str], n_pairs: int) -> tuple[l
     their bootstrap replicates resample those draws jointly; ``groups`` maps each set of tissue
     tags to ``(sigma, pair numbers, per-draw outputs)``.
     """
-    from cunibs.uq import fit_sobol
-
     per_pair: list[dict] = [{} for _ in range(n_pairs)]
     point: dict = {o: {"first": {}, "total": {}, "interactions": []} for o in SOBOL}
     boot: dict = {o: {"first": {}, "total": {}, "interactions": []} for o in SOBOL}
@@ -150,16 +158,6 @@ def _between_targets(pairs: list[dict], subjects, labels) -> dict | None:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, Subject
-    from cunibs.adm import resolve_target
-    from cunibs.fem import ensure_recovery
-    from cunibs.mesh import VOLUME_KEY_TO_LABEL
-    from cunibs.uq import (
-        ConductivityUQConfig,
-        build_conductivity_uq_precompute,
-        run_conductivity_uq,
-    )
-
     coil = Coil.load(_data.COIL)
     subjects, labels, n = ctx.data.subjects, _data.TARGETS, N_DRAWS
     if ctx.quick:

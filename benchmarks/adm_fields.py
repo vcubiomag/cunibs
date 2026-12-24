@@ -30,6 +30,9 @@ from benchmarks._surfaces import (
     surface_section,
 )
 from benchmarks.rigid_sections import deepest_direction
+from cunibs import Coil, CoilIntersectsHeadWarning, CoilPose
+from cunibs.adm import resolve_target
+from cunibs.placement.clearance import pose_clearances
 
 COIL = "MagVenture_C-B70"
 RADIUS_MM = 40.0
@@ -37,10 +40,6 @@ SECTION_RADIUS_MM = 150.0
 
 
 def run(ctx: _run.Context) -> dict | None:
-    from cunibs import Coil, CoilIntersectsHeadWarning, CoilPose
-    from cunibs.adm import resolve_target
-    from cunibs.placement.clearance import pose_clearances
-
     sid, path, subject = _data.reference(ctx)
     mesh = subject.mesh
     coil = Coil.load(COIL)

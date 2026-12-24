@@ -22,6 +22,9 @@ import math
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
+from cunibs import Coil, Subject
+from cunibs.adm import resolve_target
+from cunibs.uq import ConductivityUQConfig, fit_sobol
 
 N_DRAWS = 10_000
 ENSEMBLE = 500
@@ -49,8 +52,6 @@ def _binned_sum(sigma: np.ndarray, y: np.ndarray) -> float:
 
 def _check(prior, tags, sigma: np.ndarray, y: np.ndarray, n_bootstrap: int) -> dict:
     """The ensembles' interaction shares against the reference, for ``y``'s ``(n, K)`` columns."""
-    from cunibs.uq import fit_sobol
-
     whole = fit_sobol(prior, tags, sigma, y, n_bootstrap=0)
     reference = whole.interactions
     shares, covered, binned, degrees = [], [], [], []
@@ -76,10 +77,6 @@ def _check(prior, tags, sigma: np.ndarray, y: np.ndarray, n_bootstrap: int) -> d
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, Subject
-    from cunibs.adm import resolve_target
-    from cunibs.uq import ConductivityUQConfig
-
     coil = Coil.load(_data.COIL)
     subjects = [ctx.data.reference_subject, ctx.data.subjects[0]]
     labels, n, n_bootstrap = _data.TARGETS, N_DRAWS, N_BOOTSTRAP

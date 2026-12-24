@@ -18,13 +18,12 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _measure, _run
+from cunibs import Coil
 
 PLACEMENTS = 64
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil
-
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)
     n = 16 if ctx.quick else PLACEMENTS

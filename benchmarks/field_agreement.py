@@ -16,19 +16,17 @@ matter centred 20 mm below the scalp point nearest the coil.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _run
 from benchmarks._simnibs import mesh_arrays
+from cunibs import Coil, Subject
 
 MODES = ("raw", "spr_global")
 
 
 def _subject(ctx: _run.Context, sid: str) -> list[dict] | None:
-    import cupy as cp
-
-    from cunibs import Coil, Subject
-
     path = ctx.data.mesh(sid)
     subject = Subject.from_mesh(path)
     placements = _data.placements(subject, path)

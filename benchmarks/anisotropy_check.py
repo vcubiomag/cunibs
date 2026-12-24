@@ -26,9 +26,13 @@ placement, which validates the stiffness and load assembled here.
 
 from __future__ import annotations
 
+import cupy as cp
+import cupyx.scipy.sparse as csp
 import numpy as np
 
 from benchmarks import _data, _exact, _run
+from cunibs import Coil
+from cunibs.fem.potential import prepare_solver, solve_potential
 
 WHITE_MATTER = 1
 RATIOS = (1.0, 2.0, 5.0, 10.0)
@@ -37,8 +41,6 @@ SEED = 20261202
 
 
 def _directions(n: int, mode: str):
-    import cupy as cp
-
     if mode == "fixed":
         d = cp.zeros((n, 3))
         d[:, 0] = 1.0
@@ -50,8 +52,6 @@ def _directions(n: int, mode: str):
 
 def _tensors(cond, tags, ratio: float, directions, wm_scale: float | None = None):
     """Per-element conductivity tensors (n, 3, 3); ``wm_scale`` replaces the white-matter sigma."""
-    import cupy as cp
-
     n = int(cond.shape[0])
     sigma = cond.copy()
     wm = tags == WHITE_MATTER
@@ -68,9 +68,6 @@ def _tensors(cond, tags, ratio: float, directions, wm_scale: float | None = None
 
 def _stiffness(g, vols, tensors, tet_nodes, n_nodes: int):
     """K_ab = sum_e V_e g_a . (T_e g_b), summed in float64."""
-    import cupy as cp
-    import cupyx.scipy.sparse as csp
-
     tg = cp.einsum("eij,ebj->ebi", tensors, g)
     ke = vols[:, None, None] * cp.einsum("eai,ebi->eab", g, tg)
     rows = cp.repeat(tet_nodes, 4, axis=1).ravel()
@@ -83,8 +80,6 @@ def _stiffness(g, vols, tensors, tet_nodes, n_nodes: int):
 def _nodal_dadt(nodes_mm, coil, frame: np.ndarray):
     """dA/dt at every node in V/m, by direct summation over the coil's dipoles in float64,
     scaled by mu0 / 4 pi."""
-    import cupy as cp
-
     pos = cp.asarray((coil.positions_m * 1e3 @ frame[:3, :3].T + frame[:3, 3]) * 1e-3)
     mom = cp.asarray(coil.moments @ frame[:3, :3].T)
     r = nodes_mm * 1e-3
@@ -98,8 +93,6 @@ def _nodal_dadt(nodes_mm, coil, frame: np.ndarray):
 
 def _load(g, vols, tensors, tet_nodes, nodal_dadt, n_nodes: int):
     """b_a = -sum_e V_e (T_e dA/dt_e) . g_a, with the element source the mean of its nodes."""
-    import cupy as cp
-
     elem = nodal_dadt[tet_nodes].mean(axis=1)
     td = cp.einsum("eij,ej->ei", tensors, elem)
     contrib = -vols[:, None] * cp.einsum("eai,ei->ea", g, td)
@@ -109,25 +102,16 @@ def _load(g, vols, tensors, tet_nodes, nodal_dadt, n_nodes: int):
 
 
 def _max_abs(m) -> float:
-    import cupy as cp
-
     m.sum_duplicates()
     return float(cp.abs(m.data).max()) if m.nnz else 0.0
 
 
 def _field(v, g, tet_nodes, nodal_dadt):
-    import cupy as cp
-
     grad = cp.einsum("ea,eai->ei", v[tet_nodes], g)
     return -grad - nodal_dadt[tet_nodes].mean(axis=1)
 
 
 def run(ctx: _run.Context) -> dict:
-    import cupy as cp
-
-    from cunibs import Coil
-    from cunibs.fem.potential import prepare_solver, solve_potential
-
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)
     labels = _data.TARGETS[:1] if ctx.quick else _data.TARGETS

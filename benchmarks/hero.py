@@ -17,10 +17,16 @@ arrays the figure draws go to ``hero.npz`` beside this machine's results.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
+import cunibs
 from benchmarks import _data, _objective, _run
 from benchmarks._surfaces import GM_SURFACE, SKIN_SURFACE, bounding_tet
+from cunibs.adm import resolve_target
+from cunibs.fem import MAX_BLOCK, solve_placements_block
+from cunibs.placement.contact import press_frames
+from cunibs.uq import ConductivityUQConfig
 
 SWEEP_RADIUS_MM = 25.0
 SWEEP_STEP_MM = 2.5
@@ -33,10 +39,6 @@ QUICK_DRAWS = 20
 
 def _sweep_objective(subject, coil, frames, roi) -> np.ndarray:
     """Each pose's ROI objective from a full solve at the default tolerance."""
-    import cupy as cp
-
-    from cunibs.fem import MAX_BLOCK, solve_placements_block
-
     out = np.empty(len(frames))
     for lo in range(0, len(frames), MAX_BLOCK):
         results = solve_placements_block(
@@ -53,11 +55,6 @@ def _sweep_objective(subject, coil, frames, roi) -> np.ndarray:
 
 
 def run(ctx: _run.Context) -> dict:
-    import cunibs
-    from cunibs.adm import resolve_target
-    from cunibs.placement.contact import press_frames
-    from cunibs.uq import ConductivityUQConfig
-
     radius_mm = QUICK_SWEEP_RADIUS_MM if ctx.quick else SWEEP_RADIUS_MM
     angle_deg = QUICK_SWEEP_ANGLE_DEG if ctx.quick else SWEEP_ANGLE_DEG
     n_draws = QUICK_DRAWS if ctx.quick else N_DRAWS

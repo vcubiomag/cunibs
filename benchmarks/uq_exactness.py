@@ -12,6 +12,14 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _objective, _run
+from cunibs import Coil
+from cunibs.adm import resolve_target
+from cunibs.fem import ensure_recovery
+from cunibs.uq import (
+    ConductivityUQConfig,
+    build_conductivity_uq_precompute,
+    run_conductivity_uq,
+)
 
 N_DRAWS = 500
 REFERENCE_TOLERANCE = 1e-9
@@ -22,15 +30,6 @@ def _paired(fast: np.ndarray, ref: np.ndarray) -> float:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil
-    from cunibs.adm import resolve_target
-    from cunibs.fem import ensure_recovery
-    from cunibs.uq import (
-        ConductivityUQConfig,
-        build_conductivity_uq_precompute,
-        run_conductivity_uq,
-    )
-
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)
     (placement,) = _data.placements(subject, path, labels=("C3",))

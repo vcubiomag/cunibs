@@ -26,10 +26,13 @@ from __future__ import annotations
 
 from itertools import combinations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _exact, _measure, _run
 from benchmarks.recovery_in_practice import median_ci
+from cunibs import Coil, Subject
+from cunibs.fem import outer_boundary_nodes
 
 NODAL = ("harmonic", "spr_tissue", "spr_global")
 STRATIFIED = NODAL[:2]
@@ -187,8 +190,6 @@ def _manufactured(geometry: str, quick: bool) -> dict:
 
 
 def _subject(sid: str, path, coil) -> list[dict]:
-    from cunibs import Subject
-
     subject = Subject.from_mesh(path)
     placements = _data.placements(subject, path)
     cases = [{"subject": sid, "target": t} for t in _data.TARGETS]
@@ -218,10 +219,6 @@ def _subject(sid: str, path, coil) -> list[dict]:
 
 
 def _surface(subject) -> np.ndarray:
-    import cupy as cp
-
-    from cunibs.fem import outer_boundary_nodes
-
     ctx = subject.context
     return cp.asnumpy(outer_boundary_nodes(ctx))
 
@@ -282,8 +279,6 @@ def _cohort(cases: list[dict]) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil
-
     mms = {g: _manufactured(g, ctx.quick) for g in ("planar", "sphere")}
     coil = Coil.load(_data.COIL)
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects

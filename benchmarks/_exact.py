@@ -16,9 +16,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import cupy as cp
+import cupyx.scipy.sparse as csp
+import cupyx.scipy.sparse.linalg as csl
 import numpy as np
 
-from cunibs.fem import TISSUE_CONDUCTIVITY
+from cunibs.fem import (
+    TISSUE_CONDUCTIVITY,
+    build_context,
+    ensure_recovery,
+    evaluate_field,
+    outer_boundary_nodes,
+)
 from cunibs.mesh import SKIN_SURFACE_TAG, HeadMesh
 
 MU0_OVER_4PI = 1e-7
@@ -328,10 +337,6 @@ def p1_dirichlet(nodes_mm, tets, tags, fixed, values) -> np.ndarray:
     The solve runs to 1e-13 so that the algebraic error stays far below the discretisation
     error a convergence order measures.
     """
-    import cupy as cp
-    import cupyx.scipy.sparse as csp
-    import cupyx.scipy.sparse.linalg as csl
-
     n = len(nodes_mm)
     g, vol = p1_gradients(nodes_mm, tets)
     sigma = sigma_of(tags)
@@ -388,10 +393,6 @@ class Solved:
     interior: np.ndarray = field(init=False)
 
     def __post_init__(self) -> None:
-        import cupy as cp
-
-        from cunibs.fem import ensure_recovery
-
         op = ensure_recovery(self.ctx, "spr_tissue")
         self.slot_node = cp.asnumpy(op.slot_node).astype(np.int64)
         self.slot_tag = cp.asnumpy(op.slot_tag).astype(np.int64)
@@ -405,10 +406,6 @@ class Solved:
 
     def recover(self, mode: str) -> np.ndarray:
         """``mode``'s field on the tissue slots; a node-valued rule repeats its value per tissue."""
-        import cupy as cp
-
-        from cunibs.fem import ensure_recovery, evaluate_field
-
         op = ensure_recovery(self.ctx, mode)
         no_source = cp.zeros((len(self.nodes), 1, 3), cp.float32)
         field = evaluate_field(self.ctx, cp.asarray(self.v)[:, None], no_source, op)
@@ -417,10 +414,6 @@ class Solved:
 
 
 def solve(problem: Planar | Shell) -> Solved:
-    import cupy as cp
-
-    from cunibs.fem import build_context, outer_boundary_nodes
-
     ctx = build_context(problem.mesh())
     nodes, tets, tags = (
         ctx.mesh.nodes_mm,

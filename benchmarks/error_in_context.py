@@ -21,17 +21,15 @@ re-derived per rung tilts with the remeshed scalp.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
+from cunibs import Coil, Subject
+from cunibs.fem import ensure_recovery, solve_placements_block
 
 
 def _rung(rung: _data.Rung, frames: np.ndarray, centers: np.ndarray) -> dict:
-    import cupy as cp
-
-    from cunibs import Coil, Subject
-    from cunibs.fem import ensure_recovery, solve_placements_block
-
     subject = Subject.from_mesh(rung.path)
     try:
         coil = Coil.load(_data.COIL)
@@ -71,8 +69,6 @@ def _change(coarse: dict, fine: dict, labels) -> dict:
 
 
 def _mesh_resolution(ctx: _run.Context) -> dict | None:
-    from cunibs import Subject
-
     labels = _data.TARGETS[:1] if ctx.quick else _data.TARGETS
     path = ctx.data.mesh(ctx.data.ladder[0].subject)
     subject = Subject.from_mesh(path)

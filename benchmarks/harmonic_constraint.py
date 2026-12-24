@@ -19,9 +19,11 @@ the spherical ones over the finest three.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _exact, _measure, _run
+from cunibs.fem import ensure_recovery
 
 PIVOT_FLOOR = 1e-12
 MAX_AMPLIFICATION = 50.0
@@ -123,10 +125,6 @@ def _field(weights, ptr, idx, slot_node, v) -> np.ndarray:
 
 
 def _rung(problem) -> dict:
-    import cupy as cp
-
-    from cunibs.fem import ensure_recovery
-
     s = _exact.solve(problem)
     op = ensure_recovery(s.ctx, "harmonic")
     ptr, idx = cp.asnumpy(op.ptr).astype(np.int64), cp.asnumpy(op.idx).astype(np.int64)

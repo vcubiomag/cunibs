@@ -18,9 +18,13 @@ median over all pairs.
 
 from __future__ import annotations
 
+import cupy as cp
+import cupyx
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
+from cunibs import Subject
+from cunibs.fem import TISSUE_CONDUCTIVITY
 
 EDGES = (1.0, 2.0, 5.0, 20.0, 100.0)
 BINS = ("1", "(1, 2]", "(2, 5]", "(5, 20]", "(20, 100]", "> 100")
@@ -32,11 +36,6 @@ def _bin(contrast: np.ndarray) -> np.ndarray:
 
 def _contrast(subject) -> tuple[np.ndarray, np.ndarray]:
     """Per-node and per-tetrahedron contrast."""
-    import cupy as cp
-    import cupyx
-
-    from cunibs.fem import TISSUE_CONDUCTIVITY
-
     ctx = subject.context
     lut = cp.zeros(max(TISSUE_CONDUCTIVITY) + 1)
     lut[list(TISSUE_CONDUCTIVITY)] = cp.asarray(list(TISSUE_CONDUCTIVITY.values()))
@@ -50,8 +49,6 @@ def _contrast(subject) -> tuple[np.ndarray, np.ndarray]:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Subject
-
     payoff = ctx.result("recovery_in_practice")
     if payoff is None:
         raise RuntimeError("run recovery_in_practice on this machine first")

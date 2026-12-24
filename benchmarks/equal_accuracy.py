@@ -23,6 +23,7 @@ import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
 from benchmarks._simnibs import SOLVERS, mesh_arrays
+from cunibs import Coil
 
 TOLERANCES = (1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10)
 REFERENCE_TOLERANCE = 1e-12
@@ -50,8 +51,6 @@ def _matched(cunibs: list[dict], simnibs: dict[str, dict]) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil
-
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)
     (placement,) = _data.placements(subject, path, labels=("C3",))

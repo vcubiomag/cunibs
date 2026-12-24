@@ -17,6 +17,7 @@ import numpy as np
 from benchmarks import _data, _run
 from benchmarks._surfaces import pial
 from cunibs import RECOVERY_MODES as MODES
+from cunibs import Coil, Subject
 
 TARGET = "T7"
 # The 10 mm line of fig_displacement(a), past which a peak is on a different part of the cortex.
@@ -41,8 +42,6 @@ def _case(cohort: dict) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, Subject
-
     cohort = ctx.latest("recovery_in_practice")
     if cohort is None:
         raise RuntimeError("run recovery_in_practice first")

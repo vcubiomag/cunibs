@@ -15,9 +15,11 @@ import hashlib
 import subprocess
 import sys
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
+from cunibs import Coil, Subject
 
 
 def _diff(a: np.ndarray, b: np.ndarray) -> dict:
@@ -37,8 +39,6 @@ def _gm_digest(result) -> str:
 
 def _probe(mesh_path):
     """The subject, the coil, the C3 probe placement and seven others to batch it with."""
-    from cunibs import Coil, Subject
-
     subject = Subject.from_mesh(mesh_path)
     others = _data.placements(
         subject, mesh_path, angles_deg=(_data.HANDLE_ANGLE_DEG, _data.HANDLE_ANGLE_DEG + 90)
@@ -95,8 +95,6 @@ def run(ctx: _run.Context) -> dict:
 
 
 if __name__ == "__main__":
-    import cupy as cp
-
     cp.cuda.Device(int(sys.argv[2])).use()
     subject, coil, probe, _ = _probe(sys.argv[1])
     print(_gm_digest(_solve(subject, coil, [probe])[0]))

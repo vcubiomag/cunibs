@@ -16,12 +16,11 @@ import numpy as np
 
 from benchmarks import _data, _run
 from benchmarks._surfaces import GM_SURFACE, SKIN_SURFACE, bounding_tet
+from cunibs import RECOVERY_MODES, Coil, Subject
+from cunibs.head import project_to_scalp
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import RECOVERY_MODES, Coil, Subject
-    from cunibs.head import project_to_scalp
-
     pair = ctx.latest("interface_case")
     if pair is None:
         raise RuntimeError("run interface_case first")

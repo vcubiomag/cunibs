@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import numpy as np
 
+import cunibs
 from benchmarks import _data, _objective, _run
 from benchmarks._surfaces import GM_SURFACE, bounding_tet
+from cunibs.uq import ConductivityUQConfig
 
 RADIUS_MM = 40.0
 N_DRAWS = 500
@@ -23,9 +25,6 @@ QUICK_DRAWS = 20
 
 
 def run(ctx: _run.Context) -> dict:
-    import cunibs
-    from cunibs.uq import ConductivityUQConfig
-
     n_draws = QUICK_DRAWS if ctx.quick else N_DRAWS
     sid, path, subject = _data.reference(ctx)
     mesh = subject.mesh

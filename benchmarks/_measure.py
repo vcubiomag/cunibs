@@ -13,15 +13,16 @@ import threading
 import time
 from typing import TYPE_CHECKING, Self
 
+import cupy as cp
 import numpy as np
+
+from cunibs._memory import release_scratch
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
 
 def sync() -> None:
-    import cupy as cp
-
     cp.cuda.Device().synchronize()
 
 
@@ -60,10 +61,6 @@ def stats(samples: list[float] | np.ndarray) -> dict[str, float]:
 
 def free_pools() -> None:
     """Return cached blocks to the device. Callers must drop their references first."""
-    import cupy as cp
-
-    from cunibs._memory import release_scratch
-
     sync()
     release_scratch()
     cp.get_default_memory_pool().free_all_blocks()
@@ -71,8 +68,6 @@ def free_pools() -> None:
 
 
 def used_mib() -> float:
-    import cupy as cp
-
     free, total = cp.cuda.runtime.memGetInfo()
     return (total - free) / 2**20
 
@@ -87,8 +82,6 @@ class PeakMemory:
         self.peak_mib = 0.0
 
     def __enter__(self) -> Self:
-        import cupy as cp
-
         self._device = cp.cuda.Device().id
         self._baseline = used_mib()
         self._stop = threading.Event()
@@ -97,8 +90,6 @@ class PeakMemory:
         return self
 
     def _poll(self) -> None:
-        import cupy as cp
-
         with cp.cuda.Device(self._device):
             while True:
                 self.peak_mib = max(self.peak_mib, used_mib() - self._baseline)

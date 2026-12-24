@@ -19,11 +19,14 @@ and ``interface_effect.dat`` beside this machine's results, in the columns fig_i
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
 from benchmarks.jump_residual import interface_faces
 from cunibs import RECOVERY_MODES as MODES
+from cunibs import Coil, Subject
+from cunibs.fem import TISSUE_CONDUCTIVITY, outer_boundary_nodes
 
 NODAL = MODES[1:]
 CSF = 3
@@ -59,11 +62,6 @@ def _write(path, header: list[str], columns: str, rows: list[str]) -> None:
 
 
 def run(ctx: _run.Context) -> dict:
-    import cupy as cp
-
-    from cunibs import Coil, Subject
-    from cunibs.fem import TISSUE_CONDUCTIVITY, outer_boundary_nodes
-
     payoff = ctx.result("recovery_in_practice")
     if payoff is None:
         raise RuntimeError("run recovery_in_practice on this machine first")

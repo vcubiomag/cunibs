@@ -26,6 +26,7 @@ import numpy as np
 from benchmarks import _data, _measure, _run
 from benchmarks.recovery_in_practice import median_ci
 from cunibs import RECOVERY_MODES as MODES
+from cunibs import Coil, Subject
 
 FAR_MM = 10.0
 WINDOW_HALF_MM = 25.0
@@ -116,8 +117,6 @@ def _pair(fields: dict, vertices, normal, frame) -> dict:
 
 
 def _subject(sid: str, ctx: _run.Context) -> list[dict]:
-    from cunibs import Coil, Subject
-
     path = ctx.data.mesh(sid)
     subject = Subject.from_mesh(path)
     mesh = subject.mesh

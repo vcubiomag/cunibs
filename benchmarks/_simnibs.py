@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from benchmarks._run import cpu_tag
+from cunibs.fem import TISSUE_CONDUCTIVITY
 
 CHILD = Path(__file__).with_name("simnibs_child.py")
 SOLVERS = ("hypre", "pardiso", "mumps", "petsc_pardiso")
@@ -91,8 +92,6 @@ def medians(rows: list[dict]) -> dict:
 
 def conductivity_draws(mesh, n: int) -> tuple[list[int], np.ndarray]:
     """``mesh``'s tissue tags and ``(n, tags)`` conductivities, each lognormal about its default."""
-    from cunibs.fem import TISSUE_CONDUCTIVITY
-
     tags = sorted(int(t) for t in np.unique(mesh.tet_tags))
     sigmas = np.random.default_rng(0).lognormal(0.0, 0.2, (n, len(tags)))
     return tags, sigmas * np.array([TISSUE_CONDUCTIVITY[t] for t in tags])

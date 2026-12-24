@@ -19,14 +19,13 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
+from cunibs import Coil, HeadMesh, Subject
+from cunibs.fem import ensure_recovery, solve_placements_block
 
 PLACEMENTS = 8
 
 
 def _rung(ctx: _run.Context, rung: _data.Rung) -> dict:
-    from cunibs import Coil, Subject
-    from cunibs.fem import ensure_recovery, solve_placements_block
-
     subject = Subject.from_mesh(rung.path)
     coil = Coil.load(_data.COIL)
     try:
@@ -64,8 +63,6 @@ def _rung(ctx: _run.Context, rung: _data.Rung) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import HeadMesh
-
     rungs = ctx.data.ladder[:3] if ctx.quick else ctx.data.ladder
     # The first solve in a process also loads the library's CUDA modules into device memory,
     # which would land in the first rung's peak.

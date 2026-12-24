@@ -12,9 +12,15 @@ from __future__ import annotations
 
 import math
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields
+from cunibs.adm import Target
+from cunibs.fem import MAX_BLOCK, solve_placements_block
+from cunibs.fem.placement import compute_coil_transforms
+from cunibs.placement.contact import build_contact_map, coil_reach_mm, contact_frames
+from cunibs.placement.search import coil_hotspot_mm, pose_parameters
 
 SEARCH_RADIUS_MM = 20.0
 SEARCH_SPACING_MM = 5.0
@@ -23,18 +29,12 @@ REFERENCE_TOLERANCE = 1e-8
 
 def cortical_target(subject, cap_path, label: str):
     """The :class:`~cunibs.adm.Target` under electrode ``label`` of ``cap_path``'s cap."""
-    from cunibs.adm import Target
-
     (center,) = _data.roi_centers(subject, cap_path, (label,))
     return Target(center, region="gray_matter", radius_mm=_data.ROI_RADIUS_MM)
 
 
 def candidate_centers(subject, center_mm) -> np.ndarray:
     """The raster ``(C, 3)`` in the scalp's tangent plane nearest ``center_mm``."""
-    import cupy as cp
-
-    from cunibs.fem.placement import compute_coil_transforms
-
     at = np.asarray(center_mm, dtype=np.float64).reshape(1, 3)
     frame = cp.asnumpy(compute_coil_transforms(subject.context, at, None, 0.0))[0]
     steps = np.arange(
@@ -47,8 +47,6 @@ def candidate_centers(subject, center_mm) -> np.ndarray:
 
 def forward_fields(subject, coil, frames: np.ndarray):
     """Each frame's raw element field in turn, from a forward solve to ``REFERENCE_TOLERANCE``."""
-    from cunibs.fem import MAX_BLOCK, solve_placements_block
-
     solver = subject.context.solver
     default = solver.tolerance
     # The tolerance is not a public setting.
@@ -69,8 +67,6 @@ def forward_fields(subject, coil, frames: np.ndarray):
 
 def forward_objective(subject, coil, frames: np.ndarray, roi) -> np.ndarray:
     """The objective at each frame from a forward solve of the raw element field."""
-    import cupy as cp
-
     return np.array(
         [
             float(cp.linalg.norm(roi.weights @ e[roi.elem_idx].astype(cp.float64)))
@@ -111,9 +107,6 @@ def resting_grid(
     """The untilted poses ``(P, 4, 4)`` at rest that put the coil's hotspot at each of ``spots``
     ``(N, 2)`` across the ``press`` axis, each at every ``angle_deg`` of handle, position outer
     and angle inner."""
-    from cunibs.placement.contact import build_contact_map, coil_reach_mm, contact_frames
-    from cunibs.placement.search import coil_hotspot_mm, pose_parameters
-
     angles = np.radians(np.arange(0.0, 360.0, angle_deg))
     q = np.zeros((len(spots), len(angles), 5))
     q[:, :, :2], q[:, :, 2] = spots[:, None], angles

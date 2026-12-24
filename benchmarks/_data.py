@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 import cunibs
+from cunibs.fem import solve_placements_block
 from cunibs.head import project_to_scalp, read_cap, read_fiducials
 from cunibs.placement.rest import place_sites
 
@@ -118,8 +119,6 @@ def placements(
 
 def solve(context, coil, placements, didt: float = DIDT, **kwargs) -> list:
     """``fem.solve_placements_block`` at the poses themselves."""
-    from cunibs.fem import solve_placements_block
-
     return solve_placements_block(
         context,
         coil.positions_m,

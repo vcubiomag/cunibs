@@ -15,13 +15,12 @@ import numpy as np
 from benchmarks import _data, _run
 from benchmarks._simnibs import mesh_arrays
 from benchmarks._surfaces import GM_SURFACE, bounding_tet
+from cunibs import Coil
 
 RADIUS_MM = 40.0
 
 
 def run(ctx: _run.Context) -> dict | None:
-    from cunibs import Coil
-
     sid, path, subject = _data.reference(ctx)
     mesh = subject.mesh
     placements = _data.placements(subject, path)

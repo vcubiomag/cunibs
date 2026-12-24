@@ -16,10 +16,13 @@ harmonic peak go to ``surface_case.npz`` beside this machine's results.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
 from benchmarks._surfaces import pial
+from cunibs import Coil, Subject
+from cunibs.fem import outer_boundary_nodes
 
 RULES = ("spr_global", "spr_tissue", "harmonic")
 # "Near the peak": surface nodes within this distance of harmonic's peak, in the plane across
@@ -31,11 +34,6 @@ RATIO_FLOOR = 0.1
 
 
 def run(ctx: _run.Context) -> dict:
-    import cupy as cp
-
-    from cunibs import Coil, Subject
-    from cunibs.fem import outer_boundary_nodes
-
     pair = ctx.latest("interface_case")
     if pair is None:
         raise RuntimeError("run interface_case first")

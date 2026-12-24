@@ -19,6 +19,7 @@ import time
 
 from benchmarks import _data, _measure, _run
 from benchmarks._simnibs import mesh_arrays
+from cunibs import Coil, Subject
 
 PROCESSES = (1, 2, 4, 8, 16)
 SOLVERS = ("hypre", "pardiso")
@@ -26,8 +27,6 @@ GPU_RUNS = 10
 
 
 def _gpu_pairs_per_hour(ctx: _run.Context, coil, path) -> dict:
-    from cunibs import Subject
-
     runs = 2 if ctx.quick else GPU_RUNS
     # Read once untimed, so the pace measures the work rather than whether the file is cached.
     path.read_bytes()
@@ -49,8 +48,6 @@ def _gpu_pairs_per_hour(ctx: _run.Context, coil, path) -> dict:
 
 
 def run(ctx: _run.Context) -> dict | None:
-    from cunibs import Coil
-
     sid, path, subject = _data.reference(ctx)
     mesh = mesh_arrays(subject.mesh)
     frames = _data.frames(subject, _data.placements(subject, path))

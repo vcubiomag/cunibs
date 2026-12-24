@@ -24,6 +24,12 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import cupy as cp
+from cuda.core import Device, system
+from cuda.core.system.exceptions import NvmlError
+
+import cunibs
+
 if TYPE_CHECKING:
     from benchmarks._data import Dataset
     from benchmarks._simnibs import Simnibs
@@ -110,9 +116,6 @@ SLOWDOWNS = (
 
 def gpu_state(device: int) -> dict:
     """The driver, clock, load and slowdowns of ``device``, or nothing when NVML is unavailable."""
-    from cuda.core import Device, system
-    from cuda.core.system.exceptions import NvmlError
-
     try:
         nvml = Device(device).to_system_device()
         return {
@@ -131,8 +134,6 @@ def gpu_state(device: int) -> dict:
 
 
 def gpu_tag(device: int) -> str:
-    import cupy as cp
-
     name = cp.cuda.runtime.getDeviceProperties(device)["name"].decode()
     slug = _slug(name, {"nvidia", "geforce"}, re.compile(r"gb$|^sxm|^pcie|^hbm"))
     # One model ships with several memory sizes, which run different problem sizes.
@@ -142,8 +143,6 @@ def gpu_tag(device: int) -> str:
 
 
 def cunibs_version() -> str:
-    import cunibs
-
     def git(*args: str) -> str:
         return subprocess.run(
             ["git", "-C", str(REPO), *args], capture_output=True, text=True, check=False
@@ -179,8 +178,6 @@ def run(name: str, ctx: Context) -> Path | str:
 
     A benchmark returns ``None`` when it has nothing to report without SimNIBS.
     """
-    import cupy as cp
-
     module = import_module(f"benchmarks.{name}")
     cp.cuda.Device(ctx.device).use()
     ctx.tag = gpu_tag(ctx.device)

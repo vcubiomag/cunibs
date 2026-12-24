@@ -37,6 +37,7 @@ import numpy as np
 
 from benchmarks import _data, _fields, _measure, _run
 from cunibs import RECOVERY_MODES as MODES
+from cunibs import Coil, Subject, bundled_coils
 
 PAIRS = tuple(combinations(MODES, 2))
 QUANTITIES = ("peak", "p99.9", "roi_mean", "focality")
@@ -66,8 +67,6 @@ def _dist(a, b) -> float:
 
 
 def _subject(sid, path, coils):
-    from cunibs import Subject
-
     subject = Subject.from_mesh(path)
     placements = _data.placements(subject, path)
     rois = dict(zip(_data.TARGETS, _data.rois(subject, path), strict=True))
@@ -181,8 +180,6 @@ def _coil_invariance(sweep, groups, footprints) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, bundled_coils
-
     subjects = ctx.data.subjects[:2] if ctx.quick else ctx.data.subjects
     coils = {n: Coil.load(n) for n in ([_data.COIL] if ctx.quick else bundled_coils())}
     cases, sweep = [], {name: [] for name in coils}

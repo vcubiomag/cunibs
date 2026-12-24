@@ -27,6 +27,10 @@ import dataclasses
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
+from cunibs import Coil, Subject
+from cunibs.adm import build_reciprocity, evaluate_frames, optimize_placement, resolve_target
+from cunibs.placement.clearance import pose_clearances
+from cunibs.placement.contact import press_frames
 
 N_SUBJECTS = 8
 COILS = ("MagStim_D70", "MagVenture_C-B70", "MagStim_DCC")
@@ -55,8 +59,6 @@ def _own_dipoles(coil):
 
 def _grid(subject, coil, roi, clearance_mm: float) -> np.ndarray:
     """The untilted resting poses of the candidate grid, as world frames ``(C, 4, 4)``."""
-    from cunibs.placement.contact import press_frames
-
     return _objective.resting_grid(
         subject.context,
         coil,
@@ -69,8 +71,6 @@ def _grid(subject, coil, roi, clearance_mm: float) -> np.ndarray:
 
 def _rigid_best(subject, coil, recip, target):
     """The fixed-offset grid search over the 49-position disc: its pose and objective."""
-    from cunibs.adm import optimize_placement
-
     best = optimize_placement(
         recip,
         coil,
@@ -82,9 +82,6 @@ def _rigid_best(subject, coil, recip, target):
 
 
 def _case(subject, path, coil, full, label) -> dict:
-    from cunibs.adm import build_reciprocity, evaluate_frames, resolve_target
-    from cunibs.placement.clearance import pose_clearances
-
     target = _objective.cortical_target(subject, path, label)
     roi = resolve_target(subject, target)
 
@@ -196,8 +193,6 @@ def _summary(cases: list[dict]) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, Subject
-
     ids, labels, coils = subjects(ctx), _data.TARGETS, COILS
     if ctx.quick:
         ids, labels, coils = ctx.data.subjects[:1], labels[:1], (_data.COIL,)

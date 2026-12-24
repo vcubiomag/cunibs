@@ -13,6 +13,10 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
+from cunibs import Coil, Placement, Subject
+from cunibs.adm import resolve_target
+from cunibs.head import read_cap, read_fiducials
+from cunibs.placement.rest import place_sites
 
 COILS = ("MagStim_D70", "MagVenture_C-B70", "MagStim_DCC")
 CLEARANCES_MM = (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)
@@ -21,11 +25,6 @@ SLOPE_MM = (2.0, 6.0)
 
 
 def _subject(subject, path, coils, labels) -> list[dict]:
-    from cunibs import Placement
-    from cunibs.adm import resolve_target
-    from cunibs.head import read_cap, read_fiducials
-    from cunibs.placement.rest import place_sites
-
     cap, fiducials = read_cap(path), read_fiducials(path)
     reference = CLEARANCES_MM.index(_data.CLEARANCE_MM)
     rows = []
@@ -68,8 +67,6 @@ def _by_coil(rows: list[dict]) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, Subject
-
     subjects, labels = ctx.data.subjects, _data.TARGETS
     if ctx.quick:
         subjects, labels = subjects[:2], labels[:2]

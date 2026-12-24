@@ -10,11 +10,10 @@ Each coil is placed at C3 on one mesh and a whole placement is timed through
 from __future__ import annotations
 
 from benchmarks import _data, _measure, _run
+from cunibs import Coil, bundled_coils
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, bundled_coils
-
     sid, path, subject = _data.reference(ctx)
     n_tets = subject.mesh.n_tets
     names = sorted(bundled_coils())

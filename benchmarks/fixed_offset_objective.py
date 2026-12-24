@@ -20,10 +20,14 @@ from __future__ import annotations
 
 import itertools
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
 from benchmarks.placement_rest import _rigid
+from cunibs import Coil, Subject
+from cunibs.adm import resolve_target
+from cunibs.placement.clearance import pose_clearances
 
 COILS = (_data.COIL, "MagStim_D70")
 NODE_GUARD_MM = 1.0
@@ -34,8 +38,6 @@ DEEP_MM = 10.0
 
 def _nearest_node_mm(nodes_mm, coil, frame: np.ndarray) -> float:
     """The smallest distance from any of the coil's dipoles, placed by ``frame``, to a mesh node."""
-    import cupy as cp
-
     dipoles = cp.asarray(coil.positions_m * 1e3 @ frame[:3, :3].T + frame[:3, 3])
     best = np.inf
     for lo in range(0, int(dipoles.shape[0]), 16):
@@ -45,9 +47,6 @@ def _nearest_node_mm(nodes_mm, coil, frame: np.ndarray) -> float:
 
 
 def _subject(subject, path, coils, labels) -> list[dict]:
-    from cunibs.adm import resolve_target
-    from cunibs.placement.clearance import pose_clearances
-
     rows = []
     for name, coil in coils:
         rest = _data.placements(subject, path, labels=labels, coil=coil)
@@ -125,8 +124,6 @@ def _summary(rows: list[dict]) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, Subject
-
     subjects, labels = ctx.data.subjects, _data.TARGETS
     if ctx.quick:
         subjects, labels = subjects[:2], labels[:2]

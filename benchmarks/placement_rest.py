@@ -18,18 +18,19 @@ from __future__ import annotations
 
 import math
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _objective, _run
+from cunibs import Coil, Subject, bundled_coils
+from cunibs.adm import resolve_target
+from cunibs.fem.placement import compute_coil_transforms
+from cunibs.head import read_cap
+from cunibs.placement.clearance import pose_clearances
 
 
 def _rigid(subject, cap_path, poses) -> np.ndarray:
     """The fixed-offset frame at each resting placement's site, with its handle direction."""
-    import cupy as cp
-
-    from cunibs.fem.placement import compute_coil_transforms
-    from cunibs.head import read_cap
-
     cap = read_cap(cap_path)
     centers = np.stack([cap[p.site.center] for p in poses])
     handles = centers + 20.0 * np.stack([p.rotation[:, 1] for p in poses])
@@ -39,9 +40,6 @@ def _rigid(subject, cap_path, poses) -> np.ndarray:
 
 
 def _subject(subject, path, coils, labels) -> list[dict]:
-    from cunibs.adm import resolve_target
-    from cunibs.placement.clearance import pose_clearances
-
     rows = []
     for name, coil in coils:
         rest = _data.placements(subject, path, labels=labels, coil=coil)
@@ -111,8 +109,6 @@ def _by_shape(by_coil: list[dict]) -> dict:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs import Coil, Subject, bundled_coils
-
     names = sorted(bundled_coils())
     subjects, labels = ctx.data.subjects, _data.TARGETS
     if ctx.quick:

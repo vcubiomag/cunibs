@@ -20,12 +20,11 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _measure, _run
+from cunibs import Coil, Subject
+from cunibs.fem import SolverConvergenceError
 
 
 def _solve(path, cap_path, labels) -> dict:
-    from cunibs import Coil, Subject
-    from cunibs.fem import SolverConvergenceError
-
     with Subject.from_mesh(path) as subject:
         coil = Coil.load(_data.COIL)
         placements = _data.placements(subject, cap_path, labels)

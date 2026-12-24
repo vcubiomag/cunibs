@@ -23,10 +23,12 @@ SimNIBS.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _run
 from benchmarks._simnibs import conductivity_draws, host_tag, medians, mesh_arrays
+from cunibs import Coil
 
 # 0 is every CPU the SimNIBS process may use, which only that host knows.
 THREADS = (1, 4, 8, 16, 0)
@@ -57,10 +59,6 @@ def _summary(meta: dict) -> dict:
 
 
 def run(ctx: _run.Context) -> dict | None:
-    import cupy as cp
-
-    from cunibs import Coil
-
     sid, path, subject = _data.reference(ctx)
     mesh = mesh_arrays(subject.mesh)
     placements = _data.placements(

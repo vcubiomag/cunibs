@@ -10,6 +10,7 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data
+from benchmarks.jump_residual import interface_faces
 
 GM_SURFACE = 1002
 SKIN_SURFACE = 1005
@@ -48,8 +49,6 @@ def pial(nodes: np.ndarray, tets: np.ndarray, tags: np.ndarray):
     gray matter, with twice its area as length. Almost all of it borders CSF; the rest, where the
     CSF layer is thinner than an element, borders bone, scalp or the eyes, and without it the
     surface has holes."""
-    from benchmarks.jump_residual import interface_faces
-
     tri, lo, hi, normal = interface_faces(nodes, tets, tags)
     # Tags are ordered, so a face with gray matter on its lower side borders a tissue other than
     # white matter.

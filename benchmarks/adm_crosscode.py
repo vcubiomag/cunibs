@@ -18,10 +18,14 @@ also taken over the candidates whose casing clears the scalp alone.
 
 from __future__ import annotations
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _fields, _measure, _objective, _run, placement_search
 from benchmarks._simnibs import mesh_arrays
+from cunibs import Coil, Subject
+from cunibs.adm import build_reciprocity, evaluate_frames, resolve_target
+from cunibs.placement.clearance import pose_clearances
 
 COILS = ("MagVenture_C-B70", "MagStim_D70")
 SURROGATES = ("cunibs", "simnibs", "cunibs_auxiliary_coil")
@@ -34,8 +38,6 @@ QUICK_SEARCH = {
 
 
 def _exact(recip, coil, frames) -> np.ndarray:
-    from cunibs.adm import evaluate_frames
-
     return np.linalg.norm(evaluate_frames(recip, coil, frames, _data.DIDT), axis=1)
 
 
@@ -45,19 +47,12 @@ def _auxiliary(recip, frames, positions_m, moments) -> np.ndarray:
     ADMlib places the auxiliary grid with the unrotated position frame and takes the rotation from
     the moment set, so each rotation is a coil of its own evaluated at every position.
     """
-    from cunibs import Coil
-
     coils = [Coil(positions_m, np.ascontiguousarray(m)) for m in moments]
     by_rotation = [_exact(recip, c, frames) for c in coils]
     return np.stack(by_rotation, axis=1).reshape(-1)
 
 
 def _compare(subject, coil, roi, response) -> dict:
-    import cupy as cp
-
-    from cunibs.adm import build_reciprocity
-    from cunibs.placement.clearance import pose_clearances
-
     meta, a = response
     frames, position_frames = a["frames"], a["position_frames"]
     simnibs = a["objective"]
@@ -162,9 +157,6 @@ def request(ctx: _run.Context, coil: str, target) -> dict:
 
 
 def run(ctx: _run.Context) -> dict | None:
-    from cunibs import Coil, Subject
-    from cunibs.adm import resolve_target
-
     subjects, labels, coils = ctx.data.subjects, _data.TARGETS, COILS
     if ctx.quick:
         subjects, labels, coils = subjects[:1], labels[:1], coils[:1]

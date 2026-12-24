@@ -19,18 +19,18 @@ from __future__ import annotations
 import dataclasses
 import itertools
 
+import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _measure, _run
+from cunibs import Coil, HeadMesh, Subject
+from cunibs.fem import ensure_recovery
 
 NEXT_SUBJECTS = 5
 
 
 def _cold(path) -> tuple[dict[str, float], object, object, object]:
     """Each step from a mesh file to the first field, in the order a user takes them."""
-    from cunibs import Coil, HeadMesh, Subject
-    from cunibs.fem import ensure_recovery
-
     ms = {}
     ms["mesh_import"], mesh = _measure.once(lambda: HeadMesh.load(path))
     subject = Subject(mesh)
@@ -49,8 +49,6 @@ def _cold(path) -> tuple[dict[str, float], object, object, object]:
 
 
 def _operator_gib(operator) -> float:
-    import cupy as cp
-
     arrays = (getattr(operator, f.name) for f in dataclasses.fields(operator))
     return sum(a.nbytes for a in arrays if isinstance(a, cp.ndarray)) / 2**30
 
@@ -67,8 +65,6 @@ def _gray_matter_edge_mm(mesh) -> float:
 
 
 def run(ctx: _run.Context) -> dict:
-    from cunibs.fem import ensure_recovery
-
     path = ctx.data.mesh(ctx.data.reference_subject)
     # Read once untimed, so the import measures parsing rather than whether the operating system
     # still has the file cached.

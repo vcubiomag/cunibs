@@ -23,7 +23,11 @@ from unittest import mock
 
 import numpy as np
 
+import cunibs
 from benchmarks import _data, _measure, _objective, _run
+from cunibs import Coil, CoilPose
+from cunibs.adm import resolve_target
+from cunibs.placement import search
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -50,8 +54,6 @@ STAGES = {
 
 def _stage_times(run: Callable[[], object]) -> dict[str, float]:
     """Milliseconds each stage takes in one call of ``run``, between device synchronisations."""
-    from cunibs.placement import search
-
     took = dict.fromkeys(STAGES.values(), 0.0)
 
     def timed(stage: str, fn: Callable) -> Callable:
@@ -71,10 +73,6 @@ def _stage_times(run: Callable[[], object]) -> dict[str, float]:
 
 
 def run(ctx: _run.Context) -> dict:
-    import cunibs
-    from cunibs import Coil, CoilPose
-    from cunibs.adm import resolve_target
-
     sid, path, subject = _data.reference(ctx)
     labels, coils = (_data.TARGETS[:2], COILS[1:2]) if ctx.quick else (_data.TARGETS, COILS)
     n_place = 20 if ctx.quick else 100

@@ -24,6 +24,9 @@ from benchmarks._surfaces import (
     section,
     surface_section,
 )
+from benchmarks.placement_rest import _rigid
+from cunibs import Coil, Subject
+from cunibs.placement.clearance import pose_clearances
 
 TARGET = "C3"
 COILS = ("MagStim_D70", "MagVenture_C-B70", "MagStim_DCC")
@@ -70,10 +73,6 @@ def deepest_direction(mesh, coil, frame: np.ndarray) -> tuple[np.ndarray, dict]:
 
 
 def run(ctx: _run.Context) -> dict:
-    from benchmarks.placement_rest import _rigid
-    from cunibs import Coil, Subject
-    from cunibs.placement.clearance import pose_clearances
-
     cohort = ctx.latest("placement_rest")
     if cohort is None:
         raise RuntimeError("run placement_rest first")
