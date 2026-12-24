@@ -26,6 +26,7 @@ from cunibs import (
 )
 from cunibs._memory import build_arena, release_scratch, scratch_pool, unpooled
 from cunibs._transfer import _SLOT_BYTES, AsyncCopier
+from cunibs.fem.context import build_context
 from cunibs.fem.potential import SolverConvergenceError
 
 pytestmark = pytest.mark.gpu
@@ -500,31 +501,25 @@ def _label(tag):
     return VOLUME_KEY_TO_LABEL[tag]
 
 
-def _fails_once_holding(cp, size):
-    """A build whose first attempt dies holding a temporary, and reports what the retry saw."""
-    seen = []
-
-    def build():
-        if not seen:
-            seen.append(None)
-            with cp.cuda.using_allocator(scratch_pool().malloc):
-                held = cp.empty(size, dtype=cp.uint8)
-                raise MemoryError(held.size)
-        seen.append(scratch_pool().used_bytes())
-        return "built"
-
-    return build, seen
-
-
-def test_a_retried_build_does_not_hold_the_failed_attempts_memory(cp, cube_mesh):
+def test_a_retried_build_does_not_hold_the_failed_attempts_memory(cp, cube_mesh, monkeypatch):
     """The handler's traceback pins the failed frames, so the retry must run outside it."""
     release_scratch()
     # The pool is the process's, so another test's blocks may still be alive in it.
-    before = scratch_pool().used_bytes()
-    build, seen = _fails_once_holding(cp, 1 << 24)
+    in_use = [scratch_pool().used_bytes()]
+
+    def fails_once(mesh):
+        in_use.append(scratch_pool().used_bytes())
+        if len(in_use) == 2:
+            with cp.cuda.using_allocator(scratch_pool().malloc):
+                held = cp.empty(1 << 24, dtype=cp.uint8)
+                raise MemoryError(held.size)
+        return build_context(mesh)
+
+    monkeypatch.setattr("cunibs.simulation.build_context", fails_once)
     with Subject(cube_mesh) as subj:
-        assert subj._build(build) == "built"
-    assert seen[1] <= before
+        assert subj.context.mesh.n_tets == cube_mesh.n_tets
+    before, _, at_retry = in_use
+    assert at_retry <= before
 
 
 @pytest.mark.parametrize(
