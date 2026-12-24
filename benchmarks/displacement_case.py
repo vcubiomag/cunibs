@@ -47,11 +47,7 @@ def run(ctx: _run.Context) -> dict:
     case = _case(cohort)
     subject = ctx.data.subject(case["subject"])
     (placement,) = _data.placements(subject, labels=(case["target"],))
-    mesh = subject.mesh
-    nodes = np.asarray(mesh.nodes_mm, dtype=np.float64)
-    tets = np.asarray(mesh.tet_nodes, dtype=np.int64)
-    tags = np.asarray(mesh.tet_tags)
-    tri, element, _, _ = pial(nodes, tets, tags)
+    tris, element, _ = pial(subject.mesh)
     coil = _data.load_coil()
 
     peaks = {}
@@ -59,7 +55,7 @@ def run(ctx: _run.Context) -> dict:
         r = subject.simulate(coil, placement, _data.DIDT, magnitude=True, recovery=mode)
         peaks[mode] = {
             "peak": float(r.summary["peak_magnE"]),
-            "peak_mm": np.asarray(r.summary["peak_location_mm"]).tolist(),
+            "peak_mm": r.summary["peak_location_mm"].tolist(),
         }
         if mode == "harmonic":
             field = r.magnE[element].astype(np.float32)
@@ -68,8 +64,8 @@ def run(ctx: _run.Context) -> dict:
     np.savez_compressed(
         ctx.artifact("displacement_case.npz"),
         magnE_harmonic=field,
-        nodes_mm=nodes,
-        gm_tris=tri.astype(np.int32),
+        nodes_mm=subject.mesh.nodes_mm,
+        gm_tris=tris,
         modes=np.array(MODES),
         peaks_mm=np.array([peaks[m]["peak_mm"] for m in MODES]),
     )

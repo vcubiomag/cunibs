@@ -20,7 +20,7 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
-from benchmarks._surfaces import pial
+from benchmarks._surfaces import compact, node_normals, pial
 from cunibs.fem import outer_boundary_nodes
 
 RULES = ("spr_global", "spr_tissue", "harmonic")
@@ -38,17 +38,11 @@ def run(ctx: _run.Context) -> dict:
         raise RuntimeError("run interface_case first")
     subject = ctx.data.subject(pair["subject"])
     (placement,) = _data.placements(subject, labels=(pair["target"],))
-    mesh = subject.mesh
-    nodes = np.asarray(mesh.nodes_mm, dtype=np.float64)
-    tets = np.asarray(mesh.tet_nodes, dtype=np.int64)
-    tags = np.asarray(mesh.tet_tags)
-    tri, _, doubled, _ = pial(nodes, tets, tags)
-
-    on_outer = cp.asnumpy(outer_boundary_nodes(subject.context))
-    surface_nodes = np.unique(tri)
-    total = np.zeros_like(nodes)
-    np.add.at(total, tri.ravel(), np.repeat(doubled, 3, axis=0))
-    normal = total[surface_nodes] / np.linalg.norm(total[surface_nodes], axis=1, keepdims=True)
+    tri, _, face_normals = pial(subject.mesh)
+    surface_nodes, tris = compact(tri)
+    normal = node_normals(tris, face_normals)
+    nodes = subject.mesh.nodes_mm[surface_nodes]
+    on_outer = cp.asnumpy(outer_boundary_nodes(subject.context))[surface_nodes]
 
     coil = _data.load_coil()
     En = {}
@@ -57,13 +51,11 @@ def run(ctx: _run.Context) -> dict:
         field = r.nodal_field("gray_matter")[surface_nodes].astype(np.float64)
         En[mode] = np.einsum("ij,ij->i", field, normal)
         if mode == "harmonic":
-            peak = np.asarray(r.summary["peak_location_mm"], dtype=np.float64)
-            frame = np.asarray(r.transform, dtype=np.float64)
+            peak, frame = r.summary["peak_location_mm"], r.transform
     subject.free()
 
-    rel = nodes[surface_nodes] - peak
-    inplane = rel @ frame[:3, :2]
-    near = np.all(np.abs(inplane) <= WINDOW_HALF_MM, axis=1) & ~on_outer[surface_nodes]
+    inplane = (nodes - peak) @ frame[:3, :2]
+    near = np.all(np.abs(inplane) <= WINDOW_HALF_MM, axis=1) & ~on_outer
     harm = En["harmonic"]
     ok = near & np.isfinite(harm)
     largest = float(np.max(np.abs(harm[ok])))
@@ -75,12 +67,10 @@ def run(ctx: _run.Context) -> dict:
         p5, med, p95 = np.percentile(q, [5, 50, 95])
         ratios[mode] = {"median": med, "p5": p5, "p95": p95, "n": int(sel.sum())}
 
-    index = np.full(len(nodes), -1)
-    index[surface_nodes] = np.arange(len(surface_nodes))
     np.savez_compressed(
         ctx.artifact("surface_case.npz"),
-        nodes_mm=nodes[surface_nodes],
-        tris=index[tri].astype(np.int32),
+        nodes_mm=nodes,
+        tris=tris,
         coil_frame=frame,
         peak_mm=peak,
         **{f"En_{m}": En[m].astype(np.float32) for m in RULES},

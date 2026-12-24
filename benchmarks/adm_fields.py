@@ -22,15 +22,16 @@ import numpy as np
 from benchmarks import _data, _objective, _run, adm_crosscode
 from benchmarks._simnibs import mesh_arrays
 from benchmarks._surfaces import (
-    GM_SURFACE,
-    SKIN_SURFACE,
-    bounding_tet,
+    GM_SURFACE_TAG,
     casing_world,
+    compact,
+    cortex,
+    deepest_direction,
     section,
     surface_section,
 )
-from benchmarks.rigid_sections import deepest_direction
 from cunibs import CoilIntersectsHeadWarning, CoilPose
+from cunibs.mesh import SKIN_SURFACE_TAG
 from cunibs.placement.clearance import pose_clearances
 
 COIL = "MagVenture_C-B70"
@@ -62,12 +63,8 @@ def run(ctx: _run.Context) -> dict | None:
     clear = pose_clearances(subject.context, coil, np.stack(list(chosen.values())))
     all_clear = pose_clearances(subject.context, coil, frames)
 
-    nodes = mesh.nodes_mm
-    gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
-    tris = mesh.surf_tris[mesh.surf_tags == GM_SURFACE]
-    tris = tris[np.linalg.norm(nodes[tris].mean(axis=1) - center, axis=1) <= RADIUS_MM]
-    elem = gm_tets[bounding_tet(tris, mesh.tet_nodes[gm_tets])]
-    used, local = np.unique(tris, return_inverse=True)
+    tris, elem = cortex(mesh, center, RADIUS_MM)
+    used, local = compact(tris)
 
     fields = {}
     with warnings.catch_warnings():
@@ -85,8 +82,10 @@ def run(ctx: _run.Context) -> dict | None:
     e1, deep = deepest_direction(mesh, coil, m)
     e2 = -m[:3, 2]
     sections = {
-        "sec_skin": surface_section(mesh, SKIN_SURFACE, m[:3, 3], e1, e2, SECTION_RADIUS_MM),
-        "sec_gm": surface_section(mesh, GM_SURFACE, m[:3, 3], e1, e2, SECTION_RADIUS_MM),
+        "sec_skin": surface_section(
+            mesh, SKIN_SURFACE_TAG, m[:3, 3], e1, e2, SECTION_RADIUS_MM
+        ),
+        "sec_gm": surface_section(mesh, GM_SURFACE_TAG, m[:3, 3], e1, e2, SECTION_RADIUS_MM),
         "sec_adm": section(casing_world(coil, m), m[:3, 3], e1, e2),
         "sec_search": section(casing_world(coil, search), m[:3, 3], e1, e2),
     }
@@ -94,8 +93,8 @@ def run(ctx: _run.Context) -> dict | None:
 
     np.savez_compressed(
         ctx.artifact("adm_fields.npz"),
-        nodes_mm=nodes[used],
-        tris=local.reshape(-1, 3).astype(np.int32),
+        nodes_mm=mesh.nodes_mm[used],
+        tris=local,
         roi_center_mm=center,
         view_frame=placement.matrix,
         frame_best=chosen["best"],

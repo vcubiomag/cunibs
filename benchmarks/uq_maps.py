@@ -15,7 +15,7 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _run
-from benchmarks._surfaces import GM_SURFACE, bounding_tet
+from benchmarks._surfaces import compact, cortex
 from cunibs.uq import ConductivityUQConfig
 
 RADIUS_MM = 40.0
@@ -26,7 +26,6 @@ QUICK_DRAWS = 20
 def run(ctx: _run.Context) -> dict:
     n_draws = QUICK_DRAWS if ctx.quick else N_DRAWS
     sid, subject = _data.reference(ctx)
-    mesh = subject.mesh
     coil = _data.load_coil()
 
     (rest,) = _data.placements(subject, labels=("C3",))
@@ -35,12 +34,8 @@ def run(ctx: _run.Context) -> dict:
         coil, rest, ConductivityUQConfig(n_samples=n_draws), _data.DIDT, moments=True
     )
 
-    nodes = mesh.nodes_mm
-    gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
-    tris = mesh.surf_tris[mesh.surf_tags == GM_SURFACE]
-    tris = tris[np.linalg.norm(nodes[tris].mean(axis=1) - center, axis=1) <= RADIUS_MM]
-    elem = gm_tets[bounding_tet(tris, mesh.tet_nodes[gm_tets])]
-    used, local = np.unique(tris, return_inverse=True)
+    tris, elem = cortex(subject.mesh, center, RADIUS_MM)
+    used, local = compact(tris)
 
     cog = uq.samples["center_of_gravity"]
     mean_cog = cog.mean(axis=0)
@@ -49,8 +44,8 @@ def run(ctx: _run.Context) -> dict:
     axis_std = ((cog - mean_cog) @ frame[:3, :3]).std(axis=0)
     np.savez_compressed(
         ctx.artifact("uq_maps.npz"),
-        nodes_mm=nodes[used],
-        tris=local.reshape(-1, 3).astype(np.int32),
+        nodes_mm=subject.mesh.nodes_mm[used],
+        tris=local,
         mean=uq.mean_magnE[elem],
         std=uq.std_magnE[elem],
         cog_mm=cog,

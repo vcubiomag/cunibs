@@ -31,6 +31,7 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _exact, _measure, _run
+from benchmarks._surfaces import interface_faces
 from benchmarks.recovery_in_practice import median_ci
 from cunibs.fem import outer_boundary_nodes
 
@@ -41,26 +42,7 @@ NODAL = ("harmonic", "spr_tissue", "spr_global")
 STRATIFIED = NODAL[:2]
 DEFICIT_EDGES = (1e-3, 1e-2, 1e-1)
 DEFICIT_BINS = ("(0, 0.001]", "(0.001, 0.01]", "(0.01, 0.1]", "> 0.1")
-_FACES = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])
 _TAGS = 64
-
-
-def interface_faces(nodes, tets, tags) -> tuple[np.ndarray, ...]:
-    """Faces between tissues: their sorted nodes, the elements on the lower and the higher tag,
-    and each face's normal, from the lower tag to the higher, with twice its area as length."""
-    faces = np.sort(tets[:, _FACES].reshape(-1, 3), axis=1)
-    key = np.ravel_multi_index(faces.T, (len(nodes),) * 3)
-    order = np.argsort(key, kind="stable")
-    shared = np.flatnonzero(key[order][1:] == key[order][:-1])
-    a, b = order[shared] // 4, order[shared + 1] // 4
-    mixed = tags[a] != tags[b]
-    a, b, tri = a[mixed], b[mixed], faces[order[shared[mixed]]]
-    lo, hi = np.where(tags[a] < tags[b], a, b), np.where(tags[a] < tags[b], b, a)
-    p = nodes[tri]
-    normal = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
-    step = nodes[tets[hi]].mean(1) - nodes[tets[lo]].mean(1)
-    normal *= np.sign(np.einsum("ij,ij->i", normal, step))[:, None]
-    return tri, lo, hi, normal
 
 
 def _geometry(nodes, tets, tags, on_surface, slot_node, slot_tag) -> dict:
@@ -69,7 +51,7 @@ def _geometry(nodes, tets, tags, on_surface, slot_node, slot_tag) -> dict:
     area = np.linalg.norm(doubled, axis=1)
     normal = doubled / area[:, None]
 
-    corner = tri.ravel() * _TAGS**2 + np.repeat(tags[lo] * _TAGS + tags[hi], 3)
+    corner = tri.ravel().astype(np.int64) * _TAGS**2 + np.repeat(tags[lo] * _TAGS + tags[hi], 3)
     pair, inverse = np.unique(corner, return_inverse=True)
     weights = np.repeat(area, 3)
     total = np.bincount(inverse, weights)
@@ -196,6 +178,7 @@ def _subject(sid: str, subject: Subject, coil) -> list[dict]:
     placements = _data.placements(subject)
     cases = [{"subject": sid, "target": t} for t in _data.TARGETS]
     mesh, g = subject.mesh, None
+    on_surface = cp.asnumpy(outer_boundary_nodes(subject.context))
     for mode in (*NODAL, "raw"):
         nodal = mode != "raw"
         results = subject.iter_simulate(
@@ -203,11 +186,13 @@ def _subject(sid: str, subject: Subject, coil) -> list[dict]:
         )
         for case, r in zip(cases, results, strict=True):
             if g is None:
-                on_surface = _surface(subject)
-                tets = mesh.tet_nodes.astype(np.int64)
-                slots = r.slot_node.astype(np.int64), r.slot_tag.astype(np.int64)
                 g = _geometry(
-                    mesh.nodes_mm, tets, mesh.tet_tags.astype(np.int64), on_surface, *slots
+                    mesh.nodes_mm,
+                    mesh.tet_nodes,
+                    mesh.tet_tags,
+                    on_surface,
+                    r.slot_node,
+                    r.slot_tag,
                 )
             if not nodal:
                 e = r.E.astype(np.float64)
@@ -218,11 +203,6 @@ def _subject(sid: str, subject: Subject, coil) -> list[dict]:
             case[mode] = _score(g, e, mode, strata=mode in STRATIFIED)
     subject.free()
     return cases
-
-
-def _surface(subject) -> np.ndarray:
-    ctx = subject.context
-    return cp.asnumpy(outer_boundary_nodes(ctx))
 
 
 def _cohort(cases: list[dict]) -> dict:

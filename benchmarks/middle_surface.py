@@ -24,6 +24,7 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _measure, _run
+from benchmarks._surfaces import area_normals, node_normals
 from benchmarks.recovery_in_practice import median_ci
 from cunibs import RECOVERY_MODES as MODES
 
@@ -87,14 +88,6 @@ def _locate(points: np.ndarray, nodes: np.ndarray, tets: np.ndarray):
     return found, bary
 
 
-def _vertex_normals(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    p = vertices[faces]
-    doubled = np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0])
-    total = np.zeros_like(vertices)
-    np.add.at(total, faces.ravel(), np.repeat(doubled, 3, axis=0))
-    return total / np.linalg.norm(total, axis=1, keepdims=True)
-
-
 def _pair(fields: dict, vertices, normal, frame) -> dict:
     magn = {m: np.linalg.norm(f, axis=1) for m, f in fields.items()}
     peak_at = {m: int(np.argmax(magn[m])) for m in MODES}
@@ -118,13 +111,11 @@ def _pair(fields: dict, vertices, normal, frame) -> dict:
 def _subject(sid: str, ctx: _run.Context) -> list[dict]:
     subject = ctx.data.subject(sid)
     mesh = subject.mesh
-    nodes = np.asarray(mesh.nodes_mm, dtype=np.float64)
-    tets = np.asarray(mesh.tet_nodes, dtype=np.int64)
-    tags = np.asarray(mesh.tet_tags)
+    nodes, tets, tags = mesh.nodes_mm, mesh.tet_nodes, mesh.tet_tags
     gm = np.flatnonzero(tags == _data.GRAY_MATTER)
 
     vertices, faces = ctx.data.middle_surface(sid)
-    normal = _vertex_normals(vertices, faces)
+    normal = node_normals(faces, area_normals(vertices, faces))
     row, bary = _locate(vertices, nodes, tets[gm])
     inside = row >= 0
     tet = gm[row[inside]]
@@ -152,8 +143,8 @@ def _subject(sid: str, ctx: _run.Context) -> list[dict]:
                 nf = r.nodal_field("gray_matter").astype(np.float64)
                 fields[i][mode] = np.einsum("kc,kcj->kj", w, nf[corners])
             else:
-                fields[i][mode] = np.asarray(r.E, dtype=np.float64)[tet]
-            frames[i] = np.asarray(r.transform, dtype=np.float64)
+                fields[i][mode] = r.E[tet].astype(np.float64)
+            frames[i] = r.transform
     subject.free()
 
     shared = {

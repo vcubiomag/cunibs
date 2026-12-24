@@ -21,7 +21,7 @@ import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _objective, _run
-from benchmarks._surfaces import GM_SURFACE, SKIN_SURFACE, bounding_tet
+from benchmarks._surfaces import compact, cortex
 from cunibs.fem import MAX_BLOCK, solve_placements_block
 from cunibs.placement.contact import press_frames
 from cunibs.uq import ConductivityUQConfig
@@ -82,17 +82,12 @@ def run(ctx: _run.Context) -> dict:
         coil, found.pose, ConductivityUQConfig(n_samples=n_draws), _data.DIDT, moments=True
     )
 
-    nodes = mesh.nodes_mm
-    gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
-    gm_tris = mesh.surf_tris[mesh.surf_tags == GM_SURFACE]
-    scalp_tris = mesh.surf_tris[mesh.surf_tags == SKIN_SURFACE]
-    elem = gm_tets[bounding_tet(gm_tris, mesh.tet_nodes[gm_tets])]
-    used, local = np.unique(np.concatenate([gm_tris, scalp_tris]), return_inverse=True)
-    local = local.reshape(-1, 3).astype(np.int32)
+    gm_tris, elem = cortex(mesh)
+    used, local = compact(np.concatenate([gm_tris, mesh.skin_tris]))
 
     np.savez_compressed(
         ctx.artifact("hero.npz"),
-        nodes_mm=nodes[used],
+        nodes_mm=mesh.nodes_mm[used],
         gm_tris=local[: len(gm_tris)],
         scalp_tris=local[len(gm_tris) :],
         magnE_rest=rest_field[elem],

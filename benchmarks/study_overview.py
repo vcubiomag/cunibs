@@ -15,7 +15,7 @@ from __future__ import annotations
 import numpy as np
 
 from benchmarks import _data, _run
-from benchmarks._surfaces import GM_SURFACE, SKIN_SURFACE, bounding_tet
+from benchmarks._surfaces import compact, cortex
 from cunibs import RECOVERY_MODES
 from cunibs.head import project_to_scalp
 
@@ -31,7 +31,6 @@ def run(ctx: _run.Context) -> dict:
     scalp_points, _ = project_to_scalp(subject, np.array([p.center_mm for p in placements]))
 
     coil = _data.load_coil()
-    gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
     magn, peaks = {}, {}
     for mode in RECOVERY_MODES:
         r = subject.simulate(coil, placements[at], _data.DIDT, magnitude=True, recovery=mode)
@@ -41,17 +40,14 @@ def run(ctx: _run.Context) -> dict:
             "peak": float(r.summary["peak_magnE"]),
         }
 
-    tris = mesh.surf_tris[mesh.surf_tags == GM_SURFACE]
-    elem = gm_tets[bounding_tet(tris, mesh.tet_nodes[gm_tets])]
-    skin = mesh.surf_tris[mesh.surf_tags == SKIN_SURFACE]
-    used, local = np.unique(np.concatenate([tris.ravel(), skin.ravel()]), return_inverse=True)
-    local = local.astype(np.int32)
+    gm_tris, elem = cortex(mesh)
+    used, local = compact(np.concatenate([gm_tris, mesh.skin_tris]))
 
     np.savez_compressed(
         ctx.artifact("study_overview.npz"),
         nodes_mm=mesh.nodes_mm[used],
-        gm_tris=local[: tris.size].reshape(-1, 3),
-        scalp_tris=local[tris.size :].reshape(-1, 3),
+        gm_tris=local[: len(gm_tris)],
+        scalp_tris=local[len(gm_tris) :],
         coil_frame=_data.frames(placements)[at],
         coil_positions_mm=1e3 * coil.positions_m,
         coil_moments=coil.moments,

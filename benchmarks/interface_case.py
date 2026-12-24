@@ -19,13 +19,18 @@ and ``interface_effect.dat`` beside this machine's results, in the columns fig_i
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import cupy as cp
 import numpy as np
 
 from benchmarks import _data, _run
-from benchmarks.jump_residual import interface_faces
+from benchmarks._surfaces import compact, interface_faces, node_normals
 from cunibs import RECOVERY_MODES as MODES
 from cunibs.fem import TISSUE_CONDUCTIVITY, outer_boundary_nodes
+
+if TYPE_CHECKING:
+    from cunibs import HeadMesh
 
 NODAL = MODES[1:]
 CSF = 3
@@ -45,15 +50,12 @@ def _case(payoff: dict) -> dict:
     return min(payoff["cases"], key=gap)
 
 
-def _interface_normals(nodes, tets, tags) -> tuple[np.ndarray, np.ndarray]:
+def _interface_normals(mesh: HeadMesh) -> tuple[np.ndarray, np.ndarray]:
     """Nodes on a gray-matter/CSF face and their area-weighted normals, gray matter to CSF."""
-    tri, lo, hi, normal = interface_faces(nodes, tets, tags)
-    pair = (tags[lo] == _data.GRAY_MATTER) & (tags[hi] == CSF)
-    tri, normal = tri[pair], normal[pair]
-    total = np.zeros_like(nodes)
-    np.add.at(total, tri.ravel(), np.repeat(normal, 3, axis=0))
-    on = np.unique(tri)
-    return on, total[on] / np.linalg.norm(total[on], axis=1, keepdims=True)
+    tri, lo, hi, normal = interface_faces(mesh.nodes_mm, mesh.tet_nodes, mesh.tet_tags)
+    pair = (mesh.tet_tags[lo] == _data.GRAY_MATTER) & (mesh.tet_tags[hi] == CSF)
+    on, local = compact(tri[pair])
+    return on, node_normals(local, normal[pair])
 
 
 def _write(path, header: list[str], columns: str, rows: list[str]) -> None:
@@ -68,10 +70,9 @@ def run(ctx: _run.Context) -> dict:
     subject = ctx.data.subject(case["subject"])
     (placement,) = _data.placements(subject, labels=(case["target"],))
     mesh = subject.mesh
-    tets, tags = mesh.tet_nodes.astype(np.int64), mesh.tet_tags
-    node, normal = _interface_normals(mesh.nodes_mm, tets, tags)
+    node, normal = _interface_normals(mesh)
     surface = cp.asnumpy(outer_boundary_nodes(subject.context))
-    gm = tags == _data.GRAY_MATTER
+    gm = mesh.tet_tags == _data.GRAY_MATTER
 
     coil = _data.load_coil()
     magn, side = {}, {}
@@ -98,7 +99,7 @@ def run(ctx: _run.Context) -> dict:
         }
         for mode in ("spr_global", "spr_tissue")
     }
-    at_interface = mixed[tets[gm]].any(axis=1)
+    at_interface = mixed[mesh.tet_nodes[gm]].any(axis=1)
     effect, rows = {}, []
     for y, mode in enumerate(MODES[:3]):
         rel = 100 * (magn[mode] - magn["harmonic"]) / magn["harmonic"]

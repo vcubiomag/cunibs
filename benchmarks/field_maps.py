@@ -14,7 +14,7 @@ import numpy as np
 
 from benchmarks import _data, _run
 from benchmarks._simnibs import mesh_arrays
-from benchmarks._surfaces import GM_SURFACE, bounding_tet
+from benchmarks._surfaces import compact, cortex
 
 RADIUS_MM = 40.0
 
@@ -46,18 +46,14 @@ def run(ctx: _run.Context) -> dict | None:
     ).magnE
 
     (center,) = _data.roi_centers(subject, ("C3",))
-    nodes = mesh.nodes_mm
-    gm_tets = np.flatnonzero(mesh.tet_tags == _data.GRAY_MATTER)
-    tris = mesh.surf_tris[mesh.surf_tags == GM_SURFACE]
-    tris = tris[np.linalg.norm(nodes[tris].mean(axis=1) - center, axis=1) <= RADIUS_MM]
-    elem = gm_tets[bounding_tet(tris, mesh.tet_nodes[gm_tets])]
-    used, local = np.unique(tris, return_inverse=True)
+    tris, elem = cortex(mesh, center, RADIUS_MM)
+    used, local = compact(tris)
 
-    peak = float(raw[gm_tets].max())
+    peak = float(raw[mesh.tet_tags == _data.GRAY_MATTER].max())
     np.savez_compressed(
         ctx.artifact("field_maps.npz"),
-        nodes_mm=nodes[used],
-        tris=local.reshape(-1, 3).astype(np.int32),
+        nodes_mm=mesh.nodes_mm[used],
+        tris=local,
         roi_center_mm=center,
         coil_frame=frames[0],
         cunibs_raw=np.asarray(raw[elem], np.float32),

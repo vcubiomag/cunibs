@@ -18,12 +18,13 @@ import numpy as np
 
 from benchmarks import _data, _run
 from benchmarks._surfaces import (
-    GM_SURFACE,
-    SKIN_SURFACE,
+    GM_SURFACE_TAG,
     casing_world,
+    deepest_direction,
     section,
     surface_section,
 )
+from cunibs.mesh import SKIN_SURFACE_TAG
 from cunibs.placement.clearance import pose_clearances
 
 TARGET = "C3"
@@ -39,35 +40,6 @@ def _subject(cohort: dict) -> str:
             depth[r["subject"]][r["coil"]] = -r["rigid_clearance_mm"]
     complete = {s: min(d.values()) for s, d in depth.items() if len(d) == len(COILS)}
     return max(complete, key=complete.get)
-
-
-def deepest_direction(mesh, coil, frame: np.ndarray) -> tuple[np.ndarray, dict]:
-    """The in-plane direction, in world coordinates, from the coil axis toward the casing point
-    that lies deepest below the scalp along the axis, and that point in the coil frame.
-
-    The scalp is read as a height field along the coil axis: on a 1 mm grid across the axis, the
-    outermost skin node in each cell. That is enough to say where the casing enters; the depth the
-    figure reports is the exact clearance."""
-    rot, t = frame[:3, :3], frame[:3, 3]
-    skin = np.unique(mesh.surf_tris[mesh.surf_tags == SKIN_SURFACE])
-    local = (mesh.nodes_mm[skin] - t) @ rot
-    local = local[np.hypot(local[:, 0], local[:, 1]) <= RADIUS_MM]
-    cell = np.floor(local[:, :2]).astype(np.int64)
-    key = (cell[:, 0] + 1000) * 4000 + (cell[:, 1] + 1000)
-    order = np.argsort(key)
-    key, z = key[order], local[order, 2]
-    first = np.r_[0, np.flatnonzero(np.diff(key)) + 1]
-    outer = dict(zip(key[first].tolist(), np.minimum.reduceat(z, first).tolist(), strict=True))
-    casing = ((casing_world(coil, frame).reshape(-1, 3)) - t) @ rot
-    c = np.floor(casing[:, :2]).astype(np.int64)
-    ck = ((c[:, 0] + 1000) * 4000 + (c[:, 1] + 1000)).tolist()
-    depth = np.array([casing[i, 2] - outer.get(k, np.inf) for i, k in enumerate(ck)])
-    i = int(np.argmax(depth))
-    xy = casing[i, :2]
-    if np.hypot(*xy) < 5.0:
-        xy = np.array([1.0, 0.0])
-    d = rot[:, :2] @ (xy / np.hypot(*xy))
-    return d, {"deepest_local_mm": casing[i].tolist(), "deepest_grid_depth_mm": float(depth[i])}
 
 
 def run(ctx: _run.Context) -> dict:
@@ -89,8 +61,8 @@ def run(ctx: _run.Context) -> dict:
         e1, deep = deepest_direction(mesh, coil, rigid)
         e2 = -rigid[:3, 2]
         key = name.split("_", 1)[1].replace("-", "")
-        arrays[f"{key}_skin"] = surface_section(mesh, SKIN_SURFACE, origin, e1, e2, RADIUS_MM)
-        arrays[f"{key}_gm"] = surface_section(mesh, GM_SURFACE, origin, e1, e2, RADIUS_MM)
+        for part, tag in (("skin", SKIN_SURFACE_TAG), ("gm", GM_SURFACE_TAG)):
+            arrays[f"{key}_{part}"] = surface_section(mesh, tag, origin, e1, e2, RADIUS_MM)
         arrays[f"{key}_rest"] = section(casing_world(coil, rest.matrix), origin, e1, e2)
         arrays[f"{key}_rigid"] = section(casing_world(coil, rigid), origin, e1, e2)
         values["coils"][name] = {
