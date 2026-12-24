@@ -139,7 +139,7 @@ PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, doub
     for (bool start = true;; start = false) {
         bool done = true;
         for (int c = 0; c < k; ++c) {
-            const double rel = bb[c] > 0.0 ? std::sqrt(h_rr[c] / bb[c]) : 0.0;
+            const double rel = bb[c] == 0.0 ? 0.0 : std::sqrt(h_rr[c] / bb[c]);
             const bool misses = rel > tolerance && std::isfinite(rel) && out.iterations < max_iters;
             // A stage's residual comes from fp64 and is good to its own last digits. A start's is
             // b - A x0 taken in fp32, so only to b's.

@@ -363,13 +363,14 @@ def test_another_allocator_failure_is_raised_as_it_is(cp, monkeypatch):
 
 
 @pytest.mark.realmesh
+@pytest.mark.parametrize("didt", [1e-12, 1e45])
 def test_a_field_outside_fp32_range_raises(
-    fresh_subject, patch_mesh, d70_coil, patch_placement
+    fresh_subject, patch_mesh, d70_coil, patch_placement, didt
 ):
-    """fp32 CG breaks down with a NaN residual, which must not pass for convergence."""
+    """Its residual is NaN, which must not pass for convergence."""
     subj = fresh_subject(patch_mesh)
     with pytest.raises(SolverConvergenceError):
-        subj.simulate(d70_coil, patch_placement, 1e-12)
+        subj.simulate(d70_coil, patch_placement, didt)
     assert np.isfinite(subj.simulate(d70_coil, patch_placement, 1e6).peak_magnE())
 
 
