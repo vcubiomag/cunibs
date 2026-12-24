@@ -171,7 +171,7 @@ def _read_ccd(ccd_file: Path) -> tuple[npt.NDArray[np.float64], dict[str, str | 
     Line 2 holds the dipole count in most files and a comment in older ones, which SimNIBS also
     reads, so the count is only checked where the file states one.
     """
-    with ccd_file.open() as f:
+    with ccd_file.open(encoding="utf-8") as f:
         meta_line = f.readline().strip().lstrip("#").strip()
         second = f.readline().strip()
         declared = None if second.startswith("#") else int(second)

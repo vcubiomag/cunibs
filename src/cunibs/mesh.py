@@ -89,7 +89,7 @@ def _eeg_caps(source: str | Path | None) -> dict[str, str]:
     files = sorted(source.glob("*.csv")) if source.is_dir() else [source]
     if not files:
         raise ValueError(f"{source}: no EEG cap CSV files")
-    return {p.stem: p.read_text() for p in files}
+    return {p.stem: p.read_text(encoding="utf-8") for p in files}
 
 
 def _as_dtype(name: str, array: npt.ArrayLike, dtype: npt.DTypeLike) -> npt.NDArray:

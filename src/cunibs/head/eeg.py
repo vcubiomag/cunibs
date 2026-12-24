@@ -36,7 +36,7 @@ DEFAULT_CAP = "EEG10-10_UI_Jurak_2007"
 def _cap_text(path: Path, cap: str) -> str:
     try:
         if not h5py.is_hdf5(path):
-            return path.read_text()
+            return path.read_text(encoding="utf-8")
         cap = cap.removesuffix(".csv")
         caps = stored_caps(path)
         if cap not in caps:
