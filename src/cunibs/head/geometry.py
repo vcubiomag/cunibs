@@ -37,24 +37,6 @@ _SURFACE_TAG_OFFSET = 1000
 _SELF_HIT_MM = 1e-3
 
 
-def _rays(ctx: SolverContext, points_mm: npt.ArrayLike) -> cp.ndarray:
-    """The maps ``(P, 3, 4)`` that take the way into the head from each point's scalp projection to
-    the z axis, down its inward normal."""
-    frames = compute_coil_transforms(ctx, points_mm, None, 0.0)[:, :3]
-    turn = frames[:, :, :3].transpose(0, 2, 1)
-    maps = np.concatenate([turn, -turn @ frames[:, :, 3:]], axis=2)
-    return cp.asarray(maps, dtype=cp.float32, order="C")
-
-
-def _depth_to_tag(ctx: SolverContext, rays: cp.ndarray, tag: int) -> npt.NDArray[np.float64]:
-    """How far along each ray surface ``tag`` is, ``NaN`` on a miss."""
-    tris = ctx.nodes_mm[select_surface(ctx.surf_tris, ctx.surf_tags, tag)].astype(cp.float32)
-    depth = cp.empty(rays.shape[0], dtype=cp.float32)
-    ray_first_hit(rays, tris, depth, _SELF_HIT_MM, cp.cuda.get_current_stream().ptr)
-    found = cp.asnumpy(depth).astype(np.float64)
-    return np.where(np.isfinite(found), found, np.nan)
-
-
 def project_to_scalp(
     subject: Subject | SolverContext, points_mm: npt.ArrayLike
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
@@ -102,13 +84,12 @@ def depth_to_surface_mm(
     the head without crossing that surface, which says "not measurable here" rather than reading
     as a deep target.
     """
-    ctx = context_of(subject)
-    return _depth_to_tag(ctx, _rays(ctx, points_mm), region_tag(region) + _SURFACE_TAG_OFFSET)
+    return tissue_depths_mm(subject, points_mm, [region])[region]
 
 
 def tissue_depths_mm(
     subject: Subject | SolverContext, points_mm: npt.ArrayLike, regions: Sequence[Region]
-) -> dict[str, npt.NDArray[np.float64]]:
+) -> dict[Region, npt.NDArray[np.float64]]:
     """Depth to each region's surface, from one scalp projection per point.
 
     Sharing the projection is what makes the depths comparable: differencing two of them gives the
@@ -116,11 +97,27 @@ def tissue_depths_mm(
     separately projected points.
     """
     ctx = context_of(subject)
-    rays = _rays(ctx, points_mm)
-    return {
-        str(region): _depth_to_tag(ctx, rays, region_tag(region) + _SURFACE_TAG_OFFSET)
-        for region in regions
-    }
+    frames = compute_coil_transforms(ctx, points_mm, None, 0.0)[:, :3]
+    # The affines that lay each ray along the z axis.
+    turn = frames[:, :, :3].transpose(0, 2, 1)
+    rays = cp.asarray(
+        np.concatenate([turn, -turn @ frames[:, :, 3:]], axis=2), dtype=cp.float32, order="C"
+    )
+    depths = {}
+    for region in regions:
+        tag = region_tag(region) + _SURFACE_TAG_OFFSET
+        tris = ctx.nodes_mm[select_surface(ctx.surf_tris, ctx.surf_tags, tag)]
+        hits = cp.empty(len(frames), dtype=cp.float32)
+        ray_first_hit(
+            rays,
+            tris.astype(cp.float32),
+            hits,
+            _SELF_HIT_MM,
+            cp.cuda.get_current_stream().ptr,
+        )
+        depth = cp.asnumpy(hits).astype(np.float64)
+        depths[region] = np.where(np.isfinite(depth), depth, np.nan)
+    return depths
 
 
 def tissue_thickness_mm(
@@ -134,7 +131,7 @@ def tissue_thickness_mm(
     swapped.
     """
     depths = tissue_depths_mm(subject, points_mm, [outer, inner])
-    thickness = depths[str(inner)] - depths[str(outer)]
+    thickness = depths[inner] - depths[outer]
     measured = thickness[np.isfinite(thickness)]
     if measured.size and float(np.median(measured)) < 0.0:
         raise ValueError(
