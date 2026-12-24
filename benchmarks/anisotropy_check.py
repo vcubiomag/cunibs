@@ -26,6 +26,8 @@ placement, which validates the stiffness and load assembled here.
 
 from __future__ import annotations
 
+from typing import Any
+
 import cupy as cp
 import cupyx.scipy.sparse as csp
 import numpy as np
@@ -151,7 +153,7 @@ def run(ctx: _run.Context) -> dict:
                 x, (telemetry,) = solve_potential(solver, b[:, None].astype(cp.float32))
                 v = x[:, 0]
                 residual = float(cp.linalg.norm(b - k @ v) / cp.linalg.norm(b))
-                case = {
+                case: dict[str, Any] = {
                     "directions": mode,
                     "ratio": ratio,
                     "target": label,

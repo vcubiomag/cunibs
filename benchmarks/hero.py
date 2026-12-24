@@ -103,7 +103,7 @@ def run(ctx: _run.Context) -> dict:
             "n_angles": objective.shape[1],
             "n_placements": len(frames),
         },
-        "search": {"tilt_deg": float(found.pose.tilt_deg)},
+        "search": {"tilt_deg": found.pose.tilt_deg},
         "gain_over_rest": float(at_opt / at_rest - 1.0),
         "n_draws": n_draws,
         # The stimulated volume of the ensemble-mean field, the one focality and the center of

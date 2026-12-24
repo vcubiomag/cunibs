@@ -116,8 +116,8 @@ def _case(subject, coil, full, label) -> tuple[dict, dict]:
         "forward": float(at_found),
         "choice_error": abs(found.objective - at_found) / at_found,
         "surrogate_error": abs(found.surrogate - found.objective) / found.objective,
-        "clearance_mm": float(found.pose.clearance_mm),
-        "tilt_deg": float(found.pose.tilt_deg),
+        "clearance_mm": found.pose.clearance_mm,
+        "tilt_deg": found.pose.tilt_deg,
         "n_agree": found.n_agree,
         "oracle_forward": float(at_oracle),
         # Negative when the search beat the heavier one.

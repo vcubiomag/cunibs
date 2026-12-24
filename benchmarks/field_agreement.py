@@ -16,7 +16,7 @@ matter centred 20 mm below the scalp point nearest the coil.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cupy as cp
 import numpy as np
@@ -53,7 +53,7 @@ def _subject(ctx: _run.Context, sid: str, subject: Subject) -> list[dict]:
         return _fields.roi_mean(np.linalg.norm(field, axis=1), roi, w)
 
     coil = _data.load_coil()
-    pairs = [
+    pairs: list[dict[str, Any]] = [
         {
             "subject": sid,
             "target": label,

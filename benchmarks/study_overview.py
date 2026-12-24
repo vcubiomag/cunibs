@@ -43,6 +43,7 @@ def run(ctx: _run.Context) -> dict:
 
     np.savez_compressed(
         ctx.artifact("study_overview.npz"),
+        allow_pickle=False,
         nodes_mm=mesh.nodes_mm[used],
         gm_tris=local[: len(gm_tris)],
         scalp_tris=local[len(gm_tris) :],

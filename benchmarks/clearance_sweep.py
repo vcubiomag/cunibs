@@ -36,7 +36,7 @@ def _subject(subject, labels) -> list[dict]:
                 {
                     "coil": name,
                     "target": label,
-                    "clearance_mm": [float(p.clearance_mm) for p in poses],
+                    "clearance_mm": [p.clearance_mm for p in poses],
                     "objective_ratio": (objective / objective[reference]).tolist(),
                 }
             )

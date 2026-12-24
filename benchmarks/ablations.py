@@ -12,7 +12,12 @@ Building the operator is a per-subject cost that single_placement times.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from benchmarks import _data, _measure, _run
+
+if TYPE_CHECKING:
+    from cunibs import FieldResult, Recovery
 
 
 def run(ctx: _run.Context) -> dict:
@@ -21,7 +26,7 @@ def run(ctx: _run.Context) -> dict:
     (placement,) = _data.placements(subject, labels=("C3",))
     n = 5 if ctx.quick else 30
 
-    def call(recovery: str):
+    def call(recovery: Recovery) -> FieldResult:
         return subject.simulate(
             coil, placement, _data.DIDT, magnitude=True, vectors=True, recovery=recovery
         )

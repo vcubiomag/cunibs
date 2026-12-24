@@ -25,7 +25,7 @@ interface; each group is normalised by its own scale.
 from __future__ import annotations
 
 from itertools import combinations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import cupy as cp
 import numpy as np
@@ -139,7 +139,7 @@ def _score(g: dict, e: np.ndarray, mode: str, strata: bool = False) -> dict:
 
 
 def _manufactured(geometry: str, quick: bool) -> dict:
-    rows = []
+    rows: list[dict[str, Any]] = []
     for problem in _exact.ladder(geometry, quick):
         s = _exact.solve(problem)
         g = _geometry(s.nodes, s.tets, s.tags, s.on_surface, s.slot_node, s.slot_tag)
@@ -173,7 +173,7 @@ def _manufactured(geometry: str, quick: bool) -> dict:
 
 def _subject(sid: str, subject: Subject, coil) -> list[dict]:
     placements = _data.placements(subject)
-    cases = [{"subject": sid, "target": t} for t in _data.TARGETS]
+    cases: list[dict[str, Any]] = [{"subject": sid, "target": t} for t in _data.TARGETS]
     mesh, g = subject.mesh, None
     on_surface = cp.asnumpy(outer_boundary_nodes(subject.context))
     for mode in (*NODAL, "raw"):

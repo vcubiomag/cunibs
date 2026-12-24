@@ -19,6 +19,7 @@ its own are counted.
 from __future__ import annotations
 
 import itertools
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -31,6 +32,9 @@ from cunibs.uq import (
     fit_sobol,
     run_conductivity_uq,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 N_DRAWS = 500
 # The 98th percentile is the one Saturnino et al. report; the maximum is the recovery paper's.
@@ -59,7 +63,7 @@ def _interval(point: np.ndarray, boot: np.ndarray) -> dict:
     return {"median": float(np.median(point)), "lo": float(lo), "hi": float(hi)}
 
 
-def _sobol(config, groups: dict, names: dict[int, str], n_pairs: int) -> tuple[list, dict]:
+def _sobol(config, groups: dict, names: Mapping[int, str], n_pairs: int) -> tuple[list, dict]:
     """Each pair's indices and the cohort's, from one fit per set of tissues.
 
     Heads that hold the same tissues solved the same draws, so they are fitted together and

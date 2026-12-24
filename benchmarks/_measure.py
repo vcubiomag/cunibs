@@ -12,7 +12,7 @@ from __future__ import annotations
 import threading
 import time
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 from unittest import mock
 
 import cupy as cp
@@ -45,7 +45,7 @@ def timed(fn: Callable[[], object], n: int, warmup: int = 3) -> list[float]:
     return [once(fn)[0] for _ in range(n)]
 
 
-def stats(samples: list[float] | np.ndarray) -> dict[str, float]:
+def stats(samples: list[float] | np.ndarray) -> dict[str, Any]:
     """Median with a 95% bootstrap interval, and the spread of the samples."""
     x = np.asarray(samples, dtype=np.float64)
     rng = np.random.default_rng(0)

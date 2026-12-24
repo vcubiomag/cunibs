@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import contextlib
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest import mock
 
 import numpy as np
@@ -77,7 +77,7 @@ def run(ctx: _run.Context) -> dict:
     n_place = 20 if ctx.quick else 100
     n_search = 3 if ctx.quick else 10
 
-    rows = []
+    rows: list[dict[str, Any]] = []
     for name in coils:
         coil = _data.load_coil(name)
         sites = [Placement(label, _data.HANDLE_ANGLE_DEG) for label in labels]

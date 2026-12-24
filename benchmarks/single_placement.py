@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
@@ -26,10 +27,15 @@ from benchmarks import _data, _measure, _run
 from cunibs import Coil, Subject
 from cunibs.fem import ensure_recovery
 
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from cunibs import CoilPose
+
 NEXT_SUBJECTS = 5
 
 
-def _cold(path) -> tuple[dict[str, float], object, object, object]:
+def _cold(path: Path) -> tuple[dict[str, float], Subject, Coil, CoilPose]:
     """Each step from a mesh file to the first field, in the order a user takes them."""
     ms = {}
     ms["mesh_import"], subject = _measure.once(lambda: Subject.from_mesh(path))
@@ -54,8 +60,8 @@ def _operator_gib(operator) -> float:
 
 def _gray_matter_edge_mm(mesh) -> float:
     """The median length of the edges of the gray-matter tetrahedra, each edge counted once."""
-    nodes = np.asarray(mesh.nodes_mm, np.float64)
-    tets = np.asarray(mesh.tet_nodes, np.int64)[np.asarray(mesh.tet_tags) == _data.GRAY_MATTER]
+    nodes = mesh.nodes_mm
+    tets = mesh.tet_nodes[mesh.tet_tags == _data.GRAY_MATTER].astype(np.int64)
     ends = np.concatenate([tets[:, [i, j]] for i, j in itertools.combinations(range(4), 2)])
     ends.sort(axis=1)
     edges = np.unique(ends[:, 0] * len(nodes) + ends[:, 1])

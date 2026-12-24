@@ -49,7 +49,7 @@ def _subject(subject, labels) -> list[dict]:
     for name in COILS:
         coil = _data.load_coil(name)
         rest = _data.placements(subject, labels=labels, coil=coil)
-        rigid = _data.fixed_offset_frames(subject, rest)
+        rigid = _data.fixed_offset_frames(subject, labels, rest)
         clear = pose_clearances(subject.context, coil, rigid)
         for i, (label, pose, roi) in enumerate(zip(labels, rest, rois, strict=True)):
             if clear[i] >= 0.0:

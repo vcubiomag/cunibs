@@ -31,7 +31,7 @@ SOLVERS = ("hypre", "pardiso", "mumps", "petsc_pardiso")
 
 def write_request(path: Path, op: str, params: dict, arrays: dict[str, np.ndarray]) -> None:
     header = json.dumps({"op": op, **params}, sort_keys=True).encode()
-    np.savez(path, __request__=np.frombuffer(header, np.uint8), **arrays)
+    np.savez(path, allow_pickle=False, __request__=np.frombuffer(header, np.uint8), **arrays)
 
 
 def read_response(path: Path) -> tuple[dict, dict[str, np.ndarray]]:

@@ -17,6 +17,7 @@ coils' counts and median depths.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 
@@ -31,7 +32,7 @@ def _subject(subject, names, labels) -> list[dict]:
     for name in names:
         coil = _data.load_coil(name)
         rest = _data.placements(subject, labels=labels, coil=coil)
-        rigid = _data.fixed_offset_frames(subject, rest)
+        rigid = _data.fixed_offset_frames(subject, labels, rest)
         rigid_clear = pose_clearances(subject.context, coil, rigid)
         for i, (label, pose, roi) in enumerate(zip(labels, rest, rois, strict=True)):
             ratio = math.nan
@@ -47,8 +48,8 @@ def _subject(subject, names, labels) -> list[dict]:
                 {
                     "coil": name,
                     "target": label,
-                    "rest_clearance_mm": float(pose.clearance_mm),
-                    "rest_tilt_deg": float(pose.tilt_deg),
+                    "rest_clearance_mm": pose.clearance_mm,
+                    "rest_tilt_deg": pose.tilt_deg,
                     "rigid_clearance_mm": float(rigid_clear[i]),
                     "objective_ratio": ratio,
                 }
@@ -103,7 +104,7 @@ def run(ctx: _run.Context) -> dict:
         names = [_data.COIL, "MagStim_D70", "MagStim_DCC"]
     shaped = {n: bool(np.any(_data.load_coil(n).moments[:, :2])) for n in names}
 
-    rows = []
+    rows: list[dict[str, Any]] = []
     for sid in subjects:
         with ctx.data.subject(sid) as subject:
             rows.extend({"subject": sid, **r} for r in _subject(subject, names, labels))

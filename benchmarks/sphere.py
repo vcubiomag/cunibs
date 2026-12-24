@@ -43,7 +43,7 @@ def _level(ctx: _run.Context, subdivisions: int, coil) -> dict:
         mesh.tet_barycenters_mm, dipoles, coil.moments @ frame[:3, :3].T, _data.DIDT
     )
 
-    fields = {
+    fields: dict[str, np.ndarray] = {
         mode: subject.simulate(
             coil, placement, _data.DIDT, vectors=True, recovery=mode
         ).E.astype(np.float64)

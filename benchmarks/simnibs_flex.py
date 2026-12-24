@@ -87,8 +87,8 @@ def _case(subject, coil, roi, responses: dict) -> dict:
 
     out = {
         "cunibs": {
-            "clearance_mm": float(found.pose.clearance_mm),
-            "tilt_deg": float(found.pose.tilt_deg),
+            "clearance_mm": found.pose.clearance_mm,
+            "tilt_deg": found.pose.tilt_deg,
             **{k: float(scores[k][0]) for k in GOALS},
         }
     }

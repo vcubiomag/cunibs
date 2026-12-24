@@ -134,11 +134,13 @@ def placements(
     return subject.place(load_coil() if coil is None else coil, sites)
 
 
-def fixed_offset_frames(subject: Subject, poses: Sequence[CoilPose]) -> np.ndarray:
-    """The ``(P, 4, 4)`` fixed-offset frame at the site of each resting pose, with its handle
-    direction: the origin ``DISTANCE_MM`` out along the smoothed normal of the skin triangle under
-    the site, SimNIBS's convention."""
-    centers = np.stack([subject.electrodes[p.site.center] for p in poses])
+def fixed_offset_frames(
+    subject: Subject, labels: Iterable[str], poses: Sequence[CoilPose]
+) -> np.ndarray:
+    """The ``(P, 4, 4)`` fixed-offset frame at each electrode, with the handle direction of the
+    pose resting there: the origin ``DISTANCE_MM`` out along the smoothed normal of the skin
+    triangle under the electrode, SimNIBS's convention."""
+    centers = np.stack([subject.electrodes[label] for label in labels])
     handles = centers + 20.0 * np.stack([p.rotation[:, 1] for p in poses])
     return compute_coil_transforms(subject.context, centers, handles, DISTANCE_MM)
 

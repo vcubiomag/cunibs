@@ -18,6 +18,7 @@ estimator can resolve.
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 
@@ -82,7 +83,7 @@ def run(ctx: _run.Context) -> dict:
         subjects, labels, n, n_bootstrap = subjects[:1], labels[:1], 4 * ENSEMBLE, 50
     config = ConductivityUQConfig(n_samples=n, seed=SEED)
 
-    pairs = []
+    pairs: list[dict[str, Any]] = []
     for sid in subjects:
         subject = ctx.data.subject(sid)
         draws = config.draw(np.unique(subject.mesh.tet_tags).tolist())

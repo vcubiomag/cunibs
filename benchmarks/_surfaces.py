@@ -23,7 +23,7 @@ _FACES = np.array([[1, 2, 3], [0, 2, 3], [0, 1, 3], [0, 1, 2]])
 
 def _face_keys(tris: np.ndarray, n_nodes: int) -> np.ndarray:
     """One integer per triangle, the same whatever order its nodes are listed in."""
-    return np.ravel_multi_index(np.sort(tris, axis=1).T, (n_nodes,) * 3)
+    return np.ravel_multi_index(tuple(np.sort(tris, axis=1).T), (n_nodes,) * 3)
 
 
 def area_normals(nodes: np.ndarray, tris: np.ndarray) -> np.ndarray:
@@ -131,7 +131,8 @@ def surface_section(
 
 
 def casing_world(coil: Coil, frame: np.ndarray) -> np.ndarray:
-    """The coil's casing triangles at a pose, in world mm."""
+    """The coil's casing triangles at a pose, in world mm. Every bundled coil has a casing."""
+    assert coil.casing_m is not None
     return 1e3 * coil.casing_m @ frame[:3, :3].T + frame[:3, 3]
 
 
@@ -143,7 +144,7 @@ def deepest_direction(mesh: HeadMesh, coil: Coil, frame: np.ndarray) -> tuple[np
     outermost skin node in each cell. That is enough to say where the casing enters; the depth the
     figures report is the exact clearance."""
     rot = frame[:3, :3]
-    casing = 1e3 * coil.casing_m.reshape(-1, 3)
+    casing = casing_world(coil, np.eye(4)).reshape(-1, 3)
     skin = (mesh.nodes_mm[np.unique(mesh.skin_tris)] - frame[:3, 3]) @ rot
     corner = np.floor(casing[:, :2].min(axis=0))
     at, skin_at = ((np.floor(p[:, :2]) - corner).astype(int) for p in (casing, skin))

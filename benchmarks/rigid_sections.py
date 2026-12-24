@@ -52,7 +52,7 @@ def run(ctx: _run.Context) -> dict:
     for name in COILS:
         coil = _data.load_coil(name)
         (rest,) = _data.placements(subject, labels=(TARGET,), coil=coil)
-        (rigid,) = _data.fixed_offset_frames(subject, [rest])
+        (rigid,) = _data.fixed_offset_frames(subject, (TARGET,), [rest])
         clear = pose_clearances(subject.context, coil, np.stack([rest.matrix, rigid]))
         origin = rigid[:3, 3]
         e1, deep = deepest_direction(mesh, coil, rigid)
@@ -69,5 +69,5 @@ def run(ctx: _run.Context) -> dict:
             **deep,
         }
 
-    np.savez_compressed(ctx.artifact("rigid_sections.npz"), **arrays)
+    np.savez_compressed(ctx.artifact("rigid_sections.npz"), allow_pickle=False, **arrays)
     return values

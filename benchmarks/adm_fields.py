@@ -92,6 +92,7 @@ def run(ctx: _run.Context) -> dict | None:
 
     np.savez_compressed(
         ctx.artifact("adm_fields.npz"),
+        allow_pickle=False,
         nodes_mm=mesh.nodes_mm[used],
         tris=local,
         roi_center_mm=center,

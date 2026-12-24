@@ -32,6 +32,7 @@ per-coil medians exceeds the width of one coil's own bootstrap interval, which
 from __future__ import annotations
 
 from itertools import combinations
+from typing import Any
 
 import numpy as np
 
@@ -66,7 +67,9 @@ def _subject(sid: str, subject: Subject, coils: dict[str, Coil]) -> tuple[list, 
     placements = _data.placements(subject)
     rois = dict(zip(_data.TARGETS, _data.rois(subject), strict=True))
     primary = coils[_data.COIL]
-    cases = [{"subject": sid, "target": t, "modes": {}} for t in _data.TARGETS]
+    cases: list[dict[str, Any]] = [
+        {"subject": sid, "target": t, "modes": {}} for t in _data.TARGETS
+    ]
     magn = [{} for _ in cases]
     for mode in MODES:
         results = subject.iter_simulate(
@@ -117,7 +120,7 @@ def _displacements(cases, groups) -> dict:
 
 
 def _near_ties(cases) -> dict:
-    out = {}
+    out: dict[str, dict[str, Any]] = {}
     for mode in MODES[:3]:
         far = [
             c["modes"][mode]
@@ -126,17 +129,19 @@ def _near_ties(cases) -> dict:
         ]
         out[mode] = {"n": len(far)}
         if far:
-            out[mode]["harmonic_below_own_peak_pct"] = quantiles(
-                [100 * (1 - f["harmonic_at_peak"]) for f in far]
-            )
-            out[mode]["rule_below_own_peak_pct"] = quantiles(
-                [100 * (1 - f["at_harmonic_peak"]) for f in far]
-            )
+            out[mode] |= {
+                "harmonic_below_own_peak_pct": quantiles(
+                    [100 * (1 - f["harmonic_at_peak"]) for f in far]
+                ),
+                "rule_below_own_peak_pct": quantiles(
+                    [100 * (1 - f["at_harmonic_peak"]) for f in far]
+                ),
+            }
     return out
 
 
 def _coil_invariance(sweep, groups, footprints) -> dict:
-    pairs = {}
+    pairs: dict[str, dict[str, Any]] = {}
     for mode in MODES[:3]:
         stats = {
             coil: median_ci([distance(p[mode], p["harmonic"]) for p in peaks], groups)

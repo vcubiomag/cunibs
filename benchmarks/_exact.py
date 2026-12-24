@@ -15,6 +15,7 @@ conductivity ratio. The source is the Dirichlet data on the outer boundary and d
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import cupy as cp
 import cupyx.scipy.sparse as csp
@@ -29,6 +30,10 @@ from cunibs.fem import (
     outer_boundary_nodes,
 )
 from cunibs.mesh import SKIN_SURFACE_TAG, HeadMesh
+
+if TYPE_CHECKING:
+    from cunibs import Recovery
+    from cunibs.fem import SolverContext
 
 MU0_OVER_4PI = 1e-7
 
@@ -361,8 +366,9 @@ def p1_dirichlet(nodes_mm, tets, tags, fixed, values) -> np.ndarray:
     held = cp.asarray(np.where(fixed, values, 0.0))
     b = -free * (a @ held)
     inv_diag = cp.where(free > 0, 1.0 / a.diagonal(), 1.0)
-    op = csl.LinearOperator((n, n), lambda x: free * (a @ (free * x)), dtype=cp.float64)
-    precond = csl.LinearOperator((n, n), lambda x: inv_diag * x, dtype=cp.float64)
+    # CuPy builds its own subclass here, whose signature a type checker does not see.
+    op = csl.LinearOperator((n, n), lambda x: free * (a @ (free * x)), dtype=cp.float64)  # ty:ignore[parameter-already-assigned]
+    precond = csl.LinearOperator((n, n), lambda x: inv_diag * x, dtype=cp.float64)  # ty:ignore[parameter-already-assigned]
     x, info = csl.cg(op, b, rtol=1e-13, atol=0.0, maxiter=50_000, M=precond)
     if info != 0:
         raise RuntimeError("the manufactured-solution solve did not converge")
@@ -379,7 +385,7 @@ class Solved:
     """
 
     problem: Planar | Shell
-    ctx: object
+    ctx: SolverContext
     nodes: np.ndarray
     tets: np.ndarray
     tags: np.ndarray
@@ -404,7 +410,7 @@ class Solved:
         self.at_interface = off & self.problem.on_interface(self.nodes[self.slot_node])
         self.interior = off & ~self.at_interface
 
-    def recover(self, mode: str) -> np.ndarray:
+    def recover(self, mode: Recovery) -> np.ndarray:
         """``mode``'s field on the tissue slots; a node-valued rule repeats its value per tissue."""
         op = ensure_recovery(self.ctx, mode)
         no_source = cp.zeros((len(self.nodes), 1, 3), cp.float32)
