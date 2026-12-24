@@ -173,12 +173,12 @@ void launch_dadt_block(const double3* pos_m, const double3* mom, const double* t
                        float didt, cudaStream_t stream) {
     if (n_dip <= 0 || k <= 0 || n_nodes <= 0) return;
     const std::int64_t placed = static_cast<std::int64_t>(k) * n_dip;
-    const auto s = scratch_alloc<float4>(placed, stream, "dadt", "positions");
-    const auto m = scratch_alloc<float4>(placed, stream, "dadt", "moments");
-    const auto h = scratch_alloc<float2>(placed, stream, "dadt", "moments");
-    const auto flat = scratch_alloc<float4>(placed, stream, "dadt", "moments");
-    const auto general = scratch_alloc<int>(1, stream, "dadt", "flag");
-    zero_async(general.get(), 1, stream, "dadt", "flag");
+    const auto s = scratch_alloc<float4>(placed, stream);
+    const auto m = scratch_alloc<float4>(placed, stream);
+    const auto h = scratch_alloc<float2>(placed, stream);
+    const auto flat = scratch_alloc<float4>(placed, stream);
+    const auto general = scratch_alloc<int>(1, stream);
+    zero_async(general.get(), 1, stream);
     const Placed dip{s.get(), m.get(), h.get(), flat.get(), general.get()};
     launch_threads(placed, place_dipoles_kernel, stream, pos_m, mom, transforms, n_dip, k, dip);
     const dim3 grid(grid_for(grid_for(n_nodes, kNodesPerThread), kDadtBlock), k);

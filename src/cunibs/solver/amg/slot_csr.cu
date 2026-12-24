@@ -57,32 +57,30 @@ __global__ void slot_fill_kernel(Csr a, const float* __restrict__ row_scale,
 
 template <typename V>
 SlotCsr<V> build_slot_csr(const Csr& a, const float* row_scale, bool with_terms,
-                          cudaStream_t stream, const char* origin) {
+                          cudaStream_t stream) {
     if (a.n > kSlotMaxColumns) {
         throw std::invalid_argument("slot CSR: too many columns for a far pair to address");
     }
     const std::size_t entries = static_cast<std::size_t>(a.n) + 1;
-    const auto counts = scratch_alloc<int>(entries, stream, origin, "slot counts");
+    const auto counts = scratch_alloc<int>(entries, stream);
     launch_threads(a.n, slot_count_kernel, stream, a, counts.get());
     SlotCsr<V> out;
-    out.ptr = device_alloc<int>(entries, origin, "slot ptr");
+    out.ptr = device_alloc<int>(entries);
     // The products read whole aligned quads, so an array ends on one, and what it holds past the
     // last slot is zero.
-    const int slots = whole_quads(scan_counts(a.n, counts.get(), out.ptr.get(), stream, origin));
-    const auto alloc = [&]<typename T>(DeviceBuffer<T>& buffer, const char* what) {
-        buffer = device_alloc<T>(slots, origin, what);
-        zero_async(buffer.get(), slots, stream, origin, what);
+    const int slots = whole_quads(scan_counts(a.n, counts.get(), out.ptr.get(), stream));
+    const auto alloc = [&]<typename T>(DeviceBuffer<T>& buffer) {
+        buffer = device_alloc<T>(slots);
+        zero_async(buffer.get(), slots, stream);
     };
-    alloc(out.cols, "slot cols");
-    alloc(out.vals, "slot values");
-    if (with_terms) alloc(out.terms, "slot terms");
+    alloc(out.cols);
+    alloc(out.vals);
+    if (with_terms) alloc(out.terms);
     launch_threads(a.n, slot_fill_kernel<V>, stream, a, row_scale, out.ptr.get(), out.cols.get(),
                    out.vals.get(), out.terms.get());
-    sync_stream(stream, origin, "slots");
+    sync_stream(stream);
     return out;
 }
 
-template SlotCsr<float> build_slot_csr(const Csr&, const float*, bool, cudaStream_t,
-                                       const char*);
-template SlotCsr<__half> build_slot_csr(const Csr&, const float*, bool, cudaStream_t,
-                                        const char*);
+template SlotCsr<float> build_slot_csr(const Csr&, const float*, bool, cudaStream_t);
+template SlotCsr<__half> build_slot_csr(const Csr&, const float*, bool, cudaStream_t);

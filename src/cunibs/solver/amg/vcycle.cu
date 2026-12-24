@@ -188,13 +188,7 @@ __global__ void __launch_bounds__(kBlock)
     store_row<K>(x, row, sum);
 }
 
-constexpr const char* kOrigin = "V-cycle";
 constexpr const char* kBadK = "V-cycle supports k in {1, 2, 4, 8}";
-
-template <typename T>
-DeviceBuffer<T> clone(const T* src, std::size_t count, cudaStream_t stream, const char* what) {
-    return device_clone<T>(src, count, stream, kOrigin, what);
-}
 
 }  // namespace
 
@@ -211,14 +205,14 @@ void NativeVCycle::add_level(const Csr& a, int n_coarse, const float* dinv, int 
     l.n = n;
     l.n_coarse = n_coarse;
     // D is the l1 diagonal, so the values of D^-1 A are at most one in size and fp16 holds them.
-    l.a = build_slot_csr<__half>(a, dinv, false, stream, kOrigin);
-    l.dinv = clone(dinv, n, stream, "level dinv");
+    l.a = build_slot_csr<__half>(a, dinv, false, stream);
+    l.dinv = device_clone(dinv, n, stream);
     const std::size_t rows = n, coarse_rows = n_coarse;
-    l.p = {clone(p_ptr, rows + 1, stream, "P ptr"), clone(p_cols, p_nnz, stream, "P cols"),
-           clone(p_vals, p_nnz, stream, "P vals")};
-    l.r = {clone(r_ptr, coarse_rows + 1, stream, "R ptr"), clone(r_cols, p_nnz, stream, "R cols"),
-           clone(r_vals, p_nnz, stream, "R vals")};
-    sync_stream(stream, kOrigin, "level");
+    l.p = {device_clone(p_ptr, rows + 1, stream), device_clone(p_cols, p_nnz, stream),
+           device_clone(p_vals, p_nnz, stream)};
+    l.r = {device_clone(r_ptr, coarse_rows + 1, stream), device_clone(r_cols, p_nnz, stream),
+           device_clone(r_vals, p_nnz, stream)};
+    sync_stream(stream);
     levels_.push_back(std::move(l));
 }
 
@@ -227,9 +221,9 @@ void NativeVCycle::set_coarse(int n, const __half* ainv, const float* scale, cud
     if (!levels_.empty() && levels_.back().n_coarse != n) {
         throw std::invalid_argument("V-cycle: a level must have its parent's coarse size");
     }
-    auto rows = clone(ainv, static_cast<std::size_t>(n) * n, stream, "coarse inverse");
-    auto scales = clone(scale, n, stream, "coarse scale");
-    sync_stream(stream, kOrigin, "coarse inverse");
+    auto rows = device_clone(ainv, static_cast<std::size_t>(n) * n, stream);
+    auto scales = device_clone(scale, n, stream);
+    sync_stream(stream);
     coarse_ainv_ = std::move(rows);
     coarse_scale_ = std::move(scales);
     coarse_n_ = n;
@@ -239,9 +233,7 @@ void NativeVCycle::ensure_block_buffers(int k) {
     if (block_k_ >= k) return;
     // Until every allocation has succeeded the buffers fit no width.
     block_k_ = 0;
-    const auto rows = [&](int n) {
-        return device_alloc<float>(static_cast<std::size_t>(n) * k, kOrigin, "work buffer");
-    };
+    const auto rows = [&](int n) { return device_alloc<float>(static_cast<std::size_t>(n) * k); };
     for (Level& l : levels_) {
         if (&l != &levels_.front()) l.b = rows(l.n);
         l.x = rows(l.n);

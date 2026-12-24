@@ -29,7 +29,7 @@ struct SlotCsr {
 // drop its arrays.
 template <typename V>
 SlotCsr<V> build_slot_csr(const Csr& a, const float* row_scale, bool with_terms,
-                          cudaStream_t stream, const char* origin);
+                          cudaStream_t stream);
 
 // What a kernel reads of an operator. A plain operator's slots carry the matrix's own values. An
 // affine one's carry its parts', `terms` naming each slot's part t and sigma[t][c] the coefficient

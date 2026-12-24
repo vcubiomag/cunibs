@@ -477,7 +477,7 @@ void launch_lattice_sample(const SourceTree& tree, float theta, unsigned char* n
         launch_threads<kShares * kWarp>(std::int64_t{n_blocks} * kShares * kWarp,
                                         lattice_sample_kernel<D>, stream, tree, theta, levels,
                                         n_levels, need, std::bit_cast<Affine>(to_tree), q);
-        zero_async(need, static_cast<std::size_t>(n_nodes), stream, "lattice_sample", "need");
+        zero_async(need, static_cast<std::size_t>(n_nodes), stream);
         launch_threads(n_nodes * 8, lattice_refine_kernel<D>, stream, levels, n_levels, n_nodes, q,
                        fine);
     });
@@ -489,8 +489,7 @@ void launch_adjoint_records(const double* lam, const int4* tet_nodes, const floa
                             const int* order, const float3* src, int n_src, float* rec, int n_dir,
                             cudaStream_t stream) {
     dispatch<kTargetDirections>(n_dir, "adjoint_records: n_dir must be 1 or 3", [&]<int D>() {
-        const ScratchBuffer<float4> w = scratch_alloc<float4>(
-            static_cast<std::size_t>(n_tet) * D, stream, "adjoint_records", "elements");
+        const auto w = scratch_alloc<float4>(static_cast<std::size_t>(n_tet) * D, stream);
         launch_threads(n_tet, adjoint_element_kernel<D>, stream, lam, tet_nodes, g, neg_vc, n_tet,
                        w.get());
         launch_threads(n_elem, adjoint_target_kernel<D>, stream, elem, alpha, dirs, n_elem,

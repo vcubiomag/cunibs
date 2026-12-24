@@ -121,29 +121,28 @@ __global__ void join_kernel(Csr a, const int* __restrict__ links,
 }  // namespace
 
 int aggregate_rows(const Csr& a, float* dinv, int* aggregates, cudaStream_t stream) {
-    constexpr const char* kOrigin = "aggregate_rows";
     const int n = a.n;
-    const ScratchBuffer<int> links = scratch_alloc<int>(a.nnz, stream, kOrigin, "links");
-    const ScratchBuffer<unsigned> state = scratch_alloc<unsigned>(n, stream, kOrigin, "states");
-    const ScratchBuffer<unsigned> next_to = scratch_alloc<unsigned>(n, stream, kOrigin, "roots");
     const std::size_t counts = static_cast<std::size_t>(n) + 1;
-    const ScratchBuffer<int> is_root = scratch_alloc<int>(counts, stream, kOrigin, "root flags");
-    const ScratchBuffer<int> rank = scratch_alloc<int>(counts, stream, kOrigin, "root ranks");
-    const ScratchBuffer<int> undecided = scratch_alloc<int>(1, stream, kOrigin, "flag");
+    const auto links = scratch_alloc<int>(a.nnz, stream);
+    const auto state = scratch_alloc<unsigned>(n, stream);
+    const auto next_to = scratch_alloc<unsigned>(n, stream);
+    const auto is_root = scratch_alloc<int>(counts, stream);
+    const auto rank = scratch_alloc<int>(counts, stream);
+    const auto undecided = scratch_alloc<int>(1, stream);
 
     launch_threads(n, l1_dinv_kernel, stream, a, dinv);
     launch_threads(n, link_kernel, stream, a, dinv, links.get(), state.get());
     // The last round decides nothing, so its first pass has seen every root and leaves in next_to
     // the one each row is next to.
     do {
-        zero_async(undecided.get(), 1, stream, kOrigin, "flag");
+        zero_async(undecided.get(), 1, stream);
         launch_threads(n, greatest_kernel, stream, n, a.row_ptr, links.get(), state.get(),
                        next_to.get());
         launch_threads(n, settle_kernel, stream, n, a.row_ptr, links.get(), next_to.get(),
                        state.get(), is_root.get(), undecided.get());
-    } while (read_back(undecided.get(), stream, kOrigin, "flag"));
+    } while (read_back(undecided.get(), stream));
 
-    const int n_coarse = scan_counts(n, is_root.get(), rank.get(), stream, kOrigin);
+    const int n_coarse = scan_counts(n, is_root.get(), rank.get(), stream);
     launch_threads(n, join_kernel, stream, a, links.get(), next_to.get(), rank.get(), aggregates);
     return n_coarse;
 }

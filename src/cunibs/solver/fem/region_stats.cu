@@ -267,8 +267,7 @@ void launch_region_stats(const Pack<const float>& fields, int k, int n, const in
 
     auto* const per_field = static_cast<FieldWork*>(work);
     const auto clear = [&](void* p, std::size_t bytes) {
-        check_cuda(cudaMemset2DAsync(p, sizeof(FieldWork), 0, bytes, k, stream), "region_stats",
-                   "clear");
+        check_cuda(cudaMemset2DAsync(p, sizeof(FieldWork), 0, bytes, k, stream));
     };
     clear(per_field->select, sizeof(per_field->select));
     for (int digit = kDigits - 1; digit >= 0; --digit) {

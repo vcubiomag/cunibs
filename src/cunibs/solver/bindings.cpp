@@ -131,7 +131,7 @@ public:
     NativeCall() : exceptions_(std::uncaught_exceptions()) { (void)cudaGetLastError(); }
     ~NativeCall() noexcept(false) {
         if (std::uncaught_exceptions() == exceptions_) {
-            check_cuda(cudaGetLastError(), "native", "launch");
+            check_cuda(cudaGetLastError());
         }
     }
 

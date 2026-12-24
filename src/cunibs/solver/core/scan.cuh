@@ -7,9 +7,8 @@
 // Exclusive scan of counts[0, n) into the (n + 1)-entry ptr, returning the total, which is the
 // length the caller allocates the next array at. counts holds n + 1 entries, the last of which
 // this zeroes. Synchronises the stream to read the total.
-inline int scan_counts(int n, int* counts, int* ptr, cudaStream_t stream, const char* origin) {
-    zero_async(counts + n, 1, stream, origin, "scan tail");
-    check_cuda(cub::DeviceScan::ExclusiveSum(counts, ptr, n + 1, cuda::stream_ref{stream}), origin,
-               "scan");
-    return read_back(ptr + n, stream, origin, "scan total");
+inline int scan_counts(int n, int* counts, int* ptr, cudaStream_t stream) {
+    zero_async(counts + n, 1, stream);
+    check_cuda(cub::DeviceScan::ExclusiveSum(counts, ptr, n + 1, cuda::stream_ref{stream}));
+    return read_back(ptr + n, stream);
 }

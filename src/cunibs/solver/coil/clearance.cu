@@ -244,26 +244,25 @@ std::array<double, 3> shortest_push(const CasingContact* contacts, int n, double
 // than reach by pose, in an order the inputs fix.
 std::vector<CasingContact> measure(const Scalp& scalp, const PosedCasing& casing, float* within,
                                    float reach, cudaStream_t stream) {
-    constexpr const char* kOrigin = "casing_pairs";
     const int n = checked_count(casing);
     const std::size_t counts = static_cast<std::size_t>(n) + 1;
-    const auto count = scratch_alloc<int>(counts, stream, kOrigin, "pair counts");
-    const auto ptr = scratch_alloc<int>(counts, stream, kOrigin, "pair offsets");
+    const auto count = scratch_alloc<int>(counts, stream);
+    const auto ptr = scratch_alloc<int>(counts, stream);
     launch_threads(n, casing_pairs_kernel<false>, stream, scalp, casing, within, count.get(),
                    nullptr);
-    const int n_pairs = scan_counts(n, count.get(), ptr.get(), stream, kOrigin);
+    const int n_pairs = scan_counts(n, count.get(), ptr.get(), stream);
     if (n_pairs == 0) return {};
-    const auto pairs = scratch_alloc<int2>(n_pairs, stream, kOrigin, "pairs");
-    const auto found = scratch_alloc<CasingContact>(n_pairs, stream, kOrigin, "contacts");
-    const auto n_found = scratch_alloc<int>(1, stream, kOrigin, "contact count");
-    zero_async(n_found.get(), 1, stream, kOrigin, "contact count");
+    const auto pairs = scratch_alloc<int2>(n_pairs, stream);
+    const auto found = scratch_alloc<CasingContact>(n_pairs, stream);
+    const auto n_found = scratch_alloc<int>(1, stream);
+    zero_async(n_found.get(), 1, stream);
     launch_threads(n, casing_pairs_kernel<true>, stream, scalp, casing, within, ptr.get(),
                    pairs.get());
     launch_threads(n_pairs, casing_measure_kernel, stream, scalp, casing, pairs.get(), n_pairs,
                    reach, within, found.get(), n_found.get());
-    std::vector<CasingContact> out(read_back(n_found.get(), stream, kOrigin, "contact count"));
-    copy_async(out.data(), found.get(), out.size(), stream, kOrigin, "contacts");
-    sync_stream(stream, kOrigin, "contacts");
+    std::vector<CasingContact> out(read_back(n_found.get(), stream));
+    copy_async(out.data(), found.get(), out.size(), stream);
+    sync_stream(stream);
     std::ranges::sort(out, {}, &CasingContact::pair);
     return out;
 }
@@ -272,9 +271,9 @@ std::vector<CasingContact> measure(const Scalp& scalp, const PosedCasing& casing
 
 std::vector<CasingPush> launch_casing_push(const Scalp& scalp, const PosedCasing& casing,
                                            double clearance, float reach, cudaStream_t stream) {
-    const auto within = scratch_alloc<float>(casing.n_poses, stream, "casing_push", "reach");
+    const auto within = scratch_alloc<float>(casing.n_poses, stream);
     const std::vector<float> reaches(casing.n_poses, reach);
-    copy_async(within.get(), reaches.data(), reaches.size(), stream, "casing_push", "reach");
+    copy_async(within.get(), reaches.data(), reaches.size(), stream);
     const std::vector<CasingContact> found = measure(scalp, casing, within.get(), reach, stream);
     std::vector<CasingPush> out(casing.n_poses, {std::numeric_limits<float>::infinity(), {}});
     for (auto from = found.begin(); from != found.end();) {

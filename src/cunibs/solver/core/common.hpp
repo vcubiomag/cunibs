@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <source_location>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -63,13 +64,17 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-inline void check_cuda(cudaError_t err, const char* origin, const char* what) {
+// The call to name in an error. The helpers below pass their caller's on, since their own says
+// nothing.
+using Where = std::source_location;
+
+inline void check_cuda(cudaError_t err, Where at = Where::current()) {
     if (err == cudaSuccess) return;
     // A failed call also leaves the error as the thread's last one, which the next launch check
     // would otherwise report as its own once the caller has recovered from this one.
     (void)cudaGetLastError();
-    const std::string message =
-        std::string(origin) + " CUDA error (" + what + "): " + cudaGetErrorString(err);
+    const std::string message = std::string("CUDA error in ") + at.function_name() + ", line " +
+                                std::to_string(at.line()) + ": " + cudaGetErrorString(err);
     if (err == cudaErrorMemoryAllocation) throw CudaOutOfMemory(message);
     throw std::runtime_error(message);
 }
@@ -121,62 +126,60 @@ using ScratchBuffer = std::unique_ptr<T, detail::FreeAsync>;
 
 // Unified addressing lets the runtime tell host from device memory, so copies name no direction.
 template <typename T>
-void copy_async(T* dst, const T* src, std::size_t count, cudaStream_t stream, const char* origin,
-                const char* what) {
-    check_cuda(cudaMemcpyAsync(dst, src, count * sizeof(T), cudaMemcpyDefault, stream), origin,
-               what);
+void copy_async(T* dst, const T* src, std::size_t count, cudaStream_t stream,
+                Where at = Where::current()) {
+    check_cuda(cudaMemcpyAsync(dst, src, count * sizeof(T), cudaMemcpyDefault, stream), at);
 }
 
 template <typename T>
-void zero_async(T* dst, std::size_t count, cudaStream_t stream, const char* origin,
-                const char* what) {
-    check_cuda(cudaMemsetAsync(dst, 0, count * sizeof(T), stream), origin, what);
+void zero_async(T* dst, std::size_t count, cudaStream_t stream, Where at = Where::current()) {
+    check_cuda(cudaMemsetAsync(dst, 0, count * sizeof(T), stream), at);
 }
 
 // A failed launch reports itself only through the thread's last error, so it is read wherever the
 // host waits for the device: whatever the host reads back after this came from launches that ran.
 // Launches the host never waits on are covered by the native call's check on return.
-inline void sync_stream(cudaStream_t stream, const char* origin, const char* what) {
-    check_cuda(cudaGetLastError(), origin, what);
-    check_cuda(cudaStreamSynchronize(stream), origin, what);
+inline void sync_stream(cudaStream_t stream, Where at = Where::current()) {
+    check_cuda(cudaGetLastError(), at);
+    check_cuda(cudaStreamSynchronize(stream), at);
 }
 
 // One value the host needs before it can go on, such as a count to size an allocation by.
 template <typename T>
-T read_back(const T* src, cudaStream_t stream, const char* origin, const char* what) {
+T read_back(const T* src, cudaStream_t stream, Where at = Where::current()) {
     T host{};
-    copy_async(&host, src, 1, stream, origin, what);
-    sync_stream(stream, origin, what);
+    copy_async(&host, src, 1, stream, at);
+    sync_stream(stream, at);
     return host;
 }
 
 template <typename T>
-DeviceBuffer<T> device_alloc(std::size_t count, const char* origin, const char* what) {
+DeviceBuffer<T> device_alloc(std::size_t count, Where at = Where::current()) {
     T* ptr = nullptr;
-    check_cuda(cudaMalloc(&ptr, count * sizeof(T)), origin, what);
+    check_cuda(cudaMalloc(&ptr, count * sizeof(T)), at);
     return DeviceBuffer<T>(ptr);
 }
 
 // Ordered on `stream`; the caller synchronises it before releasing src.
 template <typename T>
 DeviceBuffer<T> device_clone(const T* src, std::size_t count, cudaStream_t stream,
-                             const char* origin, const char* what) {
-    DeviceBuffer<T> buf = device_alloc<T>(count, origin, what);
-    copy_async(buf.get(), src, count, stream, origin, what);
+                             Where at = Where::current()) {
+    DeviceBuffer<T> buf = device_alloc<T>(count, at);
+    copy_async(buf.get(), src, count, stream, at);
     return buf;
 }
 
 template <typename T>
-ScratchBuffer<T> scratch_alloc(std::size_t count, cudaStream_t stream, const char* origin,
-                               const char* what) {
+ScratchBuffer<T> scratch_alloc(std::size_t count, cudaStream_t stream,
+                               Where at = Where::current()) {
     T* ptr = nullptr;
-    check_cuda(cudaMallocAsync(&ptr, count * sizeof(T), stream), origin, what);
+    check_cuda(cudaMallocAsync(&ptr, count * sizeof(T), stream), at);
     return ScratchBuffer<T>(ptr, detail::FreeAsync{stream});
 }
 
 template <typename T>
-PinnedBuffer<T> pinned_alloc(std::size_t count, const char* origin, const char* what) {
+PinnedBuffer<T> pinned_alloc(std::size_t count, Where at = Where::current()) {
     T* ptr = nullptr;
-    check_cuda(cudaMallocHost(&ptr, count * sizeof(T)), origin, what);
+    check_cuda(cudaMallocHost(&ptr, count * sizeof(T)), at);
     return PinnedBuffer<T>(ptr);
 }

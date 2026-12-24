@@ -501,10 +501,10 @@ void launch_contact_evolve(EvolveRun* runs, int n_runs, const EvolveSettings& se
                            const CoilField& field, int n_dir, int n_gen, cudaStream_t stream) {
     const Strategy K = strategy(settings.population);
     const int n = n_runs * settings.population;
-    const auto cand = scratch_alloc<float>(n * kDim, stream, "contact_evolve", "candidates");
-    const auto params = scratch_alloc<float>(n * kDim, stream, "contact_evolve", "poses");
-    const auto rests = scratch_alloc<float4>(3 * n, stream, "contact_evolve", "resting poses");
-    const auto score = scratch_alloc<float>(n, stream, "contact_evolve", "scores");
+    const auto cand = scratch_alloc<float>(n * kDim, stream);
+    const auto params = scratch_alloc<float>(n * kDim, stream);
+    const auto rests = scratch_alloc<float4>(3 * n, stream);
+    const auto score = scratch_alloc<float>(n, stream);
     dispatch<kTargetDirections>(n_dir, "contact_evolve: n_dir must be 1 or 3", [&]<int D>() {
         for (int g = 0; g < n_gen; ++g) {
             launch_threads(n, evolve_draw_kernel, stream, runs, n_runs, settings, g == 0,

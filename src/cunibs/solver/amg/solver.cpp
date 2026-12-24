@@ -14,21 +14,13 @@ namespace {
 // How far a stage takes a column's recurrence below the true residual it started from.
 constexpr double kStageDrop = 1e-6;
 
-constexpr const char* kOrigin = "solver";
-
-template <typename T>
-void copy(T* dst, const T* src, std::size_t count, cudaStream_t stream, const char* what) {
-    copy_async(dst, src, count, stream, kOrigin, what);
-}
-
 }  // namespace
 
 AffineTerms::AffineTerms(const Csr& parts, cudaStream_t stream)
     : n_(parts.n),
       n_terms_(parts.n_parts),
-      slots_(build_slot_csr<float>(parts, nullptr, true, stream, kOrigin)),
-      sigma_(device_alloc<float>(static_cast<std::size_t>(n_terms_) * kMaxStageBlock, kOrigin,
-                                 "sigma")) {}
+      slots_(build_slot_csr<float>(parts, nullptr, true, stream)),
+      sigma_(device_alloc<float>(static_cast<std::size_t>(n_terms_) * kMaxStageBlock)) {}
 
 SlotOperator AffineTerms::at(const double* sigma, int k, cudaStream_t stream) {
     std::vector<float> by_term(static_cast<std::size_t>(n_terms_) * kMaxStageBlock);
@@ -38,18 +30,18 @@ SlotOperator AffineTerms::at(const double* sigma, int k, cudaStream_t stream) {
         }
     }
     // A copy from pageable memory has read it by the time it returns.
-    copy(sigma_.get(), by_term.data(), by_term.size(), stream, "copy(sigma)");
+    copy_async(sigma_.get(), by_term.data(), by_term.size(), stream);
     return {slots_.ptr.get(), slots_.cols.get(), slots_.vals.get(), slots_.terms.get(),
             sigma_.get()};
 }
 
 PcgAmgSolver::PcgAmgSolver(const Csr& a, cudaStream_t stream)
     : n_(a.n),
-      slots_(build_slot_csr<float>(a, nullptr, false, stream, kOrigin)),
-      scalars_(device_alloc<double>(4 * kMaxStageBlock, kOrigin, "scalars")),
-      steps_(device_alloc<float>(2 * kMaxStageBlock, kOrigin, "steps")),
-      host_(pinned_alloc<double>(3 * kMaxStageBlock, kOrigin, "host scalars")),
-      host_alpha_(pinned_alloc<float>(kMaxStageBlock, kOrigin, "host alpha")) {}
+      slots_(build_slot_csr<float>(a, nullptr, false, stream)),
+      scalars_(device_alloc<double>(4 * kMaxStageBlock)),
+      steps_(device_alloc<float>(2 * kMaxStageBlock)),
+      host_(pinned_alloc<double>(3 * kMaxStageBlock)),
+      host_alpha_(pinned_alloc<float>(kMaxStageBlock)) {}
 
 SlotOperator PcgAmgSolver::matrix(AffineTerms* terms, const double* sigma, int k,
                                   cudaStream_t stream) const {
@@ -63,7 +55,7 @@ void PcgAmgSolver::apply(const float* X, float* Y, int k, cudaStream_t stream, A
     const std::scoped_lock lock(mutex_);
     ensure_block_buffers(k);
     launch_cg_apply(n_, k, matrix(terms, sigma, k, stream), X, Y, partials_.get(), stream);
-    sync_stream(stream, kOrigin, "apply");
+    sync_stream(stream);
 }
 
 void PcgAmgSolver::ensure_block_buffers(int k) {
@@ -74,12 +66,11 @@ void PcgAmgSolver::ensure_block_buffers(int k) {
     // Until every allocation has succeeded the buffers fit no width.
     block_k_ = 0;
     const std::size_t nk = static_cast<std::size_t>(n_) * k;
-    r_ = device_alloc<float>(nk, kOrigin, "r");
-    z_ = device_alloc<float>(nk, kOrigin, "z");
-    p_ = device_alloc<float>(nk, kOrigin, "p");
-    ap_ = device_alloc<float>(nk, kOrigin, "Ap");
-    partials_ = device_alloc<double>(static_cast<std::size_t>(cg_partials(n_)) * k, kOrigin,
-                                     "partials");
+    r_ = device_alloc<float>(nk);
+    z_ = device_alloc<float>(nk);
+    p_ = device_alloc<float>(nk);
+    ap_ = device_alloc<float>(nk);
+    partials_ = device_alloc<double>(static_cast<std::size_t>(cg_partials(n_)) * k);
     block_k_ = k;
 }
 
@@ -111,8 +102,8 @@ PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, doub
     float* const h_alpha = host_alpha_.get();
 
     const auto read_rr = [&] {
-        copy(h_rr, rr, k, stream, "copy(rr)");
-        sync_stream(stream, kOrigin, "rr");
+        copy_async(h_rr, rr, k, stream);
+        sync_stream(stream);
     };
     const auto residual = [&](const double* x) {
         launch_cg_residual(n_, k, a, B, mean, x, r, partials, rr, stream);
@@ -122,21 +113,21 @@ PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, doub
     launch_cg_mean(n_, k, B, partials, mean, stream);
     residual(nullptr);
     const std::vector<double> bb(h_rr, h_rr + k);
-    zero_async(X, nk, stream, kOrigin, "zero(x)");
+    zero_async(X, nk, stream);
     // An iteration starts by adding alpha p to x, so a start is a p already stepped along: X0 with
     // a step of one, or nothing. A zero b's solution is zero wherever it was to start.
     const auto pend = [&](bool step) {
         for (int c = 0; c < k; ++c) h_alpha[c] = step && bb[c] > 0.0 ? 1.f : 0.f;
-        copy(alpha, h_alpha, k, stream, "copy(alpha)");
+        copy_async(alpha, h_alpha, k, stream);
     };
     pend(X0 != nullptr);
     if (X0 != nullptr) {
-        copy(p, X0, nk, stream, "copy(X0)");
+        copy_async(p, X0, nk, stream);
         launch_cg_apply(n_, k, a, p, ap, partials, stream);
         launch_cg_update_r(n_, k, alpha, ap, r, partials, rr, stream);
         read_rr();
     } else {
-        zero_async(p, nk, stream, kOrigin, "zero(p)");
+        zero_async(p, nk, stream);
     }
 
     PcgResult out{0, std::vector<double>(k), std::vector<int>(k, 0)};
@@ -164,8 +155,8 @@ PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, doub
         }
         // x does not hold a start yet, and its residual is still to be confirmed.
         if (done && !start) return out;
-        copy(target, h_target, k, stream, "copy(target)");
-        copy(rz, h_rz, k, stream, "copy(rz)");
+        copy_async(target, h_target, k, stream);
+        copy_async(rz, h_rz, k, stream);
         watch();
         while (any_running() && out.iterations < max_iters) {
             preconditioner.apply(k, r, z, partials, stream);
