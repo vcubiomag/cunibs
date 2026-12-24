@@ -14,39 +14,6 @@ namespace {
 // on a GeForce part.
 constexpr int kRowsPerThread = 8;
 
-// (A x)_row in fp32.
-template <int K, bool AFFINE>
-__device__ __forceinline__ auto row_product(const SlotOperator& a, const RowLane<K, kFineTpr>& at,
-                                            const float* __restrict__ x) {
-    constexpr int kColumns = RowLane<K, kFineTpr>::kColumns;
-    const auto product = [&](auto&& weights) {
-        return at.sum([&](int s) {
-            return slot_sum<kFineTpr>(
-                a.cols, a.ptr[at.row], a.ptr[at.row + 1], at.row, s,
-                [&](int node) { return at.load(x, node); }, weights);
-        });
-    };
-    if constexpr (AFFINE) {
-        return product([&](int j) {
-            return [&, v = Quad<float4>(a.vals + j), term = Quad<uchar4>(a.terms + j)](int u) {
-                auto w = load_row<kColumns>(a.sigma,
-                                            term[u] * (kMaxStageBlock / kColumns) + at.half);
-#pragma unroll
-                for (int c = 0; c < kColumns; ++c) w[c] *= v[u];
-                return w;
-            };
-        });
-    } else {
-        return product([&](int j) {
-            return [v = Quad<float4>(a.vals + j)](int u) {
-                cuda::std::array<float, kColumns> w;
-                w.fill(v[u]);
-                return w;
-            };
-        });
-    }
-}
-
 // The total of column c's partials, in thread 0.
 __device__ __forceinline__ double column_total(const double* __restrict__ partials, int n_blocks,
                                                int c) {
@@ -117,18 +84,55 @@ __global__ void __launch_bounds__(kBlock)
     block_partials<K>(energy, partials + std::int64_t{K} * n_blocks, n_blocks);
 }
 
+// y = A x in fp32, and the partials of x . y. A thread carries at most four columns, which is what
+// one load returns. The two threads of a row of eight take half its columns each and both shares of
+// its slots, so they read each cache line once between them where one thread would read it twice.
 template <int K, bool AFFINE>
 __global__ void __launch_bounds__(kBlock)
     apply_kernel(int n, SlotOperator a, const float* __restrict__ x, float* __restrict__ y,
                  double* __restrict__ partials, int n_blocks) {
-    const RowLane<K, kFineTpr> at(n);
-    const auto sum = row_product<K, AFFINE>(a, at, x);
-    typename RowLane<K, kFineTpr>::Values dot{};
-    if (at.leads()) {
-        at.store(y, sum);
-        const auto xv = at.load(x, at.row);
+    constexpr int kColumns = K < 4 ? K : 4;
+    constexpr int kHalves = K / kColumns;
+    static_assert(kHalves == 1 || kHalves == kFineTpr);
+    using Values = cuda::std::array<float, kColumns>;
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int row = i / kFineTpr, lane = i % kFineTpr;
+    const int half = lane % kHalves;
+    const auto load = [&](int node) {
+        return load_row<kColumns>(x, std::int64_t{node} * kHalves + half);
+    };
+    const auto weights = [&](int j) {
+        const Quad<float4> v(a.vals + j);
+        if constexpr (AFFINE) {
+            return [&a, half, v, term = Quad<uchar4>(a.terms + j)](int u) {
+                Values w = load_row<kColumns>(a.sigma,
+                                              term[u] * (kMaxStageBlock / kColumns) + half);
 #pragma unroll
-        for (int c = 0; c < at.kColumns; ++c) dot[c] = xv[c] * sum[c];
+                for (int c = 0; c < kColumns; ++c) w[c] *= v[u];
+                return w;
+            };
+        } else {
+            return [v](int u) {
+                Values w;
+                w.fill(v[u]);
+                return w;
+            };
+        }
+    };
+    const auto share = [&](int s) {
+        return slot_sum<kFineTpr>(a.cols, a.ptr[row], a.ptr[row + 1], row, s, load, weights);
+    };
+    Values sum{}, dot{};
+    if (row < n) {
+        sum = share(kHalves == 1 ? lane : 0);
+        if constexpr (kHalves == 2) sum = SumEach{}(sum, share(1));
+    }
+    if constexpr (kHalves == 1) warp_reduce_sum<kFineTpr>(sum);
+    if (row < n && lane < kHalves) {
+        store_row<kColumns>(y, std::int64_t{row} * kHalves + half, sum);
+        const Values xv = load(row);
+#pragma unroll
+        for (int c = 0; c < kColumns; ++c) dot[c] = xv[c] * sum[c];
     }
     block_partials<K>(dot, partials, n_blocks);
 }

@@ -86,61 +86,11 @@ __device__ __forceinline__ auto slot_sum(const std::int16_t* __restrict__ cols, 
     return sum;
 }
 
-// A thread's part in a kernel that sums over the entries of each of n rows, for K columns with TPR
-// threads to a row. A thread carries at most four columns, which is what one load returns. A row of
-// eight is split between adjacent threads, which then read each cache line once between them where
-// one thread would read it twice, and each takes two threads' shares of the entries. So a column's
-// sum has the same order at every K, and a placement the same field at every block width.
-template <int K, int TPR>
-struct RowLane {
-    static constexpr int kColumns = K < 4 ? K : 4;
-    static constexpr int kHalves = K / kColumns;
-    using Values = cuda::std::array<float, kColumns>;
-
-    int row, lane, half;
-    bool in;
-
-    __device__ __forceinline__ explicit RowLane(int n) {
-        const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-        row = i / TPR;
-        lane = i % TPR;
-        half = lane % kHalves;
-        in = row < n;
-    }
-
-    // The thread's columns of node's row of a (n, K) array.
-    __device__ __forceinline__ Values load(const float* p, int node) const {
-        return load_row<kColumns>(p, std::int64_t{node} * kHalves + half);
-    }
-    __device__ __forceinline__ void store(float* p, const Values& v) const {
-        store_row<kColumns>(p, std::int64_t{row} * kHalves + half, v);
-    }
-
-    // Whether the thread is one of those that sum() leaves the row's total in.
-    __device__ __forceinline__ bool leads() const { return in && lane < kHalves; }
-
-    // share(s) is the sum over every TPR-th entry of the row from the s-th on.
-    template <typename Share>
-    __device__ __forceinline__ Values sum(Share&& share) const {
-        Values total{};
-        if (in) {
-            total = share(lane / kHalves);
-            if constexpr (kHalves == 2) {
-                const Values rest = share(lane / 2 + TPR / 2);
-#pragma unroll
-                for (int c = 0; c < kColumns; ++c) total[c] += rest[c];
-            }
-        }
-        warp_reduce_sum<TPR, kHalves>(total);
-        return total;
-    }
-};
-
 // Folds the threads' values for K columns into one partial per column and block, [column][block]. A
-// thread holds all K, or the half its RowLane carries. The tree within a warp runs in the values'
-// own precision, since fp64 runs at a sixty-fourth of fp32 on a GeForce part. Its order is fixed
-// and the same at every K, which is what makes a solve repeat from run to run and across block
-// widths.
+// thread holds all K, or two neighbours half of them each. The tree within a warp runs in the
+// values' own precision, since fp64 runs at a sixty-fourth of fp32 on a GeForce part. Its order is
+// fixed and the same at every K, which is what makes a solve repeat from run to run and across
+// block widths.
 template <int K, typename T, cuda::std::size_t C>
 __device__ __forceinline__ void block_partials(cuda::std::array<T, C>& v,
                                                double* __restrict__ partials, int n_blocks) {
