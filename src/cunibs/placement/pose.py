@@ -160,10 +160,14 @@ def on_midline_axis(handle_deg: float) -> bool:
     return handle_deg % 180.0 == 0.0
 
 
-def check_rest(clearance_mm: float, max_tilt_deg: float) -> None:
-    """Reject a clearance or a tilt limit no coil can rest at."""
+def check_clearance(clearance_mm: float) -> None:
     if not (math.isfinite(clearance_mm) and clearance_mm >= 0.0):
         raise ValueError(f"clearance_mm must be non-negative and finite, got {clearance_mm!r}.")
+
+
+def check_rest(clearance_mm: float, max_tilt_deg: float) -> None:
+    """Reject a clearance or a tilt limit no coil can rest at."""
+    check_clearance(clearance_mm)
     if not (math.isfinite(max_tilt_deg) and 0.0 <= max_tilt_deg < 90.0):
         raise ValueError(f"max_tilt_deg must lie in [0, 90), got {max_tilt_deg!r}.")
 

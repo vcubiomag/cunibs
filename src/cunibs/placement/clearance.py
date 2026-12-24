@@ -9,7 +9,6 @@ triangle against scalp triangle.
 
 from __future__ import annotations
 
-import math
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +23,7 @@ from cunibs.placement.contact import (
     certify_frames,
     contact_seats,
 )
-from cunibs.placement.pose import CoilIntersectsHeadWarning, CoilPose
+from cunibs.placement.pose import CoilIntersectsHeadWarning, CoilPose, check_clearance
 from cunibs.placement.rest import axis_map
 
 if TYPE_CHECKING:
@@ -92,8 +91,7 @@ def seat_poses(
 ) -> list[CoilPose]:
     """Each pose moved along its own axis until its casing rests ``clearance_mm`` from the scalp,
     certified against the exact casing triangles."""
-    if not (math.isfinite(clearance_mm) and clearance_mm >= 0.0):
-        raise ValueError(f"clearance_mm must be non-negative and finite, got {clearance_mm!r}.")
+    check_clearance(clearance_mm)
     matrices = np.stack([p.matrix for p in poses])
     lift = axis_lifts(ctx, coil, matrices, clearance_mm)
     if not np.isfinite(lift).all():

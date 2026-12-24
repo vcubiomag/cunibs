@@ -169,8 +169,6 @@ def build_contact_map(
     """The contact map over ``half_width_mm`` about the frame origin. A pose's tilt on it is
     measured from the scalp's mean normal within ``normal_mm`` of its origin, or from the press
     axis everywhere for ``normal_mm`` 0."""
-    if not (math.isfinite(clearance_mm) and clearance_mm >= 0.0):
-        raise ValueError(f"clearance_mm must be non-negative and finite, got {clearance_mm!r}.")
     # An odd count puts a node on the press axis, so the lattice does not move with the width.
     n = 2 * math.ceil(half_width_mm / MAP_STEP_MM) + 1
     # A texture over plain memory needs its rows to start on 256-byte bounds.

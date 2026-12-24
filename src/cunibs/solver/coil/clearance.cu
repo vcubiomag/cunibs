@@ -207,7 +207,7 @@ __global__ void casing_measure_kernel(Scalp scalp, PosedCasing casing,
 int checked_count(const PosedCasing& c) {
     const std::int64_t n = static_cast<std::int64_t>(c.n_poses) * c.n_tri;
     if (!std::in_range<int>(n)) {
-        throw std::invalid_argument("casing_clearance: too many posed triangles for one call");
+        throw std::invalid_argument("too many posed casing triangles for one call");
     }
     return static_cast<int>(n);
 }
@@ -243,7 +243,7 @@ std::array<double, 3> shortest_push(const CasingContact* contacts, int n, double
 // than reach by pose, in an order the inputs fix.
 std::vector<CasingContact> measure(const Scalp& scalp, const PosedCasing& casing, float* within,
                                    float reach, cudaStream_t stream) {
-    constexpr const char* kOrigin = "casing_clearance";
+    constexpr const char* kOrigin = "casing_pairs";
     const int n = checked_count(casing);
     const std::size_t counts = static_cast<std::size_t>(n) + 1;
     const auto count = scratch_alloc<int>(counts, stream, kOrigin, "pair counts");
