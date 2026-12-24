@@ -51,8 +51,7 @@ class ConductivityUQPrecompute:
     tet_part: cp.ndarray  # (n_tet,) int8
     neg_vc: cp.ndarray  # (n_tet,) float32
     # The last ensemble centre and its hierarchy, so the placements of one sweep build it once.
-    _center: bytes | None = field(default=None, init=False, repr=False)
-    _center_precond: NativeVCycle | None = field(default=None, init=False, repr=False)
+    _at_center: tuple[bytes, NativeVCycle] | None = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def affine_coefficients(self, sigmas: npt.ArrayLike) -> npt.NDArray[np.float64]:
@@ -80,12 +79,11 @@ class ConductivityUQPrecompute:
         """
         key = np.ascontiguousarray(center, dtype=np.float64).tobytes()
         with self._lock:
-            if self._center != key:
-                self._center_precond = None
-                self._center_precond = self.preconditioner_for(center)
-                self._center = key
-            assert self._center_precond is not None
-            return self._center_precond
+            if self._at_center is None or self._at_center[0] != key:
+                # Freed before the next one is built, so that the two are never held at once.
+                self._at_center = None
+                self._at_center = key, self.preconditioner_for(center)
+            return self._at_center[1]
 
     def preconditioner_for(self, sigma: npt.ArrayLike) -> NativeVCycle:
         """Build a V-cycle matched to one conductivity vector.

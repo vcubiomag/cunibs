@@ -82,6 +82,23 @@ def _published[T](value: T) -> T:
     return value
 
 
+def _build[T](build: Callable[[], T]) -> T:
+    """Run a build of state a subject caches, giving each array it keeps its own allocation.
+
+    Its temporaries come from the build's own arena (see :mod:`cunibs._memory`). A build that
+    runs out of memory is retried once after :func:`release_free_blocks`. Callers hold the
+    subject's lock.
+    """
+    with cp.cuda.using_allocator(unpooled):
+        try:
+            return _published(build())
+        except MemoryError:
+            pass
+        # Outside the handler, whose traceback keeps the failed attempt's arrays alive.
+        release_free_blocks()
+        return _published(build())
+
+
 @cache
 def _environment() -> dict[str, str]:
     """The code, its dependencies and the hardware, probed once per process.
@@ -360,22 +377,6 @@ class Subject:
                 self._copier = AsyncCopier()
             return self._copier
 
-    def _build[T](self, build: Callable[[], T]) -> T:
-        """Run a build of cached state, giving each array it keeps its own allocation.
-
-        Its temporaries come from the build's own arena (see :mod:`cunibs._memory`). A build that
-        runs out of memory is retried once after :func:`release_free_blocks`. Callers hold the
-        subject's lock.
-        """
-        with cp.cuda.using_allocator(unpooled):
-            try:
-                return _published(build())
-            except MemoryError:
-                pass
-            # Outside the handler, whose traceback keeps the failed attempt's arrays alive.
-            release_free_blocks()
-            return _published(build())
-
     @property
     def mesh(self) -> HeadMesh:
         """The mesh in the order every result array is indexed by.
@@ -420,7 +421,7 @@ class Subject:
     def context(self) -> SolverContext:
         with self._lock:
             if self._ctx is None:
-                self._ctx = self._build(lambda: build_context(self._mesh))
+                self._ctx = _build(lambda: build_context(self._mesh))
             return self._ctx
 
     def roi(
@@ -475,7 +476,7 @@ class Subject:
         with self._lock:
             ctx = self.context
             if tags not in self._conductivity_uq_pre:
-                self._conductivity_uq_pre[tags] = self._build(
+                self._conductivity_uq_pre[tags] = _build(
                     lambda: build_conductivity_uq_precompute(ctx, tags)
                 )
             return self._conductivity_uq_pre[tags]
@@ -526,7 +527,7 @@ class Subject:
                 # A call that reads no element has no field to recover.
                 return None
         with self._lock:
-            return self._build(lambda: ensure_recovery(ctx, recovery, tissues))
+            return _build(lambda: ensure_recovery(ctx, recovery, tissues))
 
     def _iter_reduced(
         self,
@@ -649,7 +650,7 @@ class Subject:
         """
         with self._lock:
             ctx = self.context
-            self._build(lambda: ensure_sweep_basis(ctx, coil, size))
+            _build(lambda: ensure_sweep_basis(ctx, coil, size))
 
     def iter_simulate(
         self,
