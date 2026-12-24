@@ -11,7 +11,7 @@ description: What to record and report for a cuNIBS study, and how placement swe
 | Field calculation | [Recovery mode](../../concepts/field-recovery/), solver tolerance, and sweep basis settings if used. |
 | Analysis | Tissue label, ROI centre and radius, threshold definition, and which arrays were retained. |
 | Uncertainty | Each varying tissue's distribution, the sample count, seed, and design, as `str(result.config)` prints them, or how supplied draws were chosen. |
-| Optimization | Target and direction, candidate centres, coil gap, interpolation spacing and margin, and angular settings. |
+| Optimization | Target and direction, candidate centres, coil gap, and angular settings. |
 | Environment | cuNIBS version, dependency versions, CUDA driver and runtime, and GPU model. |
 
 Saved results store many of these in `result.provenance` and their other metadata. Record analysis-specific choices separately, particularly how you generated regions, candidate sets, and study inputs. Keep the original mesh and coil files with the study data.

@@ -33,16 +33,13 @@ QUICK_SEARCH = {
 }
 
 
-def _exact(tf, coil, frames) -> np.ndarray:
-    import cupy as cp
+def _exact(recip, coil, frames) -> np.ndarray:
+    from cunibs.adm import evaluate_frames
 
-    from cunibs.placement.search import exact_functional
-
-    e = exact_functional(tf, coil, cp.asarray(frames, dtype=cp.float64), _data.DIDT)
-    return np.linalg.norm(cp.asnumpy(e), axis=1)
+    return np.linalg.norm(evaluate_frames(recip, coil, frames, _data.DIDT), axis=1)
 
 
-def _auxiliary(tf, frames, positions_m, moments) -> np.ndarray:
+def _auxiliary(recip, frames, positions_m, moments) -> np.ndarray:
     """cuNIBS's objective with ADMlib's auxiliary coil, one moment set per rotation.
 
     ADMlib places the auxiliary grid with the unrotated position frame and takes the rotation from
@@ -51,22 +48,22 @@ def _auxiliary(tf, frames, positions_m, moments) -> np.ndarray:
     from cunibs import Coil
 
     coils = [Coil(positions_m, np.ascontiguousarray(m)) for m in moments]
-    by_rotation = [_exact(tf, c, frames) for c in coils]
+    by_rotation = [_exact(recip, c, frames) for c in coils]
     return np.stack(by_rotation, axis=1).reshape(-1)
 
 
 def _compare(subject, coil, roi, response) -> dict:
     import cupy as cp
 
-    from cunibs.adm.qtree import adjoint_tree_field
+    from cunibs.adm import build_reciprocity
     from cunibs.placement.clearance import pose_clearances
 
     meta, a = response
     frames, position_frames = a["frames"], a["position_frames"]
     simnibs = a["objective"]
-    tf = adjoint_tree_field(subject.context, roi)
-    cunibs = _exact(tf, coil, frames)
-    auxiliary = _auxiliary(tf, position_frames, a["aux_positions_m"], a["aux_moments"])
+    recip = build_reciprocity(subject, roi)
+    cunibs = _exact(recip, coil, frames)
+    auxiliary = _auxiliary(recip, position_frames, a["aux_positions_m"], a["aux_moments"])
     forward = _objective.forward_objective(subject, coil, frames, roi)
     clearance = pose_clearances(subject.context, coil, frames)
     _measure.free_pools()

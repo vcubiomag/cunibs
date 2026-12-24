@@ -8,17 +8,22 @@ fine grid and refining that grid's maximum with a parabola, without any FEM solv
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
-from cunibs._memory import build_arena
-from cunibs.adm.evaluate import _evaluate_native
-from cunibs.adm.reciprocity import ReciprocityField, build_reciprocity
+from cunibs._common import check_didt
+from cunibs.adm.reciprocity import (
+    THETA_RANK,
+    ReciprocityField,
+    build_reciprocity,
+    evaluate_frames,
+    functional,
+)
 from cunibs.fem.placement import compute_coil_transforms
-from cunibs.fem.solve import context_of
 from cunibs.placement.pose import CoilPose
 
 if TYPE_CHECKING:
@@ -33,41 +38,18 @@ if TYPE_CHECKING:
 # Distance from the centre to each reported handle point, along the handle direction.
 _HANDLE_MM = 50.0
 
-# e_f[c, d, f] = sum_k e_s[c, k, d] * kernel[f, k] for e_f (C, D, F), e_s (C, K, D) and kernel
-# (F, K). Summed over the samples in order, each product and sum rounded on its own, rather than
-# through a GEMM, whose algorithm, and so whose bits, can change with the number of candidates.
-_interpolate = cp.ElementwiseKernel(
-    "raw float64 e_s, raw float64 kernel, int32 n_k, int32 n_d, int32 n_f",
-    "float64 e_f",
-    """
-    const long long f = i % n_f;
-    const long long d = (i / n_f) % n_d;
-    const long long c = i / n_f / n_d;
-    double acc = 0.0;
-    for (int k = 0; k < n_k; ++k) {
-        acc = __dadd_rn(acc, __dmul_rn(e_s[(c * n_k + k) * n_d + d], kernel[f * n_k + k]));
-    }
-    e_f = acc;
-    """,
-    "cunibs_interpolate_angles",
-)
-
 
 @dataclass(eq=False)
 class OptimizeResult:
-    """Best placement plus the full per-candidate objective map, all as host arrays.
+    """Best placement plus the best handle at every candidate centre, all as host arrays.
 
     ``best_pose`` is the optimum's frame, ready for a forward solve: ``Subject.simulate(coil,
-    result.best_pose)``. ``best_angle_rad`` is the handle's angle in the tangent plane,
-    measured from ``u = n x e / |n x e|`` towards ``v = n x u``, where ``n`` is the outward scalp
-    normal and ``e`` the world axis least aligned with it. That reference changes from centre to
-    centre, so compare handles, not angles, across candidates.
+    result.best_pose)``.
     """
 
     best_pose: CoilPose
     best_center_mm: npt.NDArray[np.float64]  # scalp contact point of the optimum
     best_handle_mm: npt.NDArray[np.float64]  # a point 50 mm out along the optimum handle
-    best_angle_rad: float
     best_E: npt.NDArray[np.float64]  # target E-vector components (per adjoint direction)
     best_objective: float  # |mean E| over the ROI (magnitude target) or signed mean E·ê
     centers_mm: npt.NDArray[np.float64]  # (C,3) scalp contact point per candidate
@@ -75,82 +57,34 @@ class OptimizeResult:
     center_handle_mm: npt.NDArray[np.float64]  # (C,3) optimum handle point per candidate
 
 
-def _inplane_basis(normal: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
-    """Two orthonormal in-plane vectors per row of ``normal`` (C,3), stable for any normal."""
-    ref = cp.eye(3, dtype=cp.float64)[cp.argmin(cp.abs(normal), axis=1)]  # least-aligned axis
-    u = cp.cross(normal, ref)
-    u /= cp.linalg.norm(u, axis=1, keepdims=True)
-    v = cp.cross(normal, u)
-    return u, v
+def _objective(e: np.ndarray, magnitude: bool) -> np.ndarray:
+    """Scalar objective from E-vectors ``(..., D)``: |E| for magnitude, else signed E·ê."""
+    return np.linalg.norm(e, axis=-1) if magnitude else e[..., 0]
 
 
-def _objective(e: cp.ndarray, magnitude: bool) -> cp.ndarray:
-    """Scalar objective from an E-vector array ``(...,D)``: |E| for magnitude, else signed E·ê."""
-    return cp.linalg.norm(e, axis=-1) if magnitude else e[..., 0]
+def _turned(frames: np.ndarray, angles: np.ndarray) -> np.ndarray:
+    """Coil-to-head affines ``(..., 4, 4)`` turned about the coil's own axis, which carries its
+    handle ``y`` towards ``-x``."""
+    turn = np.zeros((*np.shape(angles), 4, 4))
+    turn[..., 0, 0] = turn[..., 1, 1] = np.cos(angles)
+    turn[..., 1, 0] = np.sin(angles)
+    turn[..., 0, 1] = -turn[..., 1, 0]
+    turn[..., 2, 2] = turn[..., 3, 3] = 1.0
+    return frames @ turn
 
 
-def _assemble_frames(
-    proj: cp.ndarray, normal: cp.ndarray, y: cp.ndarray, distance_mm: float
-) -> cp.ndarray:
-    """Coil-to-head affines ``(..., 4, 4)`` for handle axes ``y`` (..., 3).
-
-    ``proj`` and ``normal`` broadcast against ``y``; ``z = -normal`` and ``x = y × z``.
-    """
-    z = cp.broadcast_to(-normal, y.shape)
-    m = cp.zeros((*y.shape[:-1], 4, 4), dtype=cp.float64)
-    m[..., :3, 0] = cp.cross(y, z)
-    m[..., :3, 1] = y
-    m[..., :3, 2] = z
-    m[..., :3, 3] = proj + distance_mm * normal
-    m[..., 3, 3] = 1.0
-    return m
-
-
-def _frames(
-    proj: cp.ndarray,
-    normal: cp.ndarray,
-    u: cp.ndarray,
-    v: cp.ndarray,
-    angles: cp.ndarray,
-    distance_mm: float,
-) -> cp.ndarray:
-    """Coil-to-head affines ``(C·A, 4, 4)`` for each (position, angle) from a fixed projection.
-
-    ``angles`` (A,) is shared across positions; ``y = cosθ·u + sinθ·v``.
-    """
-    cos = cp.cos(angles)[None, :, None]
-    sin = cp.sin(angles)[None, :, None]
-    y = cos * u[:, None, :] + sin * v[:, None, :]  # (C,A,3)
-    m = _assemble_frames(proj[:, None, :], normal[:, None, :], y, distance_mm)
-    return m.reshape(-1, 4, 4)
-
-
-def _parabolic_refine(
-    obj_grid: cp.ndarray, a_best: cp.ndarray, thetas: cp.ndarray
-) -> cp.ndarray:
-    """Sub-grid vertex of a parabola through the max and its two neighbours on a uniform θ grid."""
-    n = thetas.shape[0]
-    rows = cp.arange(obj_grid.shape[0])
-    dtheta = float(thetas[1] - thetas[0])
-    fa = obj_grid[rows, (a_best - 1) % n]
-    fb = obj_grid[rows, a_best]
-    fc = obj_grid[rows, (a_best + 1) % n]
-    denom = fa - 2.0 * fb + fc
-    delta = cp.where(denom < 0, 0.5 * (fa - fc) / cp.where(denom < 0, denom, 1.0), 0.0)
-    return thetas[a_best] + cp.clip(delta, -0.5, 0.5) * dtheta
-
-
-def _project(
-    ctx: SolverContext, centers: cp.ndarray, distance_mm: float
-) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray]:
-    """Scalp contact point, outward normal, and in-plane rotation basis for each center."""
-    # No handle: only the normal and translation are read, and the rotation basis comes from
-    # _inplane_basis below.
-    base = compute_coil_transforms(ctx, centers, None, distance_mm)
-    normal = -base[:, :3, 2]
-    proj = base[:, :3, 3] - distance_mm * normal
-    u, v = _inplane_basis(normal)
-    return proj, normal, u, v
+def _best_angle(e: np.ndarray, resolution: int, magnitude: bool) -> np.ndarray:
+    """The angle of each row's largest objective, from E-vectors ``(C, K, D)`` at K evenly spaced
+    ones: they are interpolated to ``resolution`` angles, and a parabola through the largest and
+    its two neighbours places it between them."""
+    n = e.shape[1]
+    fine = np.fft.irfft(np.fft.rfft(e, axis=1), resolution, axis=1) * (resolution / n)
+    f = _objective(fine, magnitude)
+    k = f.argmax(axis=1)
+    before, top, after = (f[np.arange(len(f)), (k + o) % resolution] for o in (-1, 0, 1))
+    bend = before - 2.0 * top + after
+    shift = np.where(bend < 0.0, 0.5 * (before - after) / np.where(bend < 0.0, bend, 1.0), 0.0)
+    return (k + np.clip(shift, -0.5, 0.5)) * (2.0 * math.pi / resolution)
 
 
 def optimize(
@@ -163,35 +97,42 @@ def optimize(
     resolution: int = 512,
     distance_mm: float = 4.0,
     didt: float = 1e6,
-    spacing_mm: float = 3.0,
-    margin_mm: float = 8.0,
 ) -> OptimizeResult:
-    """Build the reciprocity field for ``target`` and search ``centers_mm`` × rotations for the best
-    coil placement, with no per-placement FEM solve.
+    """Search ``centers_mm`` × rotations for the coil placement that is best for ``target``, with no
+    per-placement FEM solve: :func:`optimize_placement` on the target's
+    :func:`~cunibs.adm.build_reciprocity`, which can be kept for other coils and centres."""
+    return optimize_placement(
+        build_reciprocity(subject, target),
+        coil,
+        centers_mm,
+        n_samples=n_samples,
+        resolution=resolution,
+        distance_mm=distance_mm,
+        didt=didt,
+    )
+
+
+def optimize_placement(
+    recip: ReciprocityField,
+    coil: Coil,
+    centers_mm: npt.ArrayLike,
+    *,
+    n_samples: int = 9,
+    resolution: int = 512,
+    distance_mm: float = 4.0,
+    didt: float = 1e6,
+) -> OptimizeResult:
+    """Find the coil position and in-plane angle maximizing the target objective.
+
+    ``centers_mm`` is a set of candidate scalp targets ``(C,3)`` (each is projected onto the scalp),
+    and ``distance_mm`` the coil's offset from it. ``E_d(θ)`` is sampled at ``n_samples`` (odd)
+    angles and Fourier-interpolated to ``resolution`` points. A parabola refines the objective's
+    maximum on those points, and the field is evaluated again at that angle.
 
     ``didt`` is the coil current's rate of change in A/s. It scales ``best_E`` linearly and
-    leaves the chosen placement unchanged. To search several candidate sets against one target,
-    build the field once with :func:`~cunibs.adm.build_reciprocity` and call
-    :func:`optimize_placement` on it.
+    leaves the chosen placement unchanged.
     """
-    _check_angle_sampling(n_samples, resolution)
-    # The field never leaves this call, so all of it is a temporary of the call's arena.
-    with build_arena():
-        recip = build_reciprocity(
-            context_of(subject),
-            coil,
-            target,
-            centers_mm,
-            distance_mm=distance_mm,
-            spacing_mm=spacing_mm,
-            margin_mm=margin_mm,
-        )
-        return optimize_placement(
-            recip, coil, n_samples=n_samples, resolution=resolution, didt=didt
-        )
-
-
-def _check_angle_sampling(n_samples: int, resolution: int) -> None:
+    check_didt(didt)
     if n_samples < 1 or n_samples % 2 == 0:
         raise ValueError("n_samples must be odd for symmetric Fourier interpolation.")
     if resolution < max(n_samples, 2):
@@ -199,92 +140,32 @@ def _check_angle_sampling(n_samples: int, resolution: int) -> None:
             f"resolution must be at least 2 and at least n_samples ({n_samples}), "
             f"got {resolution}."
         )
+    if not (math.isfinite(distance_mm) and distance_mm >= 0.0):
+        raise ValueError(f"distance_mm must be non-negative and finite, got {distance_mm!r}.")
+    centers = np.asarray(cp.asnumpy(centers_mm), dtype=np.float64).reshape(-1, 3)
+    if len(centers) == 0:
+        raise ValueError("centers_mm must hold at least one scalp position.")
 
-
-def optimize_placement(
-    recip: ReciprocityField,
-    coil: Coil,
-    centers_mm: npt.ArrayLike | None = None,
-    *,
-    n_samples: int = 9,
-    resolution: int = 512,
-    distance_mm: float | None = None,
-    didt: float = 1e6,
-) -> OptimizeResult:
-    """Find the coil position and in-plane angle maximizing the target objective.
-
-    ``centers_mm`` is a set of candidate scalp targets ``(C,3)`` (each is projected onto the scalp),
-    and ``distance_mm`` the coil's offset from it. Both default to what ``recip`` was built for.
-    ``E_d(θ)`` is sampled at ``n_samples`` (odd) angles and Fourier-interpolated to ``resolution``
-    points. A parabola refines the objective's maximum on those points, and the field is evaluated
-    again at that angle.
-
-    ``didt`` is the coil current's rate of change in A/s. It scales ``best_E`` linearly and
-    leaves the chosen placement unchanged.
-
-    The angle sweep is flattened over (position, angle), so a grid-bounds error from it names
-    a sample index that decodes as ``position = index // n_samples``.
-    """
-    _check_angle_sampling(n_samples, resolution)
-    if centers_mm is None:
-        centers_mm = recip.centers_mm
-    if distance_mm is None:
-        distance_mm = recip.distance_mm
-    if centers_mm is None or distance_mm is None:
-        raise ValueError(
-            "this reciprocity field does not record the centres and distance it was built for; "
-            "pass centers_mm and distance_mm."
-        )
-    if distance_mm < 0.0:
-        raise ValueError(f"distance_mm must be non-negative, got {distance_mm!r}.")
-
-    ctx = recip.ctx
-    centers = cp.ascontiguousarray(cp.asarray(centers_mm, dtype=cp.float64).reshape(-1, 3))
-    proj, normal, u, v = _project(ctx, centers, distance_mm)
-
-    # Sample E_d(θ) at n_samples angles, then trigonometrically interpolate to a fine θ grid.
-    order = (n_samples - 1) // 2
-    theta_s = cp.linspace(0.0, 2.0 * cp.pi, n_samples, endpoint=False)
-    frames = _frames(proj, normal, u, v, theta_s, distance_mm)
-    e_s = _evaluate_native(recip, coil, frames, didt).reshape(centers.shape[0], n_samples, -1)
-
-    theta_f = cp.linspace(0.0, 2.0 * cp.pi, resolution, endpoint=False)
-    d = theta_f[:, None] - theta_s[None, :]  # (F,K)
-    kernel = cp.ones_like(d)
-    for h in range(1, order + 1):
-        kernel += 2.0 * cp.cos(h * d)
-    kernel /= n_samples  # interpolating Dirichlet kernel (exact for band limit ``order``)
-
-    n_dir = int(e_s.shape[2])
-    e_f = cp.empty((int(e_s.shape[0]), n_dir, resolution), dtype=cp.float64)  # (C,D,F)
-    _interpolate(
-        cp.ascontiguousarray(e_s),
-        cp.ascontiguousarray(kernel),
-        n_samples,
-        n_dir,
-        resolution,
-        e_f,
-    )
-    obj_f = _objective(cp.moveaxis(e_f, 1, 2), recip.magnitude)  # (C,F)
-    theta = _parabolic_refine(obj_f, cp.argmax(obj_f, axis=1), theta_f)
-
-    # The field itself at each position's own optimum angle.
-    y = cp.cos(theta)[:, None] * u + cp.sin(theta)[:, None] * v
-    best_frames = _assemble_frames(proj, normal, y, distance_mm)
-    e = _evaluate_native(recip, coil, best_frames, didt)
-    obj = cp.asnumpy(_objective(e, recip.magnitude))  # (C,)
-    handle = cp.asnumpy(proj + _HANDLE_MM * y)
-    proj_h = cp.asnumpy(proj)
-
-    gi = int(np.argmax(obj))
+    # No handle: the angles are measured from whichever axis each centre's frame comes with.
+    base = cp.asnumpy(compute_coil_transforms(recip.ctx, centers, None, distance_mm))
+    turns = 2.0 * math.pi * np.arange(n_samples) / n_samples
+    swept = cp.asarray(_turned(base[:, None], turns).reshape(-1, 4, 4))
+    # Accurate enough to rank the angles.
+    e = cp.asnumpy(functional(recip, coil, swept, didt, THETA_RANK))
+    angle = _best_angle(e.reshape(len(base), n_samples, -1), resolution, recip.magnitude)
+    frames = _turned(base, angle)
+    e = evaluate_frames(recip, coil, frames, didt)
+    objective = _objective(e, recip.magnitude)
+    scalp = base[:, :3, 3] + distance_mm * base[:, :3, 2]
+    handles = scalp + _HANDLE_MM * frames[:, :3, 1]
+    best = int(np.argmax(objective))
     return OptimizeResult(
-        best_pose=CoilPose(cp.asnumpy(best_frames[gi])),
-        best_center_mm=proj_h[gi],
-        best_handle_mm=handle[gi],
-        best_angle_rad=float(theta[gi]),
-        best_E=cp.asnumpy(e[gi]),
-        best_objective=float(obj[gi]),
-        centers_mm=proj_h,
-        center_objective=obj,
-        center_handle_mm=handle,
+        best_pose=CoilPose(frames[best]),
+        best_center_mm=scalp[best],
+        best_handle_mm=handles[best],
+        best_E=e[best],
+        best_objective=float(objective[best]),
+        centers_mm=scalp,
+        center_objective=objective,
+        center_handle_mm=handles,
     )

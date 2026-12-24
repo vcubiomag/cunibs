@@ -147,49 +147,6 @@ def test_reconstruct_e_nodal_block_skips_an_output_without_moving_the_other(
         np.testing.assert_array_equal(cp.asnumpy(e_only[c]), cp.asnumpy(es[c]))
 
 
-def _p1_grad_reference(v, tet_nodes, g):
-    """Σᵢ v_i g_i taken as Σ_{i≥1} (v_i − v_0) g_i, which P1 gradients summing to zero allow.
-
-    The kernels use this form, and comparing against the direct sum would charge them the
-    |v| |g| ε that the fp32 g's rounding leaves in it.
-    """
-    vt = v[tet_nodes]
-    return np.einsum("ei,eik->ek", vt[:, 1:] - vt[:, :1], g[:, 1:].astype(np.float64))
-
-
-def _node_weight_reference(mesh_arrays, values, roi, alpha, direction):
-    """¼ Σ_{e∋n} w_e with w_e = (−neg_vc[e]) · Σᵢ values[tet_nodes[e,i]]·g[e,i,:] − α_e ê."""
-    grad = _p1_grad_reference(values, mesh_arrays["tet_nodes"], mesh_arrays["g"])
-    w_e = -mesh_arrays["neg_vc"].astype(np.float64)[:, None] * grad
-    w_e[roi] -= np.asarray(alpha)[:, None] * np.asarray(direction)[None, :]
-    expected = np.zeros((_sizes(mesh_arrays)[1], 3))
-    np.add.at(expected, mesh_arrays["tet_nodes"].ravel(), np.repeat(w_e, 4, axis=0))
-    return 0.25 * expected
-
-
-def test_node_weight_matches_numpy(cp, refined_cube_subject, dev, mesh_arrays, stream):
-    """The adjoint's nodal weights, over the sorted ROI and weights a reciprocity build passes."""
-    from cunibs.solver import node_weight
-
-    target = refined_cube_subject.roi([50.0, 50.0, 50.0], radius_mm=25.0)
-    order = cp.argsort(target.elem_idx)
-    roi = cp.ascontiguousarray(target.elem_idx[order], dtype=cp.int32)
-    alpha = cp.ascontiguousarray(target.weights[order], dtype=cp.float64)
-    direction = (0.6, -0.8, 0.0)
-
-    node_w = cp.empty((_sizes(mesh_arrays)[1], 3), dtype=cp.float64)
-    node_weight(
-        dev["v"], dev["tet_nodes"], dev["g"], dev["neg_vc"], dev["ptr"], dev["idx"], roi, alpha,
-        list(direction), node_w, stream,
-    )  # fmt: skip
-    expected = _node_weight_reference(
-        mesh_arrays, mesh_arrays["v"], cp.asnumpy(roi), cp.asnumpy(alpha), direction
-    )
-    np.testing.assert_allclose(
-        cp.asnumpy(node_w), expected, rtol=1e-9, atol=1e-12 * np.abs(expected).max()
-    )
-
-
 @pytest.mark.parametrize("planar", [False, True])
 def test_dadt_block_matches_analytic_dipoles(cp, planar):
     """dA/dt against the closed form, for every placement of a block.

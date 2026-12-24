@@ -105,7 +105,7 @@ void launch_contact_pose(const double* params, int n_poses, const ContactFrame& 
 // One level of a graded field lattice in the map frame: node (i, j, k) at
 // (x0, y0, z0) + step (i, j, k), inv = 1 / step, nodes numbered from node_off in C order. Its
 // refinement has half the step and (2 nx - 1, 2 ny - 1, 2 nz - 1) nodes from fine_off. The
-// sampler cuts a level into blocks of its group size a side, numbered from block_off.
+// sampler cuts a level into blocks of LatticeBlock nodes, numbered from block_off.
 struct FieldLevel {
     float x0;
     float y0;
@@ -123,10 +123,13 @@ struct FieldLevel {
 inline constexpr int kFieldLevelWords = 7;
 static_assert(sizeof(FieldLevel) == kFieldLevelWords * sizeof(long long));
 
+// A field node holds n_dir vectors in the map frame.
+constexpr int field_node_floats(int n_dir) { return whole_quads(3 * n_dir); }
+
 // What a pose's functional reads beside its seat's arrays: the coil's dipoles (coil frame, mm and
-// A m^2) and the graded field lattices. fine holds n_dir * 3 map-frame components per node of the
-// lattices' refinements, NaN where not sampled, and need receives the lattice cells a pose would
-// read, each marked at its lowest corner.
+// A m^2) and the graded field lattices. fine holds the nodes of the lattices' refinements, NaN
+// where not sampled, and need receives the lattice cells a pose would read, each marked at its
+// lowest corner.
 struct PoseArgs : SeatArgs {
     const float* dip_pos;
     const float* dip_mom;
@@ -160,9 +163,6 @@ void launch_contact_evolve(float* mean, float* sigma, float* cov, float* factor,
                            bool magnitude, double lever, double cap, double window, double hx,
                            double hy, double sigma_stop, int max_gen, unsigned seed,
                            unsigned search, int n_gen, bool mark, cudaStream_t stream);
-
-// Floats per graded-field node for n_dir weight sets (3 n_dir, padded to whole float4s).
-int field_node_floats(int n_dir);
 
 // A uniform grid of scalp triangles: cells of side size from origin (world mm), n per axis.
 struct ScalpBins {

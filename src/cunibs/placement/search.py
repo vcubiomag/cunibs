@@ -31,7 +31,7 @@ import cupyx
 import numpy as np
 
 from cunibs._common import check_didt, weak_cache
-from cunibs.adm.qtree import adjoint_tree_field, source_tree
+from cunibs.adm.reciprocity import build_reciprocity, functional
 from cunibs.adm.target import resolve_target
 from cunibs.fem.solve import context_of
 from cunibs.placement.contact import (
@@ -67,9 +67,6 @@ _SAME_POSE = np.array([0.05, 0.05, 1e-3, 1e-3, 1e-3])
 _RIM_MM = 2.0
 # A coil's hotspot is taken this far below its lowest contact point: about the cortex's depth.
 _HOTSPOT_DEPTH_MM = 20.0
-# The exact functional's dipoles are grouped for the tree code in cubes this size, a warp's worth of
-# them in each.
-_EXACT_GROUP_MM = 12.0
 # Poses more than this fraction below the best surrogate are not certified: between poses the
 # surrogate's error varies by a fraction of this.
 _CERT_MARGIN = 0.003
@@ -126,7 +123,6 @@ class ContactSearch:
     generations: npt.NDArray[np.int32]
     n_agree: int
     n_scored: int
-    n_sampled: int
     # The pose's least casing-to-scalp distance, exact over the casing triangles, in mm.
     clearance_mm: float = math.nan
     # Wall time of each stage, in ms, each ending in a device synchronisation.
@@ -229,18 +225,6 @@ def coil_lever_mm(coil: Coil) -> float:
     handle angle or tilt moves them, which puts the search's angles on its positions' scale."""
     pos = np.asarray(coil.positions_m, dtype=np.float64) * 1e3
     return float(np.sqrt((pos[:, :2] ** 2).sum(1).mean()))
-
-
-def exact_functional(tf, coil: Coil, frames: cp.ndarray, didt: float) -> cp.ndarray:
-    """``(P, D)`` the functional of world frames through the tree code at the placed dipoles."""
-    pos = cp.asarray(coil.positions_m * 1e3)
-    mom = cp.asarray(coil.moments)
-    turn = frames[:, :3, :3].transpose(0, 2, 1)
-    s = cp.matmul(pos[None], turn) + frames[:, None, :3, 3]
-    m = cp.matmul(mom[None], turn)
-    q = tf.at(s.reshape(-1, 3), group_mm=_EXACT_GROUP_MM).astype(cp.float64)
-    q = q.reshape(frames.shape[0], pos.shape[0], tf.n_directions, 3)
-    return didt * (q * m[:, :, None, :]).sum(axis=(1, 3))
 
 
 def pose_parameters(
@@ -431,11 +415,9 @@ def search_contact(
     )
     radius = min(radius_mm, max_radius_mm)
     mark("contact map")
-    source_tree(ctx)
-    tf = adjoint_tree_field(ctx, roi)
+    recip = build_reciprocity(ctx, roi)
     mark("adjoint")
-    reach = dipoles.reach_mm
-    fld = graded_field(tf, cmap, reach, max_radius_mm + offset)
+    fld = graded_field(recip, cmap, dipoles.reach_mm, max_radius_mm + offset)
     mark("field")
     cap = math.radians(max_tilt_deg)
 
@@ -495,28 +477,17 @@ def search_contact(
         else:
             break
     generations = np.concatenate(found_gen)
-    result = _certify(
-        ctx,
-        coil,
-        tf,
-        cmap,
-        clusters,
-        np.concatenate(found_x),
-        found_f,
-        didt,
-        roi.magnitude,
-    )
+    result = _certify(recip, coil, cmap, clusters, np.concatenate(found_x), found_f, didt)
     mark("certify")
     result.generations = generations.astype(np.int32)
     result.n_agree = n_agree
     result.n_scored = int(generations.sum()) * population
-    result.n_sampled = fld.n_sampled
     result.timings = timings
     result.radius_mm = radius
     return result
 
 
-def _certify(ctx, coil, tf, cmap, clusters, x, f, didt, magnitude) -> ContactSearch:
+def _certify(recip, coil, cmap, clusters, x, f, didt) -> ContactSearch:
     """Lift every distinct pose near the best clear by the exact casing triangles, score it
     exactly, and return the best."""
     n = len(x)
@@ -524,9 +495,11 @@ def _certify(ctx, coil, tf, cmap, clusters, x, f, didt, magnitude) -> ContactSea
     order = order[f[order] >= f.max() - _CERT_MARGIN * abs(f.max())]
     keep = np.array(_distinct(x, order))
     frames, _, flags = contact_frames(cmap, clusters, cp.asarray(x[keep]))
-    frames, clear_k = certify_frames(ctx, casing_triangles(coil), cmap.clearance_mm, frames)
-    exact_k = exact_functional(tf, coil, frames, didt)
-    obj_k = cp.linalg.norm(exact_k, axis=1) if magnitude else exact_k[:, 0]
+    frames, clear_k = certify_frames(
+        recip.ctx, casing_triangles(coil), cmap.clearance_mm, frames
+    )
+    exact_k = functional(recip, coil, frames, didt)
+    obj_k = cp.linalg.norm(exact_k, axis=1) if recip.magnitude else exact_k[:, 0]
     obj_k, exact_h, frames_h, bad = _fetch(obj_k, exact_k, frames, flags.max())
     if bad != 0:
         raise RuntimeError(
@@ -547,6 +520,5 @@ def _certify(ctx, coil, tf, cmap, clusters, x, f, didt, magnitude) -> ContactSea
         generations=np.zeros(n, dtype=np.int32),
         n_agree=0,
         n_scored=0,
-        n_sampled=0,
         clearance_mm=float(clear_k[k]),
     )

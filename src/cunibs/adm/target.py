@@ -21,39 +21,6 @@ if TYPE_CHECKING:
 # coordinate lands 10-20 mm from gray matter.
 FAR_FROM_REGION_MM = 5.0
 
-# How far a point at squared distance d2 from element e's barycentre lies outside the ball about
-# that barycentre reaching its farthest corner, or 0 inside it.
-_outside_reach = cp.ElementwiseKernel(
-    "raw float64 nodes, raw int32 tets, raw float64 barys, int32 e, float64 d2",
-    "float64 gap",
-    """
-    double reach2 = 0.0;
-    for (int k = 0; k < 4; ++k) {
-        const long long n = tets[4LL * e + k];
-        const double dx = nodes[3 * n] - barys[3LL * e];
-        const double dy = nodes[3 * n + 1] - barys[3LL * e + 1];
-        const double dz = nodes[3 * n + 2] - barys[3LL * e + 2];
-        reach2 = fmax(reach2, dx * dx + dy * dy + dz * dz);
-    }
-    gap = fmax(sqrt(d2) - sqrt(reach2), 0.0);
-    """,
-    "cunibs_outside_reach",
-)
-
-# Squared distance from element e's barycentre to pos, each step rounded on its own so that no
-# contraction moves an element across an ROI's edge.
-_distance_sq = cp.ElementwiseKernel(
-    "raw float64 barys, int32 e, raw float64 pos",
-    "float64 d2",
-    """
-    const double dx = barys[3LL * e] - pos[0];
-    const double dy = barys[3LL * e + 1] - pos[1];
-    const double dz = barys[3LL * e + 2] - pos[2];
-    d2 = __dadd_rn(__dadd_rn(__dmul_rn(dx, dx), __dmul_rn(dy, dy)), __dmul_rn(dz, dz));
-    """,
-    "cunibs_distance_sq",
-)
-
 
 @dataclass(frozen=True, init=False, eq=False)
 class Target:
@@ -108,8 +75,8 @@ class ResolvedTarget:
     directions: cp.ndarray  # (D, 3) float64 orthonormal adjoint directions
     magnitude: bool  # True when directions are the canonical basis for |E|
     barycenter_mm: cp.ndarray  # (3,) float64 ROI centroid
-    # How far the requested position lies outside the region, in mm, measured to the nearest
-    # element's bounding sphere.
+    # How far the requested position lies outside the region, in mm: outside the ball about the
+    # nearest element's barycentre that holds the element.
     offset_mm: float = 0.0
 
 
@@ -129,8 +96,8 @@ def check_target(target: ResolvedTarget, n_elements: int) -> None:
             f"elements and {target.weights.size} weights."
         )
     shape = target.directions.shape
-    if len(shape) != 2 or shape[1] != 3 or not 1 <= shape[0] <= 3:
-        raise ValueError(f"A target's directions must be (1, 3) to (3, 3), got {shape}.")
+    if shape not in ((1, 3), (3, 3)):
+        raise ValueError(f"A target's directions must be (1, 3) or (3, 3), got {shape}.")
     if not (int(idx.min()) >= 0 and int(idx.max()) < n_elements):
         raise ValueError(
             f"The target names elements outside this mesh's {n_elements}; "
@@ -159,16 +126,18 @@ def resolve_target(
     if region_ids.shape[0] == 0:
         raise ValueError(f"Region {target.region!r} contains no elements.")
 
-    d2 = _distance_sq(barys, region_ids, cp.asarray(target.position_mm, dtype=cp.float64))
-
-    if target.radius_mm <= 0.0:
-        sel = region_ids[cp.argmin(d2)][None]
-    else:
-        within = d2 <= target.radius_mm**2
-        if not bool(within.any()):
-            within = d2 == d2.min()
-        sel = region_ids[within]
-    offset_mm = float(_outside_reach(ctx.nodes_mm, ctx.tet_nodes, barys, region_ids, d2).min())
+    x2, y2, z2 = cp.square(barys[region_ids] - cp.asarray(target.position_mm)).T
+    d2 = x2 + y2 + z2
+    at = cp.argmin(d2)
+    nearest = region_ids[at]
+    sel = nearest[None]
+    if target.radius_mm > 0.0:
+        within = region_ids[d2 <= target.radius_mm**2]
+        if within.size:
+            sel = within
+    corners = ctx.nodes_mm[ctx.tet_nodes[nearest]] - barys[nearest]
+    reach_mm = cp.linalg.norm(corners, axis=1).max()
+    offset_mm = max(float(cp.sqrt(d2[at]) - reach_mm), 0.0)
     if offset_mm > FAR_FROM_REGION_MM:
         warnings.warn(
             f"The target at {np.array2string(target.position_mm, precision=1)} mm lies "

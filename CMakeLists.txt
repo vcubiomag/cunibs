@@ -56,8 +56,7 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/fem/reorder.cu
   src/cunibs/solver/fem/raycast.cu
   src/cunibs/solver/fem/skin.cu
-  src/cunibs/solver/fem/adm.cu
-  src/cunibs/solver/fem/qtree.cu
+  src/cunibs/solver/fem/tree.cu
   src/cunibs/solver/fem/moments.cu
   src/cunibs/solver/fem/region_stats.cu
   src/cunibs/solver/fem/seed.cu
@@ -75,7 +74,7 @@ target_include_directories(_solver_ext PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/cu
 target_compile_options(_solver_ext PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
 # Squared distances in the dipole and tree-code pair loops are never denormal, so flushing them
 # costs nothing and spares rsqrt its denormal rescaling, four instructions per source-point pair.
-set_source_files_properties(src/cunibs/solver/coil/dadt.cu src/cunibs/solver/fem/qtree.cu
+set_source_files_properties(src/cunibs/solver/coil/dadt.cu src/cunibs/solver/fem/tree.cu
   PROPERTIES COMPILE_OPTIONS "--ftz=true")
 
 if(MSVC)

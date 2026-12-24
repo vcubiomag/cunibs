@@ -31,6 +31,9 @@ constexpr unsigned kFullWarp = 0xffffffffu;
 
 static_assert(kBlock % kWarp == 0, "a block must be a whole number of warps");
 
+// n rounded up to whole quads, which is what a vector load reads.
+constexpr int whole_quads(int n) { return (n + 3) / 4 * 4; }
+
 // Widest block of the per-placement stages: the shared mesh arrays are read once per block of up
 // to this many placements. Per-placement arrays stay separate contiguous buffers, passed as a pack
 // of pointers, so a placement's result layout does not depend on its block.
@@ -47,6 +50,9 @@ struct Pack {
 inline constexpr std::array kBlockWidths = {1, 2, 4, 8};
 // Widths of the per-placement stages, which feed a solve block in chunks of up to kMaxStageBlock.
 inline constexpr std::array kStageWidths = {1, 2, 3, 4, 5, 6, 7, 8};
+
+// The adjoint directions of a target: one component of its field, or all three for the magnitude.
+inline constexpr std::array kTargetDirections = {1, 3};
 
 inline bool is_block_width(int k) {
     return std::ranges::find(kBlockWidths, k) != kBlockWidths.end();

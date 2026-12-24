@@ -1,573 +1,210 @@
-"""Adjoint (reciprocity) solves that turn the target E-field into a nodal weight field.
+"""Adjoint (reciprocity) solves: a target's E-field as a sum over a coil's dipoles.
 
 For a target functional ``J = Σ_e α_e ê·E_e`` (a volume-weighted ROI average of the E-field
 component along ``ê``), the adjoint potential ``λ`` solving ``K λ = c`` (with ``K`` the forward
-SPD stiffness and ``c[n] = Σ_e α_e (ê·∇λ_i)``) gives ``J = Σ_e w_e · dadt_elm_e``, where
+stiffness and ``c[n] = Σ_e α_e (ê·∇λ_i)``) gives ``J = Σ_e w_e · dadt_elm_e``, where
 ``w_e = vol_e·σ_e·(G_e λ)`` and ``w_{e∈ROI} -= α_e ê``. Since ``dadt_elm_e`` is the mean of its four
 nodal ``dA/dt`` values, this collapses exactly to a nodal weighting ``J = Σ_n W_n · dadt_node_n``
-with ``W_n = ¼ Σ_{e∋n} w_e``, evaluable as a node-sourced N-body with no extra discretisation error.
+with ``W_n = ¼ Σ_{e∋n} w_e``. Exchanging that sum with the one over the coil's dipoles gives
+``J = didt Σ_j m_j · Q(s_j)`` with ``Q(p) = (μ0/4π) Σ_n W_n × (p - r_n) / |p - r_n|³``, which a tree
+code over the nodes evaluates at the dipoles of any placement.
 """
 
 from __future__ import annotations
 
 import math
-import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
-from cunibs._memory import build_arena
-from cunibs.adm.grid import Grid, SweptCoverage, build_grid
+from cunibs._common import check_didt
 from cunibs.adm.target import ResolvedTarget, Target, resolve_target
-from cunibs.fem.assembly import build_node2corner, csr_offsets
-from cunibs.fem.placement import compute_coil_transforms
+from cunibs.adm.tree import SourceTree, dipole_clusters, source_tree
 from cunibs.fem.solve import (
     DEFAULT_TOLERANCE,
     SolverContext,
     context_of,
     solve_reduced,
 )
+from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
-    adm_entry_floats,
-    adm_reach,
-    adm_sample,
-    adm_sample_tile,
-    adm_slot_corners,
-    node_gather,
-    node_weight,
+    adjoint_records,
+    dipole_functional,
+    tree_equivalents,
+    tree_record_floats,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import numpy.typing as npt
 
     from cunibs.coil import Coil
     from cunibs.simulation import Subject
 
-# The forward solve's tolerance. At 1e-5 the adjoint moves the surrogate by under 3e-6 of its
-# maximum, against the surrogate's own ~1e-3 error to a forward solve, and never changes the best
-# candidate.
+# The forward solve's tolerance. At 1e-5 the adjoint moves a functional by some 4e-6 of its
+# maximum on a head mesh.
 ADJOINT_TOLERANCE = DEFAULT_TOLERANCE
 
-# One byte per (rho, h) raster cell: whether some profile entry lies within reach of its centre.
-# Each step is rounded on its own so that no contraction moves a cell on the edge.
-_reach_profile = cp.ElementwiseKernel(
-    "raw float64 rc, raw float64 hc, raw float64 prof, int32 n_prof, int32 n_h, float64 reach_sq",
-    "uint8 hit",
-    """
-    const double r = rc[i / n_h];
-    const double h = hc[i % n_h];
-    hit = 0;
-    for (int j = 0; j < n_prof; ++j) {
-        const double dr = r - prof[2 * j];
-        const double dh = h - prof[2 * j + 1];
-        if (__dadd_rn(__dmul_rn(dr, dr), __dmul_rn(dh, dh)) <= reach_sq) {
-            hit = 1;
-            break;
-        }
-    }
-    """,
-    "cunibs_reach_profile",
-)
+# A cell of nodes is summed through its equivalents once its radius is at most this fraction of its
+# distance to the nearest dipole. A functional is then within 2e-5 of its value, and at the second
+# within 1e-3 in a third of the time, for searches that only rank placements.
+THETA = 0.5
+THETA_RANK = 0.8
 
-# Each node in grid index units, as float32, and its extended cell's flat index, or n_cells when
-# the node lies outside every extended cell. Each step is rounded on its own, so the coordinate is
-# the correctly rounded one whatever the compiler would fuse, and a node on a cell boundary lands
-# in the same cell on every architecture.
-_grid_cells = cp.ElementwiseKernel(
-    "raw float64 nodes, raw float64 origin, raw float64 spacing, int64 n0, int64 n1, int64 n2",
-    "raw float32 src, T flat",
-    """
-    const long long n_ext[3] = {n0, n1, n2};
-    long long ext[3];
-    bool inside = true;
-    for (int c = 0; c < 3; ++c) {
-        const double x = __dsub_rn(__dmul_rn(nodes[3 * i + c], 1e-3), origin[c]);
-        const float s = static_cast<float>(__ddiv_rn(x, spacing[c]));
-        src[3 * i + c] = s;
-        ext[c] = static_cast<long long>(floorf(s)) + 1;
-        inside = inside && ext[c] >= 0 && ext[c] < n_ext[c];
-    }
-    flat = static_cast<T>(inside ? (ext[0] * n1 + ext[1]) * n2 + ext[2] : n0 * n1 * n2);
-    """,
-    "cunibs_grid_cells",
-)
-
-# out[d, j] = float32(w[d, order[j]]) for (D, n, 3) weights.
-_gather_rows = cp.ElementwiseKernel(
-    "raw float64 w, raw int64 order, int64 n",
-    "float32 out",
-    """
-    const long long row = i / 3;
-    const long long d = row / n;
-    out = static_cast<float>(w[(d * n + order[row % n]) * 3 + i % 3]);
-    """,
-    "cunibs_gather_rows",
-)
-
-# One packed slot entry per row of out: source idx[k]'s position, then its weight per direction,
-# then zero padding to the row width.
-_pack_entries = cp.ElementwiseKernel(
-    "raw float32 src, raw float32 w, raw int64 idx, int64 n_src, int32 n_dir, int32 width",
-    "float32 out",
-    """
-    const long long j = idx[i / width];
-    const int f = i % width;
-    if (f < 3) {
-        out = src[3 * j + f];
-    } else if (f < 3 + 3 * n_dir) {
-        out = w[((f - 3) / 3 * n_src + j) * 3 + (f - 3) % 3];
-    } else {
-        out = 0.0f;
-    }
-    """,
-    "cunibs_pack_entries",
-)
+# One launch places the coil at most this many times, so that a long list neither holds a desktop's
+# GPU nor needs much memory.
+_FRAMES_A_PASS = 2048
 
 
-def _sorted_roi(target: ResolvedTarget) -> tuple[cp.ndarray, cp.ndarray]:
-    """The ROI elements in ascending order as int32, and where each sits in ``target.elem_idx``."""
-    order = cp.argsort(target.elem_idx)
-    return cp.ascontiguousarray(target.elem_idx[order], dtype=cp.int32), order
-
-
-def _adjoint_rhs(
-    ctx: SolverContext, target: ResolvedTarget, roi: cp.ndarray, roi_order: cp.ndarray
-) -> cp.ndarray:
-    """Assemble the nodal adjoint RHS ``c``, ``(n_nodes, D)``, one column per direction ``ê``.
-
-    Each node sums its corners' contributions ``α_e (ê·∇λ_i)`` over a node2corner CSR of the ROI's
-    own tetrahedra in its fixed order, as every other assembly does; a scatter from the ROI would
-    need atomics and would sum a node's corners in whatever order the blocks retired.
-    """
-    ptr, idx = build_node2corner(ctx.tet_nodes[roi], ctx.n_nodes)
-    g_roi = ctx.g[roi].astype(cp.float64)
-    alpha = target.weights[roi_order]
-    c = cp.empty((ctx.n_nodes, int(target.directions.shape[0])), dtype=cp.float64)
-    column = cp.empty(ctx.n_nodes, dtype=cp.float64)
-    stream = cp.cuda.get_current_stream().ptr
-    for d in range(c.shape[1]):
-        values = alpha[:, None] * (g_roi @ target.directions[d])
-        node_gather(cp.ascontiguousarray(values).ravel(), ptr, idx, column, stream)
-        c[:, d] = column
-    return c
-
-
-@dataclass(eq=False)
-class AdjointField:
-    """Nodal reciprocity weights for each adjoint direction (pre-grid)."""
-
-    ctx: SolverContext
-    target: ResolvedTarget
-    node_weights: cp.ndarray  # (D, n_nodes, 3) float64
-
-
-def adjoint_potentials(
-    ctx: SolverContext,
-    target: ResolvedTarget,
-    tolerance: float = ADJOINT_TOLERANCE,
-) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
-    """The adjoint potentials ``(D, n_nodes)``, every direction solved in one block, with the
-    target's sorted elements and their order (see :func:`_sorted_roi`).
-
-    The directions share the operator, so they go through the block solver as columns sharing each
-    stiffness and hierarchy read. A column's result does not depend on the block it was solved in,
-    so this is the same answer one solve per direction gives. The system is the forward one, so
-    its operator and hierarchy are ``ctx.solver``'s and only the stopping rule is the adjoint's.
-    """
-    solver = ctx.solver
-    n_dir = int(target.directions.shape[0])
-    roi, roi_order = _sorted_roi(target)
-    reduced = _adjoint_rhs(ctx, target, roi, roi_order)[solver.idx]
-    # A direction the target cannot see has a zero right-hand side and solves to zero.
-    x, _ = solve_reduced(solver, reduced, tolerance=tolerance)
-    del reduced
-    lams = cp.zeros((n_dir, ctx.n_nodes), dtype=cp.float64)
-    lams[:, solver.idx] = x.T
-    return lams, roi, roi_order
-
-
-def solve_adjoint(
-    ctx: SolverContext,
-    target: ResolvedTarget,
-    *,
-    tolerance: float = ADJOINT_TOLERANCE,
-) -> AdjointField:
-    """Run the adjoint solves (:func:`adjoint_potentials`) and return the nodal weights ``W_n``."""
-    lams, roi, roi_order = adjoint_potentials(ctx, target, tolerance)
-    n_dir = int(lams.shape[0])
-
-    # W_n = ¼ Σ_{e∋n} w_e with w_e = vol_e·σ_e·(G_e λ), less α_e ê on the ROI elements: the
-    # direct -ê·dA/dt_{ROI} term folded into the element weights.
-    alpha = cp.ascontiguousarray(target.weights[roi_order], dtype=cp.float64)
-    directions = cp.asnumpy(target.directions)
-    stream = cp.cuda.get_current_stream().ptr
-    node_w = cp.empty((n_dir, ctx.n_nodes, 3), dtype=cp.float64)
-    for d in range(n_dir):
-        node_weight(
-            lams[d],
-            ctx.tet_nodes,
-            ctx.g,
-            ctx.neg_vc,
-            ctx.node2corner_ptr,
-            ctx.node2corner_idx,
-            roi,
-            alpha,
-            [float(v) for v in directions[d]],
-            node_w[d],
-            stream,
-        )
-    return AdjointField(ctx=ctx, target=target, node_weights=node_w)
-
-
-@dataclass(eq=False)
+@dataclass(frozen=True, eq=False)
 class ReciprocityField:
-    """Adjoint weights sampled as a Q-field on a regular grid, the input to the placement evaluator.
+    """A target's adjoint, ready to turn placements of any coil into the target's E-field.
 
-    ``q`` holds, per adjoint direction, the reciprocity field
-    ``Q_d(g) = (μ0/4π) Σ_n W_{d,n} × (g - r_n) / |g - r_n|³`` so that the target E-field component
-    of any placement is ``E_d = didt · Σ_j m_j · Q_d(s_j)`` (``s_j``, ``m_j`` = placed coil dipoles).
-    It is laid out ``(nx, ny, nz, D, 3)`` so that one grid point's every direction is one read.
-
-    Q is singular at every mesh node and the grid's cells straddle the scalp, so ``q`` leaves out,
-    at each point, the nodes in the eight cells around it, and no near-node term is ever
-    interpolated. A sampled cell whose 27 neighbours hold a node (``cell_near``) gets a slot: its
-    own eight corners ``q_near`` without those nodes, and the nodes themselves, which the evaluator
-    sums at the dipole directly. ``src`` and ``src_w`` are the nodes in grid index units and their
-    weights, sorted by extended cell (-1 .. n-1 per axis, so every grid point has all eight of its
-    cells), and ``cell_ptr`` is their CSR. A slot's nodes are ``entries[list_ptr[i]:list_ptr[i+1]]``,
-    each its position then its weights, packed so one is a few vector loads.
-
-    Only the points a coil can reach are sampled when the grid carries a coverage; ``sampled``
-    marks them, and ``cell_ok`` marks the cells whose eight corners all are, which is the only
-    place interpolation is allowed to read. A frame that lands elsewhere has its points sampled on
-    demand from the kept sources, so the coverage decides what is paid up front and never what a
-    frame may ask for. Threads can share a field: sampling swaps in new slot arrays, never changes
-    ones an evaluation may be reading, and :meth:`slot_arrays` gives each evaluation one set.
+    ``records`` holds the nodal weights ``W`` and what the tree's cells stand for them with (see
+    :class:`~cunibs.adm.tree.SourceTree`).
     """
 
     ctx: SolverContext
     target: ResolvedTarget
-    grid: Grid
-    q: cp.ndarray  # (nx, ny, nz, D, 3) float32
-    magnitude: bool
-    sampled: cp.ndarray  # (nx * ny * nz,) uint8
-    cell_ok: cp.ndarray  # ((nx-1) * (ny-1) * (nz-1),) uint8
-    cell_near: cp.ndarray  # ((nx-1) * (ny-1) * (nz-1),) uint8
-    src: cp.ndarray  # (n_nodes, 3) float32, grid index units
-    src_w: cp.ndarray  # (D, n_nodes, 3) float32
-    cell_ptr: cp.ndarray  # ((nx+1) * (ny+1) * (nz+1) + 1,) int32
-    tile_box: cp.ndarray  # (ceil(n_nodes / adm_sample_tile()), 6) int32
-    cell_slot: cp.ndarray  # ((nx-1) * (ny-1) * (nz-1),) int32, -1 for none
-    slot_cells: cp.ndarray  # (n_slots,) int64 flat cell index
-    list_ptr: cp.ndarray  # (n_slots + 1,) int32
-    entries: cp.ndarray  # (n_entries, adm_entry_floats(D)) float32
-    q_near: cp.ndarray  # (n_slots, 8, D, 3) float32
-    # The coil's offset from the scalp and the candidate centres the coverage was built for, or
-    # None for a field not built by build_reciprocity. optimize_placement defaults to both.
-    distance_mm: float | None = None
-    centers_mm: npt.NDArray[np.float64] | None = None
-    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    tree: SourceTree
+    records: cp.ndarray
+
+    @property
+    def magnitude(self) -> bool:
+        """Whether the target is the field's magnitude, which takes three directions."""
+        return self.target.magnitude
 
     @property
     def n_directions(self) -> int:
-        return int(self.q.shape[3])
-
-    def slot_arrays(self) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray]:
-        """``cell_ok``, ``cell_slot``, flat ``q_near``, ``list_ptr`` and flat ``entries`` as one set."""
-        with self._lock:
-            return (
-                self.cell_ok,
-                self.cell_slot,
-                self.q_near.reshape(-1),
-                self.list_ptr,
-                self.entries.reshape(-1),
-            )
-
-    def sample_points(self, points: cp.ndarray) -> None:
-        """Sample the field at those of the flat grid indices ``points`` not yet sampled."""
-        with self._lock:
-            # Writing a point again could tear the value another thread's evaluation is reading.
-            points = points[self.sampled[points] == 0]
-            if points.size == 0:
-                return
-            grid = self.grid
-            stream = cp.cuda.get_current_stream()
-            adm_sample(
-                self.src,
-                self.src_w,
-                self.tile_box,
-                cp.ascontiguousarray(cp.sort(points), dtype=cp.int64),
-                *grid.kernel_args,
-                self.q.reshape(-1),
-                stream.ptr,
-            )
-            self.sampled[points] = 1
-            self.cell_ok = _cells_ok(self.sampled, grid.shape)
-            fresh = (self.cell_ok & self.cell_near).astype(cp.bool_) & (self.cell_slot < 0)
-            self._add_slots(cp.flatnonzero(fresh))
-            # Another thread's stream may read these as soon as the lock is free.
-            stream.synchronize()
-
-    def _add_slots(self, cells: cp.ndarray) -> None:
-        """Give each of the sampled near cells ``cells`` a slot: its node list and corners."""
-        if cells.size == 0:
-            return
-        grid = self.grid
-        _, ny, nz = grid.shape
-        ix = cells // ((ny - 1) * (nz - 1))
-        iy = (cells // (nz - 1)) % (ny - 1)
-        iz = cells % (nz - 1)
-        # Cell i's neighbours are extended cells i .. i + 2; each (x, y) row's three are adjacent.
-        rows = cp.stack(
-            [
-                ((ix + a) * (ny + 1) + (iy + b)) * (nz + 1) + iz
-                for a in range(3)
-                for b in range(3)
-            ],
-            axis=1,
-        )
-        lo = self.cell_ptr[rows].ravel()
-        seg = self.cell_ptr[rows + 3].ravel() - lo
-        ends = cp.cumsum(seg)
-        entry = cp.arange(int(ends[-1]), dtype=cp.int64)
-        owner = cp.searchsorted(ends, entry, side="right")
-        idx = lo[owner] + (entry - (ends - seg)[owner])
-
-        first = int(self.slot_cells.size)
-        counts = seg.reshape(-1, 9).sum(axis=1)
-        self.list_ptr = cp.concatenate(
-            [self.list_ptr, self.list_ptr[-1] + cp.cumsum(counts).astype(cp.int32)]
-        )
-        packed = cp.empty((int(idx.size), self.entries.shape[1]), dtype=cp.float32)
-        _pack_entries(
-            self.src,
-            self.src_w,
-            idx,
-            int(self.src.shape[0]),
-            self.n_directions,
-            int(packed.shape[1]),
-            packed,
-        )
-        fresh = cp.empty((int(cells.size), *self.q_near.shape[1:]), cp.float32)
-        if first == 0:
-            self.entries, self.q_near = packed, fresh
-        else:
-            self.entries = cp.concatenate([self.entries, packed])
-            self.q_near = cp.concatenate([self.q_near, fresh])
-        del packed, fresh
-        self.slot_cells = cp.concatenate([self.slot_cells, cells.astype(cp.int64)])
-        self.cell_slot = self.cell_slot.copy()
-        self.cell_slot[cells] = cp.arange(first, first + int(cells.size), dtype=cp.int32)
-        adm_slot_corners(
-            self.slot_cells,
-            first,
-            self.list_ptr,
-            self.entries.reshape(-1),
-            self.n_directions,
-            self.q.reshape(-1),
-            *grid.kernel_args,
-            self.q_near.reshape(-1),
-            cp.cuda.get_current_stream().ptr,
-        )
+        return int(self.target.directions.shape[0])
 
 
-def _cells_ok(sampled: cp.ndarray, shape: tuple[int, int, int]) -> cp.ndarray:
-    """One byte per cell: whether all eight of its corners are sampled."""
-    ok = sampled.reshape(shape).astype(cp.bool_)
-    ok = ok[:-1] & ok[1:]
-    ok = ok[:, :-1] & ok[:, 1:]
-    ok = ok[:, :, :-1] & ok[:, :, 1:]
-    return ok.astype(cp.uint8).ravel()
+def _adjoint_rhs(ctx: SolverContext, target: ResolvedTarget) -> cp.ndarray:
+    """The right-hand sides ``c``, ``(n_nodes, D)``, one column per direction ``ê``.
 
-
-def _reachable(grid: Grid, coverage: SweptCoverage) -> cp.ndarray:
-    """One byte per grid point: whether the coverage's swept region reaches it.
-
-    The coil's ``(rho, h)`` profile is rasterised once at a quarter of the grid spacing, each cell
-    marked when its centre lies within the margin of some dipole plus the raster's own half
-    diagonal, so the raster never misses a point the margin covers. Every grid point then looks
-    its cylindrical coordinates up against each centre's axis.
+    An ROI is small beside the mesh, so its elements are summed on the host, in their own order: a
+    device scatter would add a node's corners in whatever order the blocks retired.
     """
-    cell = min(grid.spacing_m) / 4.0
-    margin = coverage.margin_m
-    prof = coverage.profile_m
-    rho_hi = float(prof[:, 0].max()) + margin + cell
-    h_lo = float(prof[:, 1].min()) - margin - cell
-    h_hi = float(prof[:, 1].max()) + margin + cell
-    n_rho = math.ceil(rho_hi / cell) + 1
-    n_h = math.ceil((h_hi - h_lo) / cell) + 1
-    rc = (cp.arange(n_rho, dtype=cp.float64) + 0.5) * cell
-    hc = h_lo + (cp.arange(n_h, dtype=cp.float64) + 0.5) * cell
-    reach_sq = (margin + cell * 0.5 * 2.0**0.5) ** 2
-    # A coil's dipoles repeat (rho, h) pairs, and each cell only asks whether any one is in reach.
-    # cp.unique with an axis sorts on the host, so the duplicates are dropped after a lexsort.
-    ordered = cp.asarray(prof, dtype=cp.float64)[cp.lexsort(prof.T)]
-    first = cp.ones(int(ordered.shape[0]), dtype=cp.bool_)
-    first[1:] = (ordered[1:] != ordered[:-1]).any(axis=1)
-    unique = cp.ascontiguousarray(ordered[first])
-    profile = cp.empty((n_rho, n_h), dtype=cp.uint8)
-    _reach_profile(rc, hc, unique, int(unique.shape[0]), n_h, reach_sq, profile)
-
-    mask = cp.empty(grid.n_points, dtype=cp.uint8)
-    adm_reach(
-        *grid.kernel_args,
-        cp.ascontiguousarray(coverage.origins_m, dtype=cp.float64),
-        cp.ascontiguousarray(coverage.axes, dtype=cp.float64),
-        profile,
-        h_lo,
-        cell,
-        mask,
-        cp.cuda.get_current_stream().ptr,
+    elem = target.elem_idx
+    tets, g, alpha, directions = (
+        cp.asnumpy(a)
+        for a in (ctx.tet_nodes[elem], ctx.g[elem], target.weights, target.directions)
     )
-    return mask
-
-
-def _binned_sources(
-    adjoint: AdjointField, grid: Grid
-) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray]:
-    """The nodes in grid index units sorted by extended cell, their weights, CSR, tile boxes and
-    ``cell_near``.
-
-    Nodes outside the extended cells are never near a grid point, so they follow the binned ones
-    and only enter the far field.
-    """
-    nodes = cp.ascontiguousarray(cp.asarray(adjoint.ctx.nodes_mm), dtype=cp.float64)
-    n_src = int(nodes.shape[0])
-    n_ext = tuple(int(n) + 1 for n in grid.shape)
-    n_cells = n_ext[0] * n_ext[1] * n_ext[2]
-    src = cp.empty((n_src, 3), dtype=cp.float32)
-    # Binned from the float32 coordinates the kernels read, so both sides agree on every cell.
-    flat = cp.empty(n_src, dtype=cp.int32 if n_cells < np.iinfo(np.int32).max else cp.int64)
-    _grid_cells(nodes, cp.asarray(grid.origin_m), cp.asarray(grid.spacing_m), *n_ext, src, flat)
-    order = cp.argsort(flat, kind="stable")
-    cell_ptr = csr_offsets(flat[order], n_cells)
-
-    occupied = (cell_ptr[1:] > cell_ptr[:-1]).reshape(n_ext)
-    # Cell i's 27 neighbours are extended cells i .. i + 2 on each axis.
-    near = occupied[:-2] | occupied[1:-1] | occupied[2:]
-    near = near[:, :-2] | near[:, 1:-1] | near[:, 2:]
-    near = near[:, :, :-2] | near[:, :, 1:-1] | near[:, :, 2:]
-
-    src = src[order]
-    tile = adm_sample_tile()
-    pad = (-n_src) % tile
-    cells = cp.pad(cp.floor(src).astype(cp.int32), ((0, pad), (0, 0)), mode="edge").reshape(
-        -1, tile, 3
-    )
-    tile_box = cp.concatenate([cells.min(axis=1), cells.max(axis=1)], axis=1)
-    weights = cp.ascontiguousarray(adjoint.node_weights, dtype=cp.float64)
-    w = cp.empty((int(weights.shape[0]), n_src, 3), dtype=cp.float32)
-    _gather_rows(weights, order, n_src, w)
-    return src, w, cell_ptr, tile_box, near.astype(cp.uint8).ravel()
-
-
-def _sampled_field(
-    ctx: SolverContext,
-    target: ResolvedTarget,
-    grid: Grid,
-    binned: tuple[cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray, cp.ndarray],
-    points: cp.ndarray,
-) -> ReciprocityField:
-    """A reciprocity field over ``binned`` sources (see :func:`_binned_sources`), sampled at
-    ``points``."""
-    src, src_w, cell_ptr, tile_box, cell_near = binned
-    n_dir = int(src_w.shape[0])
-    field = ReciprocityField(
-        ctx=ctx,
-        target=target,
-        grid=grid,
-        q=cp.zeros((*grid.shape, n_dir, 3), dtype=cp.float32),
-        magnitude=target.magnitude,
-        sampled=cp.zeros(grid.n_points, dtype=cp.uint8),
-        cell_ok=cp.zeros(0, dtype=cp.uint8),
-        cell_near=cell_near,
-        src=src,
-        src_w=src_w,
-        cell_ptr=cell_ptr,
-        tile_box=tile_box,
-        cell_slot=cp.full(cell_near.size, -1, dtype=cp.int32),
-        slot_cells=cp.zeros(0, dtype=cp.int64),
-        list_ptr=cp.zeros(1, dtype=cp.int32),
-        entries=cp.zeros((0, adm_entry_floats(n_dir)), dtype=cp.float32),
-        q_near=cp.zeros((0, 8, n_dir, 3), dtype=cp.float32),
-    )
-    field.sample_points(points)
-    return field
-
-
-def _coverage_grid(
-    ctx: SolverContext,
-    coil: Coil,
-    centers_mm: npt.ArrayLike,
-    distance_mm: float,
-    spacing_mm: float,
-    margin_mm: float,
-) -> tuple[Grid, SweptCoverage]:
-    """Grid covering every coil dipole for the coil placed at any rotation on each center, and
-    the part of it those dipoles can reach."""
-    centers = cp.ascontiguousarray(cp.asarray(centers_mm, dtype=cp.float64).reshape(-1, 3))
-    # No handle: only the translation and coil axis are read, which a rotation about it keeps.
-    base = compute_coil_transforms(ctx, centers, None, distance_mm)
-    origins_m = base[:, :3, 3] * 1e-3
-    # A dipole stays within max|position| of the coil origin at any rotation; dilate by that + margin.
-    pos = cp.asarray(coil.positions_m, dtype=cp.float64)
-    reach_mm = float(cp.linalg.norm(pos, axis=1).max()) * 1e3
-    grid = build_grid(origins_m, spacing_mm=spacing_mm, margin_mm=reach_mm + margin_mm)
-    coverage = SweptCoverage(
-        origins_m=cp.ascontiguousarray(origins_m),
-        axes=cp.ascontiguousarray(base[:, :3, 2]),
-        profile_m=cp.ascontiguousarray(
-            cp.stack([cp.linalg.norm(pos[:, :2], axis=1), pos[:, 2]], axis=1)
-        ),
-        margin_m=margin_mm * 1e-3,
-    )
-    return grid, coverage
+    nodes, corner = np.unique(tets, return_inverse=True)
+    c = np.zeros((len(nodes), len(directions)))
+    values = alpha[:, None, None] * (g.astype(np.float64) @ directions.T)
+    np.add.at(c, corner.reshape(-1), values.reshape(-1, len(directions)))
+    b = cp.zeros((ctx.n_nodes, len(directions)), dtype=cp.float32)
+    b[cp.asarray(nodes)] = cp.asarray(c, dtype=cp.float32)
+    return b
 
 
 def build_reciprocity(
     subject: Subject | SolverContext,
-    coil: Coil,
     target: Target | ResolvedTarget,
-    centers_mm: npt.ArrayLike,
     *,
-    distance_mm: float = 4.0,
-    spacing_mm: float = 3.0,
-    margin_mm: float = 8.0,
     tolerance: float = ADJOINT_TOLERANCE,
 ) -> ReciprocityField:
-    """Build the reciprocity field: adjoint solves plus a Q-field grid covering the candidates.
-
-    ``centers_mm`` are the scalp positions the coil may occupy, at ``distance_mm`` from the scalp;
-    the grid is sized to contain every coil dipole over those positions at any rotation, and the
-    field remembers both so :func:`~cunibs.adm.optimize_placement` can default to them.
-    ``tolerance`` is the adjoint solves' relative residual.
-    """
-    if not (math.isfinite(distance_mm) and distance_mm >= 0.0):
-        raise ValueError(f"distance_mm must be non-negative and finite, got {distance_mm!r}.")
+    """Solve the target's adjoint, one potential per direction, and keep it for any coil and
+    placement. ``tolerance`` is the solves' relative residual."""
     if not (math.isfinite(tolerance) and tolerance > 0.0):
         raise ValueError(f"tolerance must be positive and finite, got {tolerance!r}.")
-    if not (math.isfinite(margin_mm) and margin_mm >= 0.0):
-        raise ValueError(f"margin_mm must be non-negative and finite, got {margin_mm!r}.")
     ctx = context_of(subject)
-    centers = np.ascontiguousarray(cp.asnumpy(centers_mm), dtype=np.float64).reshape(-1, 3)
-    if centers.shape[0] == 0 or not np.isfinite(centers).all():
-        raise ValueError("centers_mm must hold at least one finite scalp position.")
-    # The field and what it holds come from the caller's allocator; the adjoint solve, the binning
-    # and the reach raster are the build's own temporaries.
-    with build_arena() as arena:
-        with arena.resident():
-            resolved = resolve_target(ctx, target)
-        grid, coverage = _coverage_grid(ctx, coil, centers, distance_mm, spacing_mm, margin_mm)
-        points = cp.flatnonzero(_reachable(grid, coverage))
-        del coverage
-        adjoint = solve_adjoint(ctx, resolved, tolerance=tolerance)
-        binned = tuple(arena.keep(a) for a in _binned_sources(adjoint, grid))
-        # The float64 node weights are spent once binned, so they go before q is allocated.
-        del adjoint
-        with arena.resident():
-            field = _sampled_field(ctx, resolved, grid, binned, points)
-    field.distance_mm = float(distance_mm)
-    field.centers_mm = centers
-    return field
+    target = resolve_target(ctx, target)
+    tree = source_tree(ctx)
+    # The operator is the forward one, so its hierarchy is too.
+    solver = ctx.solver
+    rhs = cp.ascontiguousarray(_adjoint_rhs(ctx, target)[solver.idx], dtype=cp.float64)
+    n_dir = int(rhs.shape[1])
+    potentials = cp.zeros((ctx.n_nodes, n_dir), dtype=cp.float64)
+    potentials[solver.idx], _ = solve_reduced(solver, rhs, tolerance=tolerance)
+    stream = cp.cuda.get_current_stream().ptr
+    records = cp.empty((tree.n_records, tree_record_floats(n_dir)), dtype=cp.float32)
+    adjoint_records(
+        potentials,
+        ctx.tet_nodes,
+        ctx.g,
+        ctx.neg_vc,
+        cp.ascontiguousarray(target.elem_idx, dtype=cp.int32),
+        cp.ascontiguousarray(target.weights, dtype=cp.float32),
+        cp.ascontiguousarray(target.directions, dtype=cp.float32),
+        ctx.node2corner_ptr,
+        ctx.node2corner_idx,
+        tree.order,
+        tree.src,
+        records,
+        stream,
+    )
+    for cells in tree.levels:
+        tree_equivalents(cells, tree.box, tree.link, records, n_dir, stream)
+    return ReciprocityField(ctx=ctx, target=target, tree=tree, records=records)
+
+
+def functional(
+    recip: ReciprocityField, coil: Coil, frames: cp.ndarray, didt: float, theta: float = THETA
+) -> cp.ndarray:
+    """:func:`evaluate_frames` on the device, for affines already there, the tree opened at
+    ``theta``."""
+    tree, dipoles = recip.tree, dipole_clusters(coil)
+    rows = cp.array(frames[:, :3], dtype=cp.float64)
+    rows[:, :, 3] -= cp.asarray(tree.center_mm)
+    rows = cp.ascontiguousarray(rows, dtype=cp.float32)
+    n, n_clusters = int(rows.shape[0]), int(dipoles.spheres.shape[0])
+    e = cp.empty((n, recip.n_directions), dtype=cp.float64)
+    for i in range(0, n, _FRAMES_A_PASS):
+        part = rows[i : i + _FRAMES_A_PASS]
+        out = cp.empty((int(part.shape[0]), n_clusters, recip.n_directions), dtype=cp.float32)
+        dipole_functional(
+            tree.box,
+            tree.link,
+            recip.records,
+            theta,
+            dipoles.pos,
+            dipoles.mom,
+            dipoles.ptr,
+            dipoles.spheres,
+            part,
+            out,
+            cp.cuda.get_current_stream().ptr,
+        )
+        e[i : i + _FRAMES_A_PASS] = didt * out.sum(axis=1, dtype=cp.float64)
+    return e
+
+
+def evaluate_frames(
+    recip: ReciprocityField,
+    coil: Coil,
+    transforms: npt.ArrayLike,
+    didt: float = 1e6,
+) -> npt.NDArray[np.float64]:
+    """The target's E-vector ``(P, D)`` for coil-to-head affines ``(P, 4, 4)``, one per placement,
+    each a rotation and a translation in **mm**: :func:`evaluate` on the raw matrices."""
+    check_didt(didt)
+    frames = cp.asarray(transforms, dtype=cp.float64).reshape(-1, 4, 4)
+    return cp.asnumpy(functional(recip, coil, frames, didt))
+
+
+def evaluate(
+    recip: ReciprocityField,
+    coil: Coil,
+    poses: CoilPose | Sequence[CoilPose],
+    didt: float = 1e6,
+) -> npt.NDArray[np.float64]:
+    """The target's E-vector for each pose, one component per adjoint direction, with no FEM solve.
+
+    Returns ``(P, D)``, or ``(D,)`` for a single pose: for magnitude targets ``D=3``
+    (orthonormal basis, ``|E| = ‖row‖``); for a directional target ``D=1``.
+
+    ``didt`` is the coil current's rate of change in A/s; the field is linear in it.
+    """
+    single = isinstance(poses, CoilPose)
+    poses = [poses] if single else list(poses)
+    for pose in poses:
+        if not isinstance(pose, CoilPose):
+            raise TypeError(f"expected CoilPose items, got {type(pose).__name__}.")
+    frames = np.array([p.matrix for p in poses], dtype=np.float64).reshape(-1, 4, 4)
+    e = evaluate_frames(recip, coil, frames, didt)
+    return e[0] if single else e

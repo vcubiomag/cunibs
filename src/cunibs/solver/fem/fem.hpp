@@ -143,71 +143,6 @@ void launch_ray_first_hit(const double* origins, const double* directions, const
                           double* out_t, int n_rays, int n_tri, double min_t,
                           cudaStream_t stream);
 
-// corner is indexed by corner id c = 4e + i, not by element.
-void launch_node_gather(const double* corner, const int* ptr, const int* idx, double* out,
-                        int n_nodes, cudaStream_t stream);
-
-// node_w (n_nodes, 3) = 1/4 sum over each node's corners of its element's reciprocity weight
-// vol*sigma*(G_e lam) - alpha_e * direction. roi_elems (n_roi,) are the ROI elements in ascending
-// order and roi_alpha their weights; direction is 3 host doubles.
-void launch_node_weight(const double* lam, const int* tet_nodes, const float* g,
-                        const float* neg_vc, int n_tet, const int* ptr, const int* idx,
-                        const int* roi_elems, const double* roi_alpha, int n_roi,
-                        const double* direction, double* node_w, int n_nodes,
-                        cudaStream_t stream);
-
-// A regular grid, as the ADM kernels see it: index (i, j, k) sits at origin + (i, j, k) * spacing,
-// in metres, and a point's values are row-major over (i, j, k). The kernels that work in grid index
-// units need the spacing equal on every axis.
-struct GridGeom {
-    double origin[3];
-    double spacing[3];
-    int n[3];
-
-    __host__ __device__ std::int64_t points() const {
-        return static_cast<std::int64_t>(n[0]) * n[1] * n[2];
-    }
-};
-
-// Candidate evaluation against a sampled reciprocity field. q is (nx, ny, nz, n_dir, 3) and cell_ok
-// one byte per cell, set when all eight of its corners were sampled. cell_slot is -1 or the cell's
-// slot: q_near (n_slots, 8, n_dir, 3) holds its corners without the sources in its 27 neighbours,
-// and list_ptr delimits those sources in entries, adm_entry_floats(n_dir) floats each: the
-// position in grid index units, then the n_dir weight vectors. frames are (n_frames, 4, 4)
-// coil-to-head affines with the translation in mm; coil_pos/coil_mom are the coil-frame dipoles in
-// metres. out is (n_frames, n_dir). fault is two device ints the caller sets to n_frames: they
-// receive the lowest candidate with a dipole off the grid, and the lowest with one in an unsampled
-// cell.
-void launch_adm_evaluate(const double* frames, int n_frames, const float* coil_pos,
-                         const float* coil_mom, int n_dip, const float* q,
-                         const unsigned char* cell_ok, const int* cell_slot, const float* q_near,
-                         const int* list_ptr, const float* entries, const GridGeom& g, int n_dir,
-                         double didt, double* out, int* fault, cudaStream_t stream);
-// Floats per packed slot entry.
-int adm_entry_floats(int n_dir);
-// Sources per adm_sample tile.
-int adm_sample_tile();
-// Samples the reciprocity field at the flat grid indices points, each from every source outside
-// its eight cells, into q (nx, ny, nz, n_dir, 3). src is (n_src, 3) in grid index units, sorted by
-// cell, and src_w (n_dir, n_src, 3); tile_box is (ceil(n_src / adm_sample_tile()), 6), each tile's
-// floor(src) bounding box as lo xyz then hi xyz. points must be sorted.
-void launch_adm_sample(const float* src, const float* src_w, int n_src, int n_dir,
-                       const int* tile_box, const std::int64_t* points, int n_points,
-                       const GridGeom& g, float* q, cudaStream_t stream);
-// Fills q_near for slots first_slot .. n_slots - 1, whose flat cell indices are slot_cells, from
-// q and each slot's entries. The slots' corners must already be sampled.
-void launch_adm_slot_corners(const std::int64_t* slot_cells, int first_slot, int n_slots,
-                             const int* list_ptr, const float* entries, int n_dir, const float* q,
-                             const GridGeom& g, float* q_near, cudaStream_t stream);
-// Sets need[p] = 1 for every grid point some dipole's interpolation reads.
-void launch_adm_mark(const double* frames, int n_frames, const float* coil_pos, int n_dip,
-                     const GridGeom& g, unsigned char* need, cudaStream_t stream);
-// mask[p] = 1 where a grid point falls in the coil's swept (rho, h) profile about any centre's
-// axis. profile is (n_rho, n_h) over rho = ir * cell, h = h0 + ih * cell.
-void launch_adm_reach(const GridGeom& g, const double* origins, const double* axes, int n_centers,
-                      const unsigned char* profile, int n_rho, int n_h, double h0, double cell,
-                      unsigned char* mask, cudaStream_t stream);
-
 // Statistics of k fields (n_tet,) over the region of n elements index. w are the elements' volumes
 // in fixed point, scale units per m^3 and summing to total, and bary their barycentres. out
 // is (k, kSummaryQuantiles + n_q + n_f): the peak, its element's barycentre, the centre of gravity
@@ -256,68 +191,58 @@ std::int64_t sweep_seed_work_size(int n, int m, int k);
 void launch_sweep_seed(const float* q, const double* b, int n, int m, int k, double* work,
                        double* x0, cudaStream_t stream);
 
-// Reciprocity tree code (qtree.cu). Cells are (center xyz, half-width) boxes in mm; a leaf has
-// child_lo = -1 and owns points [pt_lo, pt_hi). Sources live in one record array rec: the n_src
-// point records, then order^3 equivalent records for each cell of more than order^3 points, at
-// that cell's slot (-1 for the others), each qtree_record_floats(n_dir) floats (position, then
-// n_dir weight vectors, zero-padded).
-
-int qtree_record_floats(int n_dir);
-
-// The equivalent-source lattice orders the tree kernels are compiled for.
-inline constexpr std::array kTreeOrders = {4, 5};
-
-// A tree and one field's records over it. center is the tree's centre in world mm, theta the
-// opening angle and scale what multiplies the field.
-struct TreeField {
-    const double* center;
-    const float* box;
-    const int* pt_lo;
-    const int* pt_hi;
-    const int* child_lo;
-    const int* child_hi;
-    const int* slot;
-    float theta;
-    int n_src;
-    int order;
+// An octree of point sources (tree.cu), mm about its centre. rec holds a record per source, a
+// position and n_dir weight vectors in tree_record_floats(n_dir) floats, then the
+// kTreeEquivalents Chebyshev equivalents of every cell that has them. box is a cell's centre and
+// half-width, and link its first record, how many follow, its first child and how many it has. The
+// records are its equivalents', or else its own sources'.
+inline constexpr int kTreeEquivalents = 125;
+inline constexpr int kTreeDepth = 10;
+struct SourceTree {
+    const float4* box;
+    const int4* link;
     const float* rec;
-    int n_dir;
-    double scale;
 };
+constexpr int tree_record_floats(int n_dir) { return whole_quads(3 + 3 * n_dir); }
 
-// Equivalents of the cells listed in `cells`, all of one level and all with a slot; their
-// children's must be built.
-void launch_qtree_equiv(const int* cells, int n_cells, const float* box, const int* pt_lo,
-                        const int* pt_hi, const int* child_lo, const int* child_hi,
-                        const int* slot, int n_src, int order, int n_dir, float* rec,
-                        cudaStream_t stream);
+// Fills in rec the equivalents of cells, whose children's must be there.
+void launch_tree_equivalents(const int* cells, int n_cells, const SourceTree& tree, float* rec,
+                             int n_dir, cudaStream_t stream);
 
-// Samples the tree field at the wanted nodes of graded lattices and stores it, rotated into the
-// lattices' frame, in q (nf floats a node, whole float4s), marking them sampled; clears need;
-// returns how many. A node is wanted when unsampled and a corner of a cell need marks by its lowest
-// corner, or within dilate nodes of one, and a block with a wanted node is sampled whole. The
-// levels lie in the frame (origin, basis: world = origin + basis p) and are cut into n_blocks
-// blocks of group_nodes a side. A block's nodes are one group of the traversal, so a node's value
-// depends on its block alone. Then every cell whose 64 surrounding nodes are sampled fills its own
-// eight nodes of fine, the levels' refinements, which hold NaN until then.
-std::int64_t launch_lattice_sample(unsigned char* need, unsigned char* sampled, std::int64_t n_all,
-                                   const FieldLevel* levels, int n_levels, std::int64_t n_blocks,
-                                   int group_nodes, int dilate, const double* origin,
-                                   const double* basis, const TreeField& tree, float* q, int nf,
-                                   float* fine, cudaStream_t stream);
+// Dipoles in the coil's frame, mm and A m^2, in count clusters of at most kClusterSize:
+// [ptr[c], ptr[c + 1]), inside spheres[c] (centre, radius).
+inline constexpr int kClusterSize = 16;
+struct DipoleClusters {
+    const float3* pos;
+    const float3* mom;
+    const int* ptr;
+    const float4* spheres;
+    int count;
+};
+// out (n_frames, coil.count, n_dir): what each cluster adds to the functional of every weight set,
+// per A/s, with the coil at each of frames (n_frames, 3), the rows of the affines from it to mm
+// about the tree's centre.
+void launch_dipole_functional(const SourceTree& tree, float theta, const DipoleClusters& coil,
+                              const float4* frames, int n_frames, float* out, int n_dir,
+                              cudaStream_t stream);
 
-// The tree field at points (n, 3) (world mm), out (n, 3 n_dir) = scale * Q: each point grouped
-// with those in its cube of side group_mm about the tree's centre, so that its value depends on
-// that cube alone.
-void launch_qtree_at(const double* points, double group_mm, int n, const TreeField& tree,
-                     float* out, cudaStream_t stream);
+// A field lattice is sampled in blocks of this many nodes a side.
+inline constexpr int kLatticeBlock = 2;
+// Samples the field lattices where poses will read them. A pose marks in need the cells it reads,
+// each at its lowest corner; every block of nodes that serves one is summed whole, in
+// the lattices' own frame, into q, and the cells whose neighbourhoods are then complete fill fine,
+// the lattices of half the spacing. Both hold NaN where there is no value yet. need is cleared.
+// to_tree holds the rows of the affine from the lattices' frame to mm about the tree's centre.
+void launch_lattice_sample(const SourceTree& tree, float theta, unsigned char* need,
+                           std::int64_t n_nodes, const FieldLevel* levels, int n_levels,
+                           int n_blocks, const std::array<float, 12>& to_tree, float* q,
+                           float* fine, int n_dir, cudaStream_t stream);
 
-// The tree's point records (see qtree_record_floats) of the adjoint weights of the potentials lam
-// (n_dir, n_nodes): record p is node order[p] at src[p] (fp32, 3 floats), with each set's 1/4 sum
-// of its elements' currents, computed once for every set and gathered over the node-to-corner CSR.
-// roi_slot (n_tet,) is each element's index into roi_alpha, or -1; dirs is (n_dir, 3).
-void launch_adjoint_records(const double* lam, int n_nodes, const int* tet_nodes, const float* g,
-                            const float* neg_vc, int n_tet, const int* roi_slot,
-                            const double* roi_alpha, const double* dirs, int n_dir,
-                            const int* ptr, const int* idx, const std::int64_t* order,
-                            const float* src, int n_src, float* rec, cudaStream_t stream);
+// The source records of the adjoint potentials lam (n_nodes, n_dir): record p is node order[p] at
+// src[p], weighted by a quarter of its elements' currents -neg_vc G lam, less alpha[i] dirs[d] on
+// the target's own elements elem[i].
+void launch_adjoint_records(const double* lam, const int4* tet_nodes, const float3* g,
+                            const float* neg_vc, int n_tet, const int* elem, const float* alpha,
+                            int n_elem, const float3* dirs, const int* ptr, const int* idx,
+                            const int* order, const float3* src, int n_src, float* rec, int n_dir,
+                            cudaStream_t stream);

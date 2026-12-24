@@ -15,7 +15,7 @@ import pytest
 
 from cunibs import ConductivityUQConfig, Subject
 from cunibs._memory import release_scratch, scratch_pool
-from cunibs.adm import Target, build_reciprocity, evaluate, evaluate_frames
+from cunibs.adm import Target, build_reciprocity, evaluate
 from cunibs.placement import scalp_normal_poses
 from cunibs.uq import SATURNINO_2019
 
@@ -185,57 +185,18 @@ def test_free_during_sweeps_leaves_them_correct(patch_mesh, d70_coil, placements
             assert sweep == serial["harmonic"]
 
 
-@pytest.fixture(scope="module")
-def adm_case(patch_mesh, handles):
-    """A gray-matter target, and the scalp point a reciprocity field is built to reach with the
-    handle point of the pose there."""
+def test_adjoint_builds_racing_a_cold_subject_match_serial(patch_mesh, d70_coil, placements):
     gm = patch_mesh.tet_barycenters_mm[patch_mesh.tet_tags == 2]
-    target = Target(gm[np.argmax(gm[:, 2])] - np.array([0.0, 0.0, 4.0]), region="gray_matter")
-    return target, (handles[0][0], handles[1][0])
-
-
-def test_adjoint_builds_racing_a_cold_subject_match_serial(patch_mesh, d70_coil, adm_case):
-    target, (center, handle) = adm_case
-    centers = center[None]
+    target = Target(gm[np.argmax(gm[:, 2])] - np.array([0.0, 0.0, 4.0]))
 
     def field_at(subject):
-        recip = build_reciprocity(subject, d70_coil, target, centers, spacing_mm=4.0)
-        (pose,) = scalp_normal_poses(subject, centers, [handle])
-        return evaluate(recip, d70_coil, pose).tobytes()
+        return evaluate(build_reciprocity(subject, target), d70_coil, placements).tobytes()
 
     with Subject(patch_mesh) as subject:
         want = field_at(subject)
     for _ in range(ROUNDS):
         with Subject(patch_mesh) as subject:
             assert _in_threads(*[lambda: field_at(subject)] * THREADS) == [want] * THREADS
-
-
-def test_threads_sampling_one_field_on_demand_match_serial(patch_mesh, d70_coil, adm_case):
-    """A frame off the coverage grows the field's arrays, while other threads read them."""
-    target, (center, _) = adm_case
-    centers = center[None]
-    angles = np.linspace(0.0, 6.0, 5)
-    handles = center + 40.0 * np.stack([np.cos(angles), np.sin(angles), 0 * angles], axis=1)
-
-    def tilted(subject, degrees):
-        poses = scalp_normal_poses(subject, np.repeat(centers, len(angles), axis=0), handles)
-        frames = np.stack([pose.matrix for pose in poses])
-        t = np.deg2rad(degrees)
-        rot = np.array([[1, 0, 0], [0, np.cos(t), -np.sin(t)], [0, np.sin(t), np.cos(t)]])
-        frames[:, :3, :3] = frames[:, :3, :3] @ rot
-        return frames
-
-    def build(subject):
-        return build_reciprocity(subject, d70_coil, target, centers, spacing_mm=4.0)
-
-    with Subject(patch_mesh) as subject:
-        sets = [tilted(subject, d) for d in np.linspace(-12.0, 12.0, THREADS)]
-        want = [evaluate_frames(build(subject), d70_coil, f).tobytes() for f in sets]
-        for recip in [build(subject) for _ in range(ROUNDS)]:
-            got = _in_threads(
-                *[lambda r=recip, f=f: evaluate_frames(r, d70_coil, f).tobytes() for f in sets]
-            )
-            assert got == want
 
 
 def test_concurrent_sweeps_release_their_device_arrays(patch_mesh, d70_coil, placements):

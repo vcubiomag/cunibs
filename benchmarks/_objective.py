@@ -5,8 +5,7 @@ volume-weighted ROI mean of the element field, which is what the reciprocity sur
 approximates. Its reference value comes from a forward solve to ``REFERENCE_TOLERANCE``: at the
 default tolerance the solve's own error is of the order of the surrogate errors being measured.
 
-Candidates are a 5 mm raster in the tangent plane at the target, clipped to a 20 mm disc and
-projected onto the scalp, times a set of handle angles.
+Candidate positions are a 5 mm raster in the tangent plane at the target, clipped to a 20 mm disc.
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ from benchmarks import _data, _fields
 
 SEARCH_RADIUS_MM = 20.0
 SEARCH_SPACING_MM = 5.0
-N_ANGLES = 12
 REFERENCE_TOLERANCE = 1e-8
 
 
@@ -31,32 +29,20 @@ def cortical_target(subject, cap_path, label: str):
     return Target(center, region="gray_matter", radius_mm=_data.ROI_RADIUS_MM)
 
 
-def candidate_frames(
-    subject,
-    center_mm,
-    radius_mm: float = SEARCH_RADIUS_MM,
-    n_angles: int = N_ANGLES,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Raster centres ``(C, 3)``, frames ``(C * A, 4, 4)`` with the angle inner, and the angles.
-
-    The frames come from the optimiser's own projection and in-plane basis, so its
-    continuous-angle search over the same centres measures angles from the same reference.
-    """
+def candidate_centers(subject, center_mm) -> np.ndarray:
+    """The raster ``(C, 3)`` in the scalp's tangent plane nearest ``center_mm``."""
     import cupy as cp
 
-    # Internal: the projection and frame builder optimize_placement scores candidates with.
-    from cunibs.adm.optimize import _frames, _project
+    from cunibs.fem.placement import compute_coil_transforms
 
-    ctx = subject.context
-    p, _, u, v = _project(ctx, cp.asarray(center_mm, dtype=cp.float64).reshape(1, 3), 0.0)
-    steps = np.arange(-radius_mm, radius_mm + SEARCH_SPACING_MM / 2, SEARCH_SPACING_MM)
-    du, dv = np.meshgrid(steps, steps, indexing="ij")
-    keep = du**2 + dv**2 <= radius_mm**2
-    centers = p + cp.asarray(du[keep])[:, None] * u + cp.asarray(dv[keep])[:, None] * v
-    proj, normal, u, v = _project(ctx, centers, _data.DISTANCE_MM)
-    angles = cp.linspace(0.0, 2.0 * np.pi, n_angles, endpoint=False)
-    frames = _frames(proj, normal, u, v, angles, _data.DISTANCE_MM)
-    return cp.asnumpy(centers), cp.asnumpy(frames), np.degrees(cp.asnumpy(angles))
+    at = np.asarray(center_mm, dtype=np.float64).reshape(1, 3)
+    frame = cp.asnumpy(compute_coil_transforms(subject.context, at, None, 0.0))[0]
+    steps = np.arange(
+        -SEARCH_RADIUS_MM, SEARCH_RADIUS_MM + SEARCH_SPACING_MM / 2, SEARCH_SPACING_MM
+    )
+    offsets = np.stack(np.meshgrid(steps, steps, indexing="ij"), axis=-1).reshape(-1, 2)
+    offsets = offsets[(offsets**2).sum(axis=1) <= SEARCH_RADIUS_MM**2]
+    return frame[:3, 3] + offsets @ frame[:3, :2].T
 
 
 def forward_fields(subject, coil, frames: np.ndarray):

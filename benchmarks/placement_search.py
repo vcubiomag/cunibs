@@ -100,23 +100,25 @@ def _grid(subject, coil, roi, clearance_mm: float):
     return frames
 
 
-def _rigid_best(subject, coil, roi, target):
+def _rigid_best(subject, coil, recip, target):
     """The fixed-offset grid search over the 49-position disc: its pose and objective."""
-    from cunibs.adm import build_reciprocity, optimize_placement
+    from cunibs.adm import optimize_placement
 
-    centers, _, _ = _objective.candidate_frames(subject, target.position_mm)
-    recip = build_reciprocity(subject, coil, roi, centers, distance_mm=_data.DISTANCE_MM)
-    best = optimize_placement(recip, coil, n_samples=9, didt=_data.DIDT)
+    best = optimize_placement(
+        recip,
+        coil,
+        _objective.candidate_centers(subject, target.position_mm),
+        distance_mm=_data.DISTANCE_MM,
+        didt=_data.DIDT,
+    )
     return np.asarray(best.best_pose, dtype=np.float64), float(best.best_objective)
 
 
 def _case(subject, path, coil, full, label) -> dict:
     import cupy as cp
 
-    from cunibs.adm import resolve_target
-    from cunibs.adm.qtree import adjoint_tree_field
+    from cunibs.adm import build_reciprocity, evaluate_frames, resolve_target
     from cunibs.placement.clearance import pose_clearances
-    from cunibs.placement.search import exact_functional
 
     target = _objective.cortical_target(subject, path, label)
     roi = resolve_target(subject, target)
@@ -127,19 +129,15 @@ def _case(subject, path, coil, full, label) -> dict:
     )
     repeats = _repeats(subject, coil, roi)
 
-    grid = _grid(subject, coil, roi, _data.CLEARANCE_MM)
-    tf = adjoint_tree_field(subject.context, roi)
-    grid_exact = cp.asnumpy(
-        cp.linalg.norm(exact_functional(tf, coil, grid, _data.DIDT), axis=1)
-    )
-    rigid_pose, rigid_claimed = _rigid_best(subject, coil, roi, target)
+    grid = cp.asnumpy(_grid(subject, coil, roi, _data.CLEARANCE_MM))
+    recip = build_reciprocity(subject, roi)
+    grid_exact = np.linalg.norm(evaluate_frames(recip, coil, grid, _data.DIDT), axis=1)
+    rigid_pose, rigid_claimed = _rigid_best(subject, coil, recip, target)
     rigid_clear = float(pose_clearances(subject.context, coil, rigid_pose)[0])
 
     (standard,) = _data.placements(subject, path, labels=(label,), coil=coil)
     poses = np.stack([found.pose.matrix, oracle.pose.matrix, standard.matrix])
-    forward = _objective.forward_objective(
-        subject, coil, np.concatenate([poses, cp.asnumpy(grid)]), roi
-    )
+    forward = _objective.forward_objective(subject, coil, np.concatenate([poses, grid]), roi)
     at_found, at_oracle, at_standard = forward[:3]
     grid_forward = forward[3:]
     s = found.search

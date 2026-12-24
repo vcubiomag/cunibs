@@ -14,17 +14,19 @@ spacing, which poses then read linearly. The coil is read as its equivalent dipo
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import cupy as cp
 import numpy as np
 
 from cunibs._common import weak_cache
+from cunibs.adm.reciprocity import THETA_RANK
 from cunibs.placement.contact import native_seat
 from cunibs.placement.equivalent import equivalent_dipoles
 from cunibs.solver import (
     CONTACT_HINTS,
+    LATTICE_BLOCK,
     contact_evolve,
     field_node_floats,
     lattice_sample,
@@ -33,29 +35,21 @@ from cunibs.solver import (
 if TYPE_CHECKING:
     import numpy.typing as npt
 
-    from cunibs.adm.qtree import TreeField
+    from cunibs.adm.reciprocity import ReciprocityField
     from cunibs.coil import Coil
     from cunibs.placement.contact import ContactClusters, ContactMap
 
 STEP0_MM = 4.0
 R0_MM = 40.0
-# A block of this many nodes a side is sampled whole: 64 points, what one warp of the tree code
-# sums at once.
-GROUP_NODES = 4
-# The tree's opening angle for the lattices; its error there is well under the interpolation's.
-THETA = 0.8
-
-# Nodes past a marked cell's own that its cubic and its neighbours' read.
-_DILATE = 2
 
 # The fault flag of a run whose generation read an unsampled node, beside contact's.
 UNSAMPLED = 4
 
 
 # One level as the native code reads it (FieldLevel): node (i, j, k) sits at
-# (x0, y0, z0) + step (i, j, k), and its nodes, its refinement's and its blocks of GROUP_NODES a
-# side are numbered from the three offsets. The origin is stored in fp32 so that the sampler and the
-# poses place a node at the same point.
+# (x0, y0, z0) + step (i, j, k), and its nodes, its refinement's and its blocks of LATTICE_BLOCK
+# nodes a side are numbered from the three offsets. The origin is stored in fp32 so that the sampler and
+# the poses place a node at the same point.
 LEVEL = np.dtype(
     [
         ("x0", np.float32),
@@ -77,153 +71,76 @@ LEVEL = np.dtype(
 class GradedField:
     """One target's field over one search's lattices."""
 
-    tree: TreeField
+    recip: ReciprocityField
     cmap: ContactMap
-    r0_mm: float
     levels: cp.ndarray  # (L, 7) int64, packed LEVEL records
     n_blocks: int
-    q: cp.ndarray  # (n_nodes * nf,) float32, nf = D * 3 padded to whole float4s
-    sampled: cp.ndarray  # (n_nodes,) uint8
-    need: cp.ndarray  # (n_nodes,) uint8
-    # The levels' refinements, half their spacing: what a pose reads.
-    fine: cp.ndarray  # (n_fine * nf,) float32
-    n_sampled: int = 0
-    _basis: cp.ndarray = field(init=False)
-    _origin: cp.ndarray = field(init=False)
+    need: cp.ndarray  # (n_nodes,) uint8, the cells poses are waiting for
+    # The levels' nodes and their refinements', half the spacing, which are what a pose reads. A
+    # node without a value holds NaN, so a read of one cannot pass for a value.
+    q: cp.ndarray
+    fine: cp.ndarray
 
-    def __post_init__(self) -> None:
-        f = self.cmap.frame
-        self._basis = cp.asarray(np.ascontiguousarray(np.stack([f.t1, f.t2, f.n0], axis=1)))
-        self._origin = cp.asarray(np.asarray(f.origin, dtype=np.float64))
+    def sample_needed(self) -> None:
+        """Sample every block of nodes the marked cells (``need``, each at its lowest corner) and
+        their neighbours read through their cubics, and refine every cell that is then complete.
 
-    @property
-    def n_directions(self) -> int:
-        return self.tree.n_directions
-
-    def sample_needed(self) -> int:
-        """Sample the blocks holding a node the marked cells (``need``, each at its lowest corner)
-        and their neighbours read through their cubics, and refine every cell that is then
-        complete; returns how many nodes were sampled.
-
-        Each block of :data:`GROUP_NODES` nodes a side is one group of the tree's traversal, so a
-        node's value depends on its block alone."""
-        n = lattice_sample(
+        A block is one group of the tree's walk, so a node's value depends on its block alone."""
+        f, tree = self.cmap.frame, self.recip.tree
+        lattice_sample(
+            tree.box,
+            tree.link,
+            self.recip.records,
+            THETA_RANK,
             self.need,
-            self.sampled,
             self.levels,
             self.n_blocks,
-            GROUP_NODES,
-            _DILATE,
-            self._origin,
-            self._basis.ravel(),
-            self.tree.native(THETA),
+            np.column_stack([f.t1, f.t2, f.n0, f.origin - tree.center_mm]).ravel().tolist(),
             self.q,
-            field_node_floats(self.n_directions),
             self.fine,
+            self.recip.n_directions,
             cp.cuda.get_current_stream().ptr,
         )
-        if n:
-            self.n_sampled += n
-        return n
-
-
-# Per level, the least and greatest finite height within its half-width, as order-preserving int
-# keys (a float's bits, its magnitude bits flipped when negative), so that integer atomics give
-# the extremes whatever the order.
-_level_bounds = cp.RawKernel(
-    r"""
-extern "C" __global__ void cunibs_level_bounds(
-    const float* h, int nx, int ny, double x0, double step, const double* halves, int n_levels,
-    int* keys) {
-    const long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x;
-    if (i >= (long long)nx * ny) return;
-    const float v = h[i];
-    if (!isfinite(v)) return;
-    const double ax = fabs(x0 + step * (double)(i / ny)), ay = fabs(x0 + step * (double)(i % ny));
-    const double ring = fmax(ax, ay);
-    int key = __float_as_int(v);
-    if (key < 0) key ^= 0x7FFFFFFF;
-    for (int l = 0; l < n_levels; ++l) {
-        if (ring <= halves[l]) {
-            atomicMin(keys + 2 * l, key);
-            atomicMax(keys + 2 * l + 1, key);
-        }
-    }
-}
-""",
-    "cunibs_level_bounds",
-)
 
 
 def graded_field(
-    tree: TreeField,
-    cmap: ContactMap,
-    reach_mm: float,
-    window_mm: float,
-    step0_mm: float = STEP0_MM,
-    r0_mm: float = R0_MM,
+    recip: ReciprocityField, cmap: ContactMap, reach_mm: float, window_mm: float
 ) -> GradedField:
     """Empty lattices covering every dipole a pose within ``window_mm`` of the press axis can put
     within ``reach_mm`` of its origin."""
-    x0, _, step = cmap.geom
-    nx, ny = cmap.shape
     rho_max = window_mm + reach_mm
-    n_levels = max(1, math.ceil(math.log2(1.0 + rho_max / r0_mm)))
-    steps = [step0_mm * 2**level for level in range(n_levels)]
-    halves = [
-        (r0_mm * (2 ** (level + 1) - 1) if level < n_levels - 1 else rho_max)
-        + 3.0 * steps[level]
-        for level in range(n_levels)
-    ]
-    # Each level's lowest and highest map height within its half-width (square measure).
-    keys = cp.asarray(np.tile(np.array([0x7FFFFFFF, -0x80000000], dtype=np.int32), n_levels))
-    _level_bounds(
-        ((nx * ny + 255) // 256,),
-        (256,),
-        (
-            cmap.height,
-            np.int32(nx),
-            np.int32(ny),
-            np.float64(x0),
-            np.float64(step),
-            cp.asarray(np.asarray(halves, dtype=np.float64)),
-            np.int32(n_levels),
-            keys,
-        ),
-    )
-    k = cp.asnumpy(keys).astype(np.int32)
-    bounds = np.where(k < 0, k ^ 0x7FFFFFFF, k).astype(np.int32).view(np.float32)
-    bounds = bounds.astype(np.float64).reshape(-1, 2)
-    levels = np.zeros(n_levels, dtype=LEVEL)
+    # The lowest and highest scalp the coil can be over; the map holds -inf where there is none.
+    lowest = cp.where(cp.isfinite(cmap.height), cmap.height, cp.inf).min()
+    low, high = cp.asnumpy(cp.stack([lowest, cmap.height.max()])).tolist()
+    levels = np.zeros(max(1, math.ceil(math.log2(1.0 + rho_max / R0_MM))), dtype=LEVEL)
     nodes = fine = blocks = 0
     for level, rec in enumerate(levels):
-        s = steps[level]
+        s = STEP0_MM * 2**level
+        half = min(R0_MM * (2 ** (level + 1) - 1), rho_max) + 3.0 * s
         # A wing past the head's silhouette can hang below its lowest scalp, by up to the reach.
-        z_lo = float(bounds[level, 0]) - cmap.clearance_mm - reach_mm - 3.0 * s
+        z_lo = low - cmap.clearance_mm - reach_mm - 3.0 * s
         # A seated origin can sit up to the reach above the scalp, when its contact is a wing at
         # the far end of the coil, and its dipoles up to the reach above that.
-        z_hi = float(bounds[level, 1]) + 2.0 * reach_mm + 3.0 * s
-        n_lat = math.ceil(2.0 * halves[level] / s) + 1
+        z_hi = high + 2.0 * reach_mm + 3.0 * s
+        n_lat = math.ceil(2.0 * half / s) + 1
         n_z = math.ceil((z_hi - z_lo) / s) + 1
+        shape = (n_lat, n_lat, n_z)
         rec["x0"] = rec["y0"] = -0.5 * (n_lat - 1) * s
         rec["z0"], rec["step"], rec["inv"] = z_lo, s, 1.0 / s
-        rec["nx"], rec["ny"], rec["nz"] = n_lat, n_lat, n_z
+        rec["nx"], rec["ny"], rec["nz"] = shape
         rec["node_off"], rec["fine_off"], rec["block_off"] = nodes, fine, blocks
-        nodes += n_lat * n_lat * n_z
-        fine += (2 * n_lat - 1) ** 2 * (2 * n_z - 1)
-        blocks += math.ceil(n_lat / GROUP_NODES) ** 2 * math.ceil(n_z / GROUP_NODES)
-    nf = field_node_floats(tree.n_directions)
+        nodes += math.prod(shape)
+        fine += math.prod(2 * n - 1 for n in shape)
+        blocks += math.prod(-(-n // LATTICE_BLOCK) for n in shape)
+    floats = field_node_floats(recip.n_directions)
     return GradedField(
-        tree=tree,
+        recip=recip,
         cmap=cmap,
-        r0_mm=float(r0_mm),
-        levels=cp.asarray(np.frombuffer(levels, dtype=np.int64).reshape(n_levels, -1)),
+        levels=cp.asarray(np.frombuffer(levels, dtype=np.int64).reshape(len(levels), -1)),
         n_blocks=blocks,
-        q=cp.empty(nodes * nf, dtype=cp.float32),
-        sampled=cp.zeros(nodes, dtype=cp.uint8),
         need=cp.zeros(nodes, dtype=cp.uint8),
-        # Unsampled nodes read as NaN, so a read of one cannot pass for a value.
-        fine=cp.full(fine * nf, cp.nan, dtype=cp.float32),
+        q=cp.full((nodes, floats), cp.nan, dtype=cp.float32),
+        fine=cp.full((fine, floats), cp.nan, dtype=cp.float32),
     )
 
 
@@ -254,10 +171,10 @@ def _pose_args(fld: GradedField, clusters: ContactClusters, dipoles: CoilArrays,
         dipoles.pos,
         dipoles.mom,
         fld.levels,
-        fld.r0_mm,
+        R0_MM,
         fld.fine,
         fld.need,
-        fld.n_directions,
+        fld.recip.n_directions,
         float(didt),
     )
 

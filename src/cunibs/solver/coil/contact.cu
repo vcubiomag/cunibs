@@ -577,11 +577,8 @@ __device__ __forceinline__ float pose_seat(const SeatArgs& A, float u, float v,
     return h;
 }
 
-// Floats per field node: its 3 D map-frame components, padded to whole float4s.
 template <int D>
-__host__ __device__ constexpr int node_floats() {
-    return (3 * D + 3) / 4 * 4;
-}
+constexpr int kNodeFloats = field_node_floats(D);
 
 // How a pose reads the field: marking the cells it needs, or reading them. Unsampled nodes hold
 // NaN, so a read of one shows in the result.
@@ -620,7 +617,6 @@ __device__ __forceinline__ void pose_functional(const PoseArgs& A, float u, floa
                    (static_cast<std::int64_t>(ix) * L.ny + static_cast<int>(iy)) * L.nz +
                    static_cast<int>(iz)] = 1;
         } else {
-            constexpr int NF = node_floats<D>();
             const std::int64_t sy = 2 * L.nz - 1;
             const std::int64_t sx = (2 * static_cast<std::int64_t>(L.ny) - 1) * sy;
             // The refinement's cell, kept inside the lattice cell, whose nodes are the ones filled.
@@ -637,8 +633,7 @@ __device__ __forceinline__ void pose_functional(const PoseArgs& A, float u, floa
                 const int bx = (c >> 2) & 1, by = (c >> 1) & 1, bz = c & 1;
                 const float wgt =
                     (bx ? tx : 1.0f - tx) * (by ? ty : 1.0f - ty) * (bz ? tz : 1.0f - tz);
-                cuda::std::array<float, NF> val;
-                load_row<NF>(A.fine + (node + bx * sx + by * sy + bz) * NF, val);
+                const auto val = load_row<kNodeFloats<D>>(A.fine, node + bx * sx + by * sy + bz);
 #pragma unroll
                 for (int i = 0; i < 3 * D; ++i) qv[i] = fmaf(wgt, val[i], qv[i]);
             }
@@ -1039,8 +1034,6 @@ __global__ void __launch_bounds__(kEvolveBlock)
     S.done[run] = (!(width >= K.sigma_stop) || gen + 1 >= K.max_gen) ? 1 : 0;
 }
 
-constexpr std::array kFieldDirections = {1, 3};
-
 }  // namespace
 
 void launch_contact_map(const float* verts, const float* normals, int n_tri,
@@ -1114,7 +1107,7 @@ void launch_contact_evolve(float* mean, float* sigma, float* cov, float* factor,
     K.hy = static_cast<float>(hy);
     K.cap = static_cast<float>(cap);
     const unsigned teams = static_cast<unsigned>(n_runs) * static_cast<unsigned>(lam);
-    dispatch<kFieldDirections>(n_dir, "contact_evolve: n_dir must be 1 or 3", [&]<int D>() {
+    dispatch<kTargetDirections>(n_dir, "contact_evolve: n_dir must be 1 or 3", [&]<int D>() {
         if (mark) {
             evolve_score_kernel<D, Read::Mark><<<teams, kTeam, 0, stream>>>(S, K, args, magnitude);
             return;
@@ -1124,13 +1117,6 @@ void launch_contact_evolve(float* mean, float* sigma, float* cov, float* factor,
             evolve_update_kernel<<<n_runs, kEvolveBlock, 0, stream>>>(S, K);
         }
     });
-}
-
-int field_node_floats(int n_dir) {
-    int r = 0;
-    dispatch<kFieldDirections>(n_dir, "field: n_dir must be 1 or 3",
-                               [&]<int D>() { r = node_floats<D>(); });
-    return r;
 }
 
 namespace {

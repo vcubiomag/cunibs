@@ -45,27 +45,27 @@ using f64_1d = Dev<double, -1>;
 using f64_2d = Dev<double, -1, -1>;
 using f32_1d = Dev<float, -1>;
 using f32_2d = Dev<float, -1, -1>;
+using f32_3d = Dev<float, -1, -1, -1>;
 using i32_1d = Dev<int32_t, -1>;
-using i64_1d = Dev<int64_t, -1>;
 using u8_1d = Dev<uint8_t, -1>;
 using i8_1d = Dev<int8_t, -1>;
-using u8_2d = Dev<uint8_t, -1, -1>;
 using u32_1d = Dev<uint32_t, -1>;
 using Rows3d = Dev<double, -1, 3>;
 using Rows3f = Dev<float, -1, 3>;
 using Rows4f = Dev<float, -1, 4>;
-using Tets = Dev<int32_t, -1, 4>;
+using Rows4i = Dev<int32_t, -1, 4>;
+using Tets = Rows4i;
 using Tris = Dev<int32_t, -1, 3>;
 using TetGradd = Dev<double, -1, 4, 3>;
 using TetGradf = Dev<float, -1, 4, 3>;
 using TriVerts = Dev<double, -1, 3, 3>;
 using Frames = Dev<double, -1, 4, 4>;
+// Affines by their rows.
+using Affines = Dev<float, -1, 3, 4>;
 // Graded field levels, each a FieldLevel packed as int64 words.
 using FieldLevels = Dev<int64_t, -1, kFieldLevelWords>;
 // An interleaved (n_nodes, k, 3) nodal block.
 using Interleaved = Dev<float, -1, -1, 3>;
-// Per-set source weights (n_sets, n_src, 3).
-using SetRows3f = Dev<float, -1, -1, 3>;
 template <int Ndim>
 using Host = nb::ndarray<const double, nb::ndim<Ndim>, nb::c_contig, nb::device::cpu>;
 
@@ -198,45 +198,6 @@ std::array<float*, kMaxStageBlock> optional_pack(const std::vector<Array>& array
     return pointers<float*>(arrays, k, rows, what);
 }
 
-using GridVec = std::array<double, 3>;
-using GridShape = std::array<int, 3>;
-
-GridGeom grid_args(const GridVec& origin, const GridVec& spacing, const GridShape& shape) {
-    GridGeom g;
-    for (int i = 0; i < 3; ++i) {
-        require(shape[i] >= 2 && spacing[i] > 0.0,
-                "grid needs at least 2 samples and a positive spacing");
-        g.origin[i] = origin[i];
-        g.spacing[i] = spacing[i];
-        g.n[i] = shape[i];
-    }
-    return g;
-}
-
-// The ADM sampling and near-source kernels work in grid index units and scale by 1 / spacing^2,
-// which needs the same spacing on every axis.
-GridGeom isotropic_grid_args(const GridVec& origin, const GridVec& spacing,
-                             const GridShape& shape, const char* what) {
-    const GridGeom g = grid_args(origin, spacing, shape);
-    require(g.spacing[1] == g.spacing[0] && g.spacing[2] == g.spacing[0], what,
-            ": the grid spacing must be equal on every axis");
-    return g;
-}
-
-void require_sources(const auto& src, const auto& src_w, int n_dir, const char* what) {
-    require(extent(src_w) == n_dir && src_w.shape(1) == src.shape(0), what,
-            ": src_w must be (n_dir, n_src, 3)");
-}
-
-void require_slots(const auto& list_ptr, std::size_t n_slots, const auto& q_near,
-                   const auto& entries, int n_dir, const char* what) {
-    const std::size_t width = static_cast<std::size_t>(adm_entry_floats(n_dir));
-    require(list_ptr.shape(0) == n_slots + 1 && q_near.shape(0) == n_slots * 8 * n_dir * 3 &&
-                entries.shape(0) % width == 0 &&
-                reinterpret_cast<std::uintptr_t>(entries.data()) % 16 == 0,
-            what, ": list_ptr, q_near and entries must match the slots");
-}
-
 // cuda.core is imported on the first failure rather than with the extension, since it adds tens of
 // milliseconds to the import of a package that only a multi-chunk sweep otherwise needs.
 void translate_out_of_memory(const std::exception_ptr& p, void*) {
@@ -309,11 +270,10 @@ const FieldLevel* field_levels(const In<FieldLevels>& levels) {
 }
 
 PoseArgs pose_args(const SeatArgs& seat, const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom,
-                   const In<FieldLevels>& levels, float r0, const In<f32_1d>& fine,
+                   const In<FieldLevels>& levels, float r0, const In<f32_2d>& fine,
                    const u8_1d& need, int n_dir, double didt) {
     require(dip_mom.shape(0) == dip_pos.shape(0), "pose_args: dipole mismatch");
-    require(fine.shape(0) % static_cast<std::size_t>(field_node_floats(n_dir)) == 0,
-            "pose_args: fine must hold whole nodes");
+    require(extent(fine, 1) == field_node_floats(n_dir), "pose_args: fine must hold whole nodes");
     PoseArgs a{};
     static_cast<SeatArgs&>(a) = seat;
     a.dip_pos = dip_pos.data();
@@ -328,24 +288,12 @@ PoseArgs pose_args(const SeatArgs& seat, const In<Rows3f>& dip_pos, const In<Row
     return a;
 }
 
-TreeField make_tree_field(const In<f64_1d>& center, const In<Rows4f>& box, const In<i32_1d>& pt_lo,
-                     const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo,
-                     const In<i32_1d>& child_hi, const In<i32_1d>& slot, float theta, int n_src,
-                     int order, const In<f32_1d>& rec, int n_dir, double scale) {
-    const std::size_t n_cells = box.shape(0);
-    require(center.shape(0) == 3 && pt_lo.shape(0) == n_cells && pt_hi.shape(0) == n_cells &&
-                child_lo.shape(0) == n_cells && child_hi.shape(0) == n_cells &&
-                slot.shape(0) == n_cells,
-            "tree_field: centre must be (3,) and the per-cell arrays must match box");
-    const std::size_t floats = static_cast<std::size_t>(qtree_record_floats(n_dir));
-    require(n_src >= 0 && rec.shape(0) % floats == 0 &&
-                rec.shape(0) / floats >= static_cast<std::size_t>(n_src),
-            "tree_field: rec must hold a record for every source");
-    // The evaluation sizes its equivalent records by the order without dispatching on it.
-    require(std::ranges::find(kTreeOrders, order) != kTreeOrders.end(),
-            "tree_field: order must be 4 or 5");
-    return TreeField{center.data(), box.data(), pt_lo.data(), pt_hi.data(), child_lo.data(),
-                     child_hi.data(), slot.data(), theta, n_src, order, rec.data(), n_dir, scale};
+SourceTree source_tree(const In<Rows4f>& box, const In<Rows4i>& link,
+                       const auto& rec, int n_dir) {
+    require(link.shape(0) == box.shape(0), "a source tree needs a link for every box");
+    require(extent(rec, 1) == tree_record_floats(n_dir),
+            "a source tree's records must be tree_record_floats(n_dir) wide");
+    return {rows<float4>(box), rows<int4>(link), rec.data()};
 }
 
 }  // namespace
@@ -917,155 +865,6 @@ NB_MODULE(_solver_ext, m) {
         "Sample the recovered field back at the barycentres and take its magnitude. An empty "
         "e_out or magn_out is not written.");
 
-    m.def(
-        "node_gather",
-        [](const In<f64_1d>& corner, const In<i32_1d>& ptr, const In<i32_1d>& idx,
-           const f64_1d& out, Stream stream) {
-            const std::size_t n_nodes = ptr.shape(0) - 1;
-            require(out.shape(0) == n_nodes, "node_gather: out must have one entry per node");
-            launch_node_gather(corner.data(), ptr.data(), idx.data(), out.data(), narrow(n_nodes),
-                               stream);
-        },
-        native_call, dev("corner"), dev("ptr"), dev("idx"), dev("out"), nb::arg("stream"),
-        "Node-centric scalar corner gather over the node2corner CSR; into caller-allocated out.");
-
-    m.def(
-        "node_weight",
-        [](const In<f64_1d>& lam, const In<Tets>& tet_nodes, const In<TetGradf>& g,
-           const In<f32_1d>& neg_vc, const In<i32_1d>& ptr, const In<i32_1d>& idx,
-           const In<i32_1d>& roi_elems, const In<f64_1d>& roi_alpha,
-           const std::array<double, 3>& direction, const Rows3d& node_w, Stream stream) {
-            const std::size_t n_nodes = ptr.shape(0) - 1;
-            require(node_w.shape(0) == n_nodes && lam.shape(0) == n_nodes,
-                    "node_weight: lam and node_w must have one row per node");
-            require(g.shape(0) == tet_nodes.shape(0) && neg_vc.shape(0) == tet_nodes.shape(0),
-                    "node_weight: g and neg_vc must have one row per tet");
-            require(roi_alpha.shape(0) == roi_elems.shape(0),
-                    "node_weight: roi_alpha must have one entry per ROI element");
-            launch_node_weight(lam.data(), tet_nodes.data(), g.data(), neg_vc.data(),
-                               extent(tet_nodes), ptr.data(), idx.data(), roi_elems.data(),
-                               roi_alpha.data(), extent(roi_elems), direction.data(), node_w.data(),
-                               narrow(n_nodes), stream);
-        },
-        native_call, dev("lam"), dev("tet_nodes"), dev("g"), dev("neg_vc"), dev("ptr"), dev("idx"),
-        dev("roi_elems"), dev("roi_alpha"), nb::arg("direction"), dev("node_w"), nb::arg("stream"),
-        "Nodal reciprocity weights, 1/4 the sum over each node's corners of "
-        "vol*sigma*(G_e lam) - alpha_e direction; roi_elems ascending; into caller-allocated "
-        "node_w.");
-
-    m.def(
-        "adm_evaluate",
-        [](const In<Frames>& frames, const In<Rows3f>& coil_pos, const In<Rows3f>& coil_mom,
-           const In<f32_1d>& q, const In<u8_1d>& cell_ok, const In<i32_1d>& cell_slot,
-           const In<f32_1d>& q_near, const In<i32_1d>& list_ptr, const In<f32_1d>& entries,
-           const GridVec& origin, const GridVec& spacing, const GridShape& shape, int n_dir,
-           double didt, const f64_2d& out, const i32_1d& fault, Stream stream) {
-            const GridGeom g = isotropic_grid_args(origin, spacing, shape, "adm_evaluate");
-            const std::size_t n_frames = frames.shape(0);
-            const std::int64_t n_cells =
-                static_cast<std::int64_t>(shape[0] - 1) * (shape[1] - 1) * (shape[2] - 1);
-            require(coil_mom.shape(0) == coil_pos.shape(0) &&
-                        static_cast<std::int64_t>(q.shape(0)) == g.points() * n_dir * 3 &&
-                        static_cast<std::int64_t>(cell_ok.shape(0)) == n_cells &&
-                        static_cast<std::int64_t>(cell_slot.shape(0)) == n_cells &&
-                        out.shape(0) == n_frames && extent(out, 1) == n_dir && fault.shape(0) == 2,
-                    "adm_evaluate: shape mismatch");
-            require_slots(list_ptr, list_ptr.shape(0) - 1, q_near, entries, n_dir,
-                          "adm_evaluate");
-            launch_adm_evaluate(frames.data(), narrow(n_frames), coil_pos.data(), coil_mom.data(),
-                                extent(coil_pos), q.data(), cell_ok.data(), cell_slot.data(),
-                                q_near.data(), list_ptr.data(), entries.data(), g, n_dir, didt,
-                                out.data(), fault.data(), stream);
-        },
-        native_call, dev("frames"), dev("coil_pos"), dev("coil_mom"), dev("q"), dev("cell_ok"),
-        dev("cell_slot"), dev("q_near"), dev("list_ptr"), dev("entries"), nb::arg("origin"),
-        nb::arg("spacing"), nb::arg("shape"), nb::arg("n_dir"), nb::arg("didt"), dev("out"),
-        dev("fault"), nb::arg("stream"),
-        "Target E-vectors (n_frames, n_dir) of coil frames against a sampled reciprocity field. "
-        "A cell with a slot (cell_slot >= 0) interpolates its own corners q_near and adds the "
-        "sources list_ptr delimits in entries (adm_entry_floats(n_dir) floats each: position in "
-        "grid index units, then the weights) directly. fault (2 ints the caller sets to "
-        "n_frames) receives the lowest candidate off the grid and the lowest reading an "
-        "unsampled cell.");
-
-    m.def(
-        "adm_sample",
-        [](const In<Rows3f>& src, const In<SetRows3f>& src_w, const Dev<int32_t, -1, 6>& tile_box,
-           const In<i64_1d>& points, const GridVec& origin, const GridVec& spacing,
-           const GridShape& shape, const f32_1d& q, Stream stream) {
-            const GridGeom g = isotropic_grid_args(origin, spacing, shape, "adm_sample");
-            const int n_dir = extent(src_w);
-            require(static_cast<std::int64_t>(q.shape(0)) == g.points() * n_dir * 3,
-                    "adm_sample: q must be (nx * ny * nz * n_dir * 3,)");
-            require_sources(src, src_w, n_dir, "adm_sample");
-            const std::size_t tile = static_cast<std::size_t>(adm_sample_tile());
-            require(tile_box.shape(0) == (src.shape(0) + tile - 1) / tile,
-                    "adm_sample: tile_box must have one row per source tile");
-            launch_adm_sample(src.data(), src_w.data(), extent(src), n_dir, tile_box.data(),
-                              points.data(), extent(points), g, q.data(), stream);
-        },
-        native_call, dev("src"), dev("src_w"), dev("tile_box"), dev("points"), nb::arg("origin"),
-        nb::arg("spacing"), nb::arg("shape"), dev("q"), nb::arg("stream"),
-        "Samples the reciprocity field at the sorted flat grid indices points into q, each point "
-        "from every source (grid index units, sorted by cell) outside its eight cells. tile_box "
-        "holds each adm_sample_tile()-source tile's floor(src) box, lo xyz then hi xyz.");
-
-    m.def("adm_sample_tile", &adm_sample_tile, "Sources per adm_sample tile.");
-
-    m.def(
-        "adm_slot_corners",
-        [](const In<i64_1d>& slot_cells, int first_slot, const In<i32_1d>& list_ptr,
-           const In<f32_1d>& entries, int n_dir, const In<f32_1d>& q, const GridVec& origin,
-           const GridVec& spacing, const GridShape& shape, const f32_1d& q_near, Stream stream) {
-            const GridGeom g = isotropic_grid_args(origin, spacing, shape, "adm_slot_corners");
-            const std::size_t n_slots = slot_cells.shape(0);
-            require(static_cast<std::int64_t>(q.shape(0)) == g.points() * n_dir * 3 &&
-                        first_slot >= 0 && static_cast<std::size_t>(first_slot) <= n_slots,
-                    "adm_slot_corners: shape mismatch");
-            require_slots(list_ptr, n_slots, q_near, entries, n_dir, "adm_slot_corners");
-            launch_adm_slot_corners(slot_cells.data(), first_slot, narrow(n_slots), list_ptr.data(),
-                                    entries.data(), n_dir, q.data(), g, q_near.data(), stream);
-        },
-        native_call, dev("slot_cells"), nb::arg("first_slot"), dev("list_ptr"), dev("entries"),
-        nb::arg("n_dir"), dev("q"), nb::arg("origin"), nb::arg("spacing"), nb::arg("shape"),
-        dev("q_near"), nb::arg("stream"),
-        "Fills q_near (n_slots, 8, n_dir, 3) from first_slot on: each slot cell's sampled corners "
-        "less its entries' sources that the corner's own sample kept.");
-
-    m.def("adm_entry_floats", &adm_entry_floats, nb::arg("n_dir"),
-          "Floats per packed ADM slot entry for n_dir weight sets.");
-
-    m.def(
-        "adm_mark",
-        [](const In<Frames>& frames, const In<Rows3f>& coil_pos, const GridVec& origin,
-           const GridVec& spacing, const GridShape& shape, const u8_1d& need, Stream stream) {
-            const GridGeom g = grid_args(origin, spacing, shape);
-            require(static_cast<std::int64_t>(need.shape(0)) == g.points(),
-                    "adm_mark: need must have one byte per grid point");
-            launch_adm_mark(frames.data(), extent(frames), coil_pos.data(), extent(coil_pos), g,
-                            need.data(), stream);
-        },
-        native_call, dev("frames"), dev("coil_pos"), nb::arg("origin"), nb::arg("spacing"),
-        nb::arg("shape"), dev("need"), nb::arg("stream"),
-        "Sets need to 1 at every grid point a frame's dipoles interpolate from.");
-
-    m.def(
-        "adm_reach",
-        [](const GridVec& origin, const GridVec& spacing, const GridShape& shape,
-           const In<Rows3d>& origins, const In<Rows3d>& axes, const In<u8_2d>& profile, double h0,
-           double cell, const u8_1d& mask, Stream stream) {
-            const GridGeom g = grid_args(origin, spacing, shape);
-            require(origins.shape(0) == axes.shape(0) &&
-                        static_cast<std::int64_t>(mask.shape(0)) == g.points(),
-                    "adm_reach: shape mismatch");
-            require(cell > 0.0, "adm_reach: cell must be positive");
-            launch_adm_reach(g, origins.data(), axes.data(), extent(origins), profile.data(),
-                             extent(profile), extent(profile, 1), h0, cell, mask.data(), stream);
-        },
-        native_call, nb::arg("origin"), nb::arg("spacing"), nb::arg("shape"), dev("origins"),
-        dev("axes"), dev("profile"), nb::arg("h0"), nb::arg("cell"), dev("mask"), nb::arg("stream"),
-        "Marks the grid points a coil's swept (rho, h) profile reaches about any centre's axis.");
-
     m.attr("SUMMARY_LAYOUT") = nb::make_tuple(kSummaryPeak, kSummaryPeakLocation,
                                               kSummaryCenterOfGravity, kSummaryMean, kSummaryStd,
                                               kSummaryQuantiles);
@@ -1301,16 +1100,6 @@ NB_MODULE(_solver_ext, m) {
           "The seat arrays of a contact map (height, planes, tops, nmap and their lattices) and "
           "a coil's contact clusters.");
 
-    nb::class_<TreeField>(m, "TreeField", "A source tree and one field's records over it.");
-    m.def("tree_field", &make_tree_field, dev("center"), dev("box"), dev("pt_lo"), dev("pt_hi"),
-          dev("child_lo"), dev("child_hi"), dev("slot"), nb::arg("theta"), nb::arg("n_src"),
-          nb::arg("order"), dev("rec"), nb::arg("n_dir"), nb::arg("scale"),
-          nb::keep_alive<0, 1>(), nb::keep_alive<0, 2>(), nb::keep_alive<0, 3>(),
-          nb::keep_alive<0, 4>(), nb::keep_alive<0, 5>(), nb::keep_alive<0, 6>(),
-          nb::keep_alive<0, 7>(), nb::keep_alive<0, 11>(),
-          "A tree centred at center (world mm) with the records rec of n_src sources, opened "
-          "at theta; scale multiplies the field.");
-
     m.def(
         "contact_pose",
         [](const In<Dev<double, -1, 5>>& params, const std::array<double, 12>& frame,
@@ -1334,74 +1123,69 @@ NB_MODULE(_solver_ext, m) {
         "World frames (P, 4, 4), seats (P,) and fault flags (P,) of poses (P, 5) = (u, v, theta, "
         "a, b) resting on a contact map. frame is the map frame: origin, t1, t2, n0.");
 
+    m.attr("TREE_DEPTH") = kTreeDepth;
+    m.attr("TREE_EQUIVALENTS") = kTreeEquivalents;
+    m.attr("CLUSTER_SIZE") = kClusterSize;
+    m.attr("LATTICE_BLOCK") = kLatticeBlock;
+    m.def("tree_record_floats", &tree_record_floats, nb::arg("n_dir"),
+          "Floats per record of a source tree with n_dir weight sets.");
     m.def("field_node_floats", &field_node_floats, nb::arg("n_dir"),
-          "Floats per graded-field node for n_dir weight sets.");
-
-    m.def("qtree_record_floats", &qtree_record_floats, nb::arg("n_dir"),
-          "Floats per tree source record for n_dir weight sets.");
+          "Floats per field lattice node with n_dir weight sets.");
 
     m.def(
-        "qtree_equiv",
-        [](const In<i32_1d>& cells, const In<Rows4f>& box, const In<i32_1d>& pt_lo,
-           const In<i32_1d>& pt_hi, const In<i32_1d>& child_lo, const In<i32_1d>& child_hi,
-           const In<i32_1d>& slot, int n_src, int n_equiv, int order, int n_dir,
-           const f32_1d& rec, Stream stream) {
-            const std::size_t n_cells = box.shape(0);
-            require(pt_lo.shape(0) == n_cells && pt_hi.shape(0) == n_cells &&
-                        child_lo.shape(0) == n_cells && child_hi.shape(0) == n_cells &&
-                        slot.shape(0) == n_cells,
-                    "qtree_equiv: per-cell arrays must match box");
-            require(static_cast<std::int64_t>(rec.shape(0)) ==
-                        (static_cast<std::int64_t>(n_src) +
-                         static_cast<std::int64_t>(n_equiv) * order * order * order) *
-                            qtree_record_floats(n_dir),
-                    "qtree_equiv: rec must hold n_src + n_equiv * order^3 records");
-            launch_qtree_equiv(cells.data(), extent(cells), box.data(), pt_lo.data(),
-                               pt_hi.data(), child_lo.data(), child_hi.data(), slot.data(),
-                               n_src, order, n_dir, rec.data(), stream);
+        "tree_equivalents",
+        [](const In<i32_1d>& cells, const In<Rows4f>& box, const In<Rows4i>& link,
+           const f32_2d& rec, int n_dir, Stream stream) {
+            launch_tree_equivalents(cells.data(), extent(cells), source_tree(box, link, rec, n_dir),
+                                    rec.data(), n_dir, stream);
         },
-        native_call, dev("cells"), dev("box"), dev("pt_lo"), dev("pt_hi"), dev("child_lo"),
-        dev("child_hi"), dev("slot"), nb::arg("n_src"), nb::arg("n_equiv"), nb::arg("order"),
-        nb::arg("n_dir"), dev("rec"), nb::arg("stream"),
-        "Chebyshev equivalent records of the listed cells of one level, each of more than "
-        "order^3 points, whose children's are built.");
+        native_call, dev("cells"), dev("box"), dev("link"), dev("rec"), nb::arg("n_dir"),
+        nb::arg("stream"),
+        "The Chebyshev equivalents of cells whose children's records are in rec.");
+
+    m.def(
+        "dipole_functional",
+        [](const In<Rows4f>& box, const In<Rows4i>& link, const In<f32_2d>& rec,
+           float theta, const In<Rows3f>& pos, const In<Rows3f>& mom, const In<i32_1d>& ptr,
+           const In<Rows4f>& spheres, const In<Affines>& frames, const f32_3d& out,
+           Stream stream) {
+            const int n_dir = extent(out, 2);
+            require(mom.shape(0) == pos.shape(0) && ptr.shape(0) == spheres.shape(0) + 1,
+                    "dipole_functional: the coil's arrays do not match");
+            require(out.shape(0) == frames.shape(0) && out.shape(1) == spheres.shape(0),
+                    "dipole_functional: out must be (frames, clusters, directions)");
+            const DipoleClusters coil{rows<float3>(pos), rows<float3>(mom), ptr.data(),
+                                      rows<float4>(spheres), extent(spheres)};
+            launch_dipole_functional(source_tree(box, link, rec, n_dir), theta, coil,
+                                     rows<float4>(frames), extent(frames), out.data(), n_dir,
+                                     stream);
+        },
+        native_call, dev("box"), dev("link"), dev("rec"), nb::arg("theta"), dev("pos"), dev("mom"),
+        dev("ptr"), dev("spheres"), dev("frames"), dev("out"), nb::arg("stream"),
+        "What each cluster of dipoles adds to the target functional at frames (F, 3, 4), coil to "
+        "mm about the tree's centre. Cluster c is [ptr[c], ptr[c + 1]), at most CLUSTER_SIZE "
+        "dipoles inside spheres[c] = (centre, radius).");
 
     m.def(
         "lattice_sample",
-        [](const u8_1d& need, const u8_1d& sampled, const In<FieldLevels>& levels,
-           std::int64_t n_blocks, int group_nodes, int dilate, const In<f64_1d>& origin,
-           const In<f64_1d>& basis, const TreeField& tree, const f32_1d& q, int nf,
-           const f32_1d& fine, Stream stream) {
-            const std::size_t n_all = need.shape(0);
-            require(sampled.shape(0) == n_all &&
-                        q.shape(0) == n_all * static_cast<std::size_t>(nf) &&
-                        origin.shape(0) == 3 && basis.shape(0) == 9 && nf >= 3 * tree.n_dir &&
-                        nf <= 12 && nf % 4 == 0,
-                    "lattice_sample: shape mismatch");
-            return launch_lattice_sample(
-                need.data(), sampled.data(), static_cast<std::int64_t>(n_all),
-                field_levels(levels), extent(levels), narrow(n_blocks), group_nodes, dilate,
-                origin.data(), basis.data(), tree, q.data(), nf, fine.data(), stream);
-        },
-        native_call, dev("need"), dev("sampled"), dev("levels"), nb::arg("n_blocks"),
-        nb::arg("group_nodes"), nb::arg("dilate"), dev("origin"), dev("basis"), nb::arg("tree"),
-        dev("q"), nb::arg("nf"), dev("fine"), nb::arg("stream"),
-        "Sample the tree field at the wanted nodes of graded lattices into q, in the lattices' "
-        "frame; returns how many.");
-
-    m.def(
-        "qtree_at",
-        [](const In<Rows3d>& points, double group_mm, const TreeField& tree, const f32_2d& out,
+        [](const In<Rows4f>& box, const In<Rows4i>& link, const In<f32_2d>& rec,
+           float theta, const u8_1d& need, const In<FieldLevels>& levels, int n_blocks,
+           const std::array<float, 12>& to_tree, const f32_2d& q, const f32_2d& fine, int n_dir,
            Stream stream) {
-            const std::size_t n = points.shape(0);
-            require(group_mm > 0.0 && out.shape(0) == n && extent(out, 1) == 3 * tree.n_dir,
-                    "qtree_at: shape mismatch");
-            launch_qtree_at(points.data(), group_mm, narrow(n), tree, out.data(), stream);
+            require(q.shape(0) == need.shape(0) && extent(q, 1) == field_node_floats(n_dir) &&
+                        extent(fine, 1) == field_node_floats(n_dir),
+                    "lattice_sample: need, q and fine must hold the lattices' nodes");
+            launch_lattice_sample(source_tree(box, link, rec, n_dir), theta, need.data(),
+                                  static_cast<std::int64_t>(need.shape(0)),
+                                  rows<FieldLevel>(levels), extent(levels), n_blocks, to_tree,
+                                  q.data(), fine.data(), n_dir, stream);
         },
-        native_call, dev("points"), nb::arg("group_mm"), nb::arg("tree"), dev("out"),
-        nb::arg("stream"),
-        "The tree field (n, 3 n_dir) at world points, each grouped with the points in its cube "
-        "of side group_mm.");
+        native_call, dev("box"), dev("link"), dev("rec"), nb::arg("theta"), dev("need"),
+        dev("levels"), nb::arg("n_blocks"), nb::arg("to_tree"), dev("q"), dev("fine"),
+        nb::arg("n_dir"), nb::arg("stream"),
+        "Fill the field lattices q and their refinements fine wherever the cells marked in need "
+        "are read, and clear need. to_tree holds the rows of the affine from the lattices' frame "
+        "to mm about the tree's centre.");
 
     m.def(
         "contact_evolve",
@@ -1412,7 +1196,7 @@ NB_MODULE(_solver_ext, m) {
            const Dev<int32_t, -1, kHints>& contact, const Dev<float, -1, -1, 5>& cand,
            const f64_2d& score, const Dev<int32_t, -1, -1>& cand_contact,
            const SeatArgs& seat_args, const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom, const In<FieldLevels>& levels, float r0,
-           const In<f32_1d>& fine, const u8_1d& need, int n_dir, double didt, bool magnitude,
+           const In<f32_2d>& fine, const u8_1d& need, int n_dir, double didt, bool magnitude,
            double lever, double cap, const std::array<double, 3>& window, double sigma_stop,
            int max_gen, unsigned seed, unsigned search, int n_gen, bool mark, Stream stream) {
             const std::size_t n = mean.shape(0);
@@ -1447,29 +1231,28 @@ NB_MODULE(_solver_ext, m) {
     m.def(
         "adjoint_records",
         [](const In<f64_2d>& lam, const In<Tets>& tet_nodes, const In<TetGradf>& g,
-           const In<f32_1d>& neg_vc, const In<i32_1d>& roi_slot, const In<f64_1d>& roi_alpha,
-           const In<f64_2d>& dirs, const In<i32_1d>& ptr, const In<i32_1d>& idx,
-           const In<i64_1d>& order, const In<Rows3f>& src, const f32_1d& rec, Stream stream) {
-            const int n_dir = extent(lam);
+           const In<f32_1d>& neg_vc, const In<i32_1d>& elem, const In<f32_1d>& alpha,
+           const In<Rows3f>& dirs, const In<i32_1d>& ptr, const In<i32_1d>& idx,
+           const In<i32_1d>& order, const In<Rows3f>& src, const f32_2d& rec, Stream stream) {
+            const int n_dir = extent(lam, 1);
             const std::size_t n_tet = tet_nodes.shape(0);
             const std::size_t n_src = order.shape(0);
-            require(g.shape(0) == n_tet && neg_vc.shape(0) == n_tet && roi_slot.shape(0) == n_tet,
-                    "adjoint_records: per-element arrays must match tet_nodes");
-            require(extent(dirs) == n_dir && extent(dirs, 1) == 3 &&
-                        ptr.shape(0) == lam.shape(1) + 1 && src.shape(0) == n_src &&
-                        rec.shape(0) >=
-                            n_src * static_cast<std::size_t>(qtree_record_floats(n_dir)),
+            require(g.shape(0) == n_tet && neg_vc.shape(0) == n_tet &&
+                        alpha.shape(0) == elem.shape(0) && extent(dirs) == n_dir &&
+                        ptr.shape(0) == lam.shape(0) + 1 && src.shape(0) == n_src &&
+                        rec.shape(0) >= n_src && extent(rec, 1) == tree_record_floats(n_dir),
                     "adjoint_records: shape mismatch");
-            launch_adjoint_records(lam.data(), extent(lam, 1), tet_nodes.data(), g.data(),
-                                   neg_vc.data(), narrow(n_tet), roi_slot.data(),
-                                   roi_alpha.data(), dirs.data(), n_dir, ptr.data(), idx.data(),
-                                   order.data(), src.data(), narrow(n_src), rec.data(), stream);
+            launch_adjoint_records(lam.data(), rows<int4>(tet_nodes), rows<float3>(g),
+                                   neg_vc.data(), narrow(n_tet), elem.data(), alpha.data(),
+                                   extent(elem), rows<float3>(dirs), ptr.data(), idx.data(),
+                                   order.data(), rows<float3>(src), narrow(n_src), rec.data(),
+                                   n_dir, stream);
         },
-        native_call, dev("lam"), dev("tet_nodes"), dev("g"), dev("neg_vc"), dev("roi_slot"),
-        dev("roi_alpha"), dev("dirs"), dev("ptr"), dev("idx"), dev("order"), dev("src"),
-        dev("rec"), nb::arg("stream"),
-        "The tree's leading point records of the adjoint weights of potentials (n_dir, n_nodes): "
-        "record p is node order[p] at src[p], every set in one pass over the elements.");
+        native_call, dev("lam"), dev("tet_nodes"), dev("g"), dev("neg_vc"), dev("elem"),
+        dev("alpha"), dev("dirs"), dev("ptr"), dev("idx"), dev("order"), dev("src"), dev("rec"),
+        nb::arg("stream"),
+        "The sources of the adjoint potentials lam (n_nodes, D): record p is node order[p] at "
+        "src[p], with the target's own weights alpha at elem along dirs.");
 
     m.def(
         "casing_push",

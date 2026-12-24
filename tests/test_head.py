@@ -248,7 +248,7 @@ def test_scalp_grid_feeds_optimize_directly(patch_subject, patch_mesh, d70_coil,
 
     ctx = patch_subject.context
     grid = scalp_grid(ctx, patch_top_mm, radius_mm=8.0, spacing_mm=4.0)
-    result = optimize(ctx, d70_coil, Target(target, region="gray_matter"), grid, spacing_mm=4.0)
+    result = optimize(ctx, d70_coil, Target(target, region="gray_matter"), grid)
     assert result.centers_mm.shape[0] == len(grid)
     assert np.isfinite(result.best_objective) and result.best_objective > 0.0
 

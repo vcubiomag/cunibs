@@ -136,7 +136,7 @@ The estimated score of any pose should match a forward simulation of that pose. 
 ```python
     from cunibs.placement import scalp_normal_poses
 
-    recip = adm.build_reciprocity(subject, coil, target, candidates, distance_mm=4.0)
+    recip = adm.build_reciprocity(subject, target)
     centers = candidates.centers_mm[::50]
     toward_cz = np.broadcast_to(subject.electrodes["Cz"], centers.shape)
     poses = scalp_normal_poses(subject, centers, toward_cz, distance_mm=4.0)
@@ -191,4 +191,4 @@ fig.savefig("placement_search.png", dpi=180)
   The search patch for Ernie. Scores are highest near the middle and fall toward the edge of the patch.
 </StudyFigure>
 
-The two patch axes are local to this plot. Record `best_center_mm` and `best_handle_mm` for comparisons across searches. See the [optimization API](../../reference/optimization/) for grid resolution and how to reuse a reciprocity field.
+The two patch axes are local to this plot. Record `best_center_mm` and `best_handle_mm` for comparisons across searches. See the [optimization API](../../reference/optimization/) for how to reuse a reciprocity field.

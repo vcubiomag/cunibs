@@ -17,22 +17,31 @@ CAP_RAD = math.radians(20.0)
 DEPTH_MM = 22.0
 
 
-def _tree_field(ctx, weights, cp):
-    """The tree field of nodal weights ``(D, n_nodes, 3)``, its point records filled as the
+def _reciprocity(ctx, weights, cp):
+    """The reciprocity field of nodal weights ``(D, n_nodes, 3)``, its first records filled as the
     adjoint's are: each node's position, then its weights."""
-    from cunibs.adm.qtree import ORDER, THETA, _records, _with_equivalents, source_tree
-    from cunibs.solver import qtree_record_floats
+    from cunibs.adm import ReciprocityField, ResolvedTarget
+    from cunibs.adm.tree import source_tree
+    from cunibs.solver import tree_equivalents, tree_record_floats
 
     tree = source_tree(ctx)
     d, n = weights.shape[:2]
-    width = qtree_record_floats(d)
-    rec = _records(tree, d, ORDER)
-    points = rec[: n * width].reshape(n, width)
-    points[:] = 0.0
-    points[:, :3] = tree.src
+    records = cp.zeros((tree.n_records, tree_record_floats(d)), dtype=cp.float32)
+    records[:n, :3] = tree.src
     ordered = cp.asarray(weights, dtype=cp.float32)[:, tree.order]
-    points[:, 3 : 3 + 3 * d] = ordered.transpose(1, 0, 2).reshape(n, 3 * d)
-    return _with_equivalents(tree, rec, d, ORDER, THETA)
+    records[:n, 3 : 3 + 3 * d] = ordered.transpose(1, 0, 2).reshape(n, 3 * d)
+    for cells in tree.levels:
+        tree_equivalents(
+            cells, tree.box, tree.link, records, d, cp.cuda.get_current_stream().ptr
+        )
+    target = ResolvedTarget(
+        elem_idx=cp.zeros(1, dtype=cp.int32),
+        weights=cp.ones(1),
+        directions=cp.eye(3)[:d],
+        magnitude=d == 3,
+        barycenter_mm=cp.zeros(3),
+    )
+    return ReciprocityField(ctx=ctx, target=target, tree=tree, records=records)
 
 
 def _direct_q(weights, nodes_mm, points_mm):
@@ -81,9 +90,8 @@ class _Problem:
             window_mm + offset + 5.0,
             self.clusters,
         )
-        reach = float(np.linalg.norm(self.coil.positions_m, axis=1).max() * 1e3)
         self.fld = graded_field(
-            _tree_field(sphere, weights, cp), cmap, reach, window_mm + offset
+            _reciprocity(sphere, weights, cp), cmap, self.dipoles.reach_mm, window_mm + offset
         )
 
     def evolve(self, means, sigma_mm, population, search=0):
@@ -242,51 +250,67 @@ def test_evolution_passes_over_candidates_that_cannot_rest(sphere, cp):
     assert float(state["best_f"][0]) == -math.inf
 
 
-@pytest.mark.gpu
-def test_tree_field_matches_direct_summation_and_is_deterministic(cp):
-    from cunibs.adm.qtree import build_source_tree
+class _Nodes:
+    """As much of a solver context as the tree needs."""
 
-    class _Nodes:
-        pass
+    def __init__(self, nodes_mm) -> None:
+        self.nodes_mm = nodes_mm
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("n_directions", [1, 3])
+def test_functional_matches_direct_summation(cp, n_directions):
+    """A coil's functional through the tree against its dipoles' over every source, whatever poses
+    it is evaluated with."""
+    from cunibs import Coil
+    from cunibs.adm import evaluate_frames
 
     rng = np.random.default_rng(4)
-    ctx = _Nodes()
-    ctx.nodes_mm = cp.asarray(rng.uniform(-60, 60, (60000, 3)))
-    w = rng.normal(size=(3, 60000, 3))
-    tf = _tree_field(ctx, w, cp)
-    pts = rng.uniform(70, 110, (3000, 3)) * rng.choice([-1, 1], (3000, 3))
-    q = cp.asnumpy(tf.at(pts)).astype(np.float64)
-    direct = _direct_q(w, cp.asnumpy(ctx.nodes_mm), pts)
-    err = np.linalg.norm(q - direct, axis=(1, 2)) / np.linalg.norm(direct, axis=(1, 2))
-    assert np.median(err) < 2e-4
-    assert err.max() < 5e-3
-    assert np.array_equal(cp.asnumpy(tf.at(pts)), q.astype(np.float32))
-    # A point's value does not depend on what is evaluated with it.
-    alone = cp.asnumpy(tf.at(pts[:7]))
-    assert np.array_equal(alone, q[:7].astype(np.float32))
-    assert build_source_tree(ctx.nodes_mm).box.shape == tf.tree.box.shape
+    nodes = rng.normal(scale=30.0, size=(60000, 3)) + [5.0, -3.0, 11.0]
+    weights = rng.normal(size=(n_directions, 60000, 3)) + rng.normal(size=(n_directions, 1, 3))
+    recip = _reciprocity(_Nodes(cp.asarray(nodes)), weights, cp)
+    coil = Coil(
+        rng.uniform(-60.0, 60.0, (300, 3)) * [1e-3, 1e-3, 1e-4], rng.normal(size=(300, 3))
+    )
+    frames = np.repeat(np.eye(4)[None], 5, axis=0)
+    frames[:, :3, :3] = np.linalg.qr(rng.normal(size=(5, 3, 3)))[0]
+    out = rng.normal(size=(5, 3))
+    frames[:, :3, 3] = nodes.mean(0) + 130.0 * out / np.linalg.norm(out, axis=1)[:, None]
+
+    got = evaluate_frames(recip, coil, frames, 1.0)
+    for frame, e in zip(frames, got, strict=True):
+        placed = coil.positions_m * 1e3 @ frame[:3, :3].T + frame[:3, 3]
+        q = _direct_q(weights, nodes, placed)
+        shares = np.einsum("jdk,jk->jd", q, coil.moments @ frame[:3, :3].T)
+        assert np.linalg.norm(e - shares.sum(0)) < 1e-5 * np.linalg.norm(np.abs(shares).sum(0))
+        np.testing.assert_array_equal(evaluate_frames(recip, coil, frame, 1.0)[0], e)
 
 
 @pytest.mark.gpu
-@pytest.mark.realmesh
-def test_adjoint_weights_match_the_reference_path(cp, patch_subject, patch_mesh, patch_top_mm):
-    """The search gathers each element's adjoint current straight into the tree's records rather
-    than through solve_adjoint's nodal weights, so the two have to give the same field."""
-    from cunibs.adm.qtree import adjoint_tree_field
-    from cunibs.adm.reciprocity import solve_adjoint
+def test_a_sampled_lattice_matches_direct_summation(cp, problem):
+    """Marking a cell gives every node its refinement reads a value, in the map's frame."""
+    from cunibs.placement.field import LEVEL
 
-    ctx = patch_subject.context
-    gm = patch_mesh.tet_barycenters_mm[patch_mesh.tet_tags == 2]
-    roi = patch_subject.roi(gm[np.argmax(gm[:, 2])] - [0.0, 0.0, 4.0], radius_mm=5.0)
-    rng = np.random.default_rng(0)
-    pts = patch_top_mm + np.column_stack(
-        [rng.uniform(-30.0, 30.0, (400, 2)), rng.uniform(4.0, 40.0, 400)]
-    )
-    q = cp.asnumpy(adjoint_tree_field(ctx, roi).at(pts)).astype(np.float64)
-    w = cp.asnumpy(solve_adjoint(ctx, roi).node_weights)
-    direct = _direct_q(w, cp.asnumpy(ctx.nodes_mm), pts)
-    # The tree code's own error here is 5e-4; the ROI's direct term 0.1% short moves Q by 7e-3.
-    assert np.linalg.norm(q - direct) / np.linalg.norm(direct) < 2e-3
+    fld = problem.fld
+    for level in np.frombuffer(cp.asnumpy(fld.levels).tobytes(), dtype=LEVEL):
+        shape = np.array([level["nx"], level["ny"], level["nz"]])
+        cell = shape // 2
+        fld.need[int(level["node_off"]) + int(np.ravel_multi_index(cell, shape))] = 1
+        fld.sample_needed()
+        near = np.stack(np.meshgrid(*[np.arange(-1, 4)] * 3, indexing="ij"), -1).reshape(-1, 3)
+        node = cell + near
+        got = fld.q[int(level["node_off"]) + np.ravel_multi_index(node.T, shape)].get()
+
+        frame, recip = fld.cmap.frame, fld.recip
+        basis = np.stack([frame.t1, frame.t2, frame.n0], 1)
+        start = np.array([level["x0"], level["y0"], level["z0"]])
+        points = frame.origin + (start + level["step"] * node) @ basis.T
+        n = len(recip.tree.src)
+        source = recip.records[:n].get().astype(np.float64)
+        weights = source[:, 3:12].reshape(n, 3, 3).transpose(1, 0, 2)
+        want = _direct_q(weights, source[:, :3] + recip.tree.center_mm, points) @ basis
+        error = np.linalg.norm(got[:, :9].reshape(-1, 3, 3) - want, axis=(1, 2))
+        assert (error < 2e-3 * np.linalg.norm(want, axis=(1, 2))).all()
 
 
 @pytest.mark.gpu

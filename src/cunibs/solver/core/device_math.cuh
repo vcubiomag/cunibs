@@ -3,6 +3,7 @@
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda/std/array>
+#include <cuda/std/bit>
 #include <cuda/std/limits>
 #include <cuda/std/mdspan>
 #include <cuda/std/type_traits>
@@ -71,9 +72,40 @@ using Vec3 = cuda::std::array<double, 3>;
 
 // x y + z rounded once, in either precision. The build turns contraction off, so a fused product
 // is always written out.
-__device__ __forceinline__ float mul_add(float x, float y, float z) { return __fmaf_rn(x, y, z); }
-__device__ __forceinline__ double mul_add(double x, double y, double z) {
-    return __fma_rn(x, y, z);
+__device__ __forceinline__ float mul_add(float x, float y, float z) { return fmaf(x, y, z); }
+__device__ __forceinline__ double mul_add(double x, double y, double z) { return fma(x, y, z); }
+
+template <typename V>
+concept Vector3 = cuda::std::is_same_v<V, float3> || cuda::std::is_same_v<V, double3>;
+
+template <Vector3 V>
+__device__ __forceinline__ V operator+(V a, V b) {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
+}
+template <Vector3 V>
+__device__ __forceinline__ V operator-(V a, V b) {
+    return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+template <Vector3 V>
+__device__ __forceinline__ V operator*(decltype(V::x) s, V a) {
+    return {s * a.x, s * a.y, s * a.z};
+}
+// s a + b
+template <Vector3 V>
+__device__ __forceinline__ V mul_add(decltype(V::x) s, V a, V b) {
+    return {mul_add(s, a.x, b.x), mul_add(s, a.y, b.y), mul_add(s, a.z, b.z)};
+}
+template <Vector3 V>
+__device__ __forceinline__ auto dot(V a, V b) {
+    return mul_add(a.z, b.z, mul_add(a.y, b.y, a.x * b.x));
+}
+// Both products of a component round on their own, so that a x a is exactly zero.
+template <Vector3 V>
+__device__ __forceinline__ V cross(V a, V b) {
+    return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+__device__ __forceinline__ float3 narrow(double3 a) {
+    return make_float3(static_cast<float>(a.x), static_cast<float>(a.y), static_cast<float>(a.z));
 }
 
 template <typename T>
@@ -158,20 +190,33 @@ cuda::std::array<T*, kMaxStageBlock> ptr_pack(T* const* src, int k) {
     return out;
 }
 
-// Fixed-order shuffle reduction of K per-lane accumulators into lane 0 of each WIDTH-wide group.
-//
-// The pairing is load-bearing: block_cg.cu's two SpMV kernels land on the same association, and a
-// V-cycle level takes its threads-per-row from the operator alone, so a placement's field is the
-// same whatever block width it was solved at.
+// An affine map by its rows: the point p goes to row . (p, 1) and the direction v to row . (v, 0).
+struct Affine {
+    float4 row[3];
+
+    __device__ float3 operator()(float3 p) const {
+        const auto along = [&](float4 r) {
+            return fmaf(p.x, r.x, fmaf(p.y, r.y, fmaf(p.z, r.z, r.w)));
+        };
+        return make_float3(along(row[0]), along(row[1]), along(row[2]));
+    }
+    __device__ float3 turn(float3 v) const {
+        const auto along = [&](float4 r) { return dot(v, make_float3(r.x, r.y, r.z)); };
+        return make_float3(along(row[0]), along(row[1]), along(row[2]));
+    }
+};
+
+// Fixed-order shuffle reduction of K per-lane accumulators into the first STOP lanes of each
+// WIDTH-wide group, each of which gets the sum over the lanes a multiple of STOP away.
 //
 // The mask is the full warp, not the group: threads whose row is past the end of the matrix still
 // have to reach the shuffle, carrying zero accumulators.
-template <int WIDTH, typename T, cuda::std::size_t K>
+template <int WIDTH, int STOP = 1, typename T, cuda::std::size_t K>
 __device__ __forceinline__ void warp_reduce_sum(cuda::std::array<T, K>& sum) {
     static_assert(WIDTH > 0 && WIDTH <= kWarp && kWarp % WIDTH == 0,
                   "a shuffle group must be a power-of-two fraction of the warp");
 #pragma unroll
-    for (int off = WIDTH / 2; off > 0; off >>= 1) {
+    for (int off = WIDTH / 2; off >= STOP; off >>= 1) {
 #pragma unroll
         for (cuda::std::size_t c = 0; c < K; ++c) {
             sum[c] += __shfl_down_sync(kFullWarp, sum[c], off, WIDTH);
@@ -197,6 +242,47 @@ __device__ __forceinline__ T block_fold(const T& v, Op op) {
     using Reduce = cub::BlockReduce<T, Threads>;
     __shared__ typename Reduce::TempStorage temp;
     return Reduce(temp).Reduce(v, op);
+}
+
+// Row `row` of a row-major (n, K) operand, moved in the widest pieces that divide it. The compiler
+// does not join the loads of a row's values, and one request a value would bound a wide block by
+// the L1's request rate. Every operand starts at an allocation, so a row is aligned to its pieces.
+template <typename T, int K>
+using RowPieces = cuda::std::conditional_t<
+    K * sizeof(T) % 16 == 0, cuda::std::array<uint4, K * sizeof(T) / 16>,
+    cuda::std::conditional_t<K * sizeof(T) % 8 == 0, cuda::std::array<uint2, K * sizeof(T) / 8>,
+                             cuda::std::array<unsigned, K * sizeof(T) / 4>>>;
+
+template <int K, typename T>
+__device__ __forceinline__ cuda::std::array<T, K> load_row(const T* p, std::int64_t row) {
+    return cuda::std::bit_cast<cuda::std::array<T, K>>(
+        *reinterpret_cast<const RowPieces<T, K>*>(p + row * K));
+}
+
+template <int K, typename T>
+__device__ __forceinline__ void store_row(T* p, std::int64_t row,
+                                          const cuda::std::array<T, K>& v) {
+    *reinterpret_cast<RowPieces<T, K>*>(p + row * K) = cuda::std::bit_cast<RowPieces<T, K>>(v);
+}
+
+// The gradients of K potentials v (n_nodes, K) on the tetrahedron with nodes t, whose basis
+// functions have the gradients g. Those sum to zero, so grad v = sum_{i = 1..3} (v_i - v_0) g_i.
+// The differences are in fp64 because a potential is large beside its change across an element.
+// They cost nothing: memory bounds the kernels that take them, not arithmetic.
+template <int K>
+__device__ __forceinline__ cuda::std::array<float3, K> element_gradient(const double* v, int4 t,
+                                                                        const float3* g) {
+    const auto v0 = load_row<K>(v, t.x), v1 = load_row<K>(v, t.y), v2 = load_row<K>(v, t.z),
+               v3 = load_row<K>(v, t.w);
+    const float3 g1 = g[1], g2 = g[2], g3 = g[3];
+    cuda::std::array<float3, K> grad;
+#pragma unroll
+    for (int c = 0; c < K; ++c) {
+        grad[c] = mul_add(static_cast<float>(v3[c] - v0[c]), g3,
+                          mul_add(static_cast<float>(v2[c] - v0[c]), g2,
+                                  static_cast<float>(v1[c] - v0[c]) * g1));
+    }
+    return grad;
 }
 
 // Move the K contiguous values of one row of a (n, K) row-major operand as vector accesses.
