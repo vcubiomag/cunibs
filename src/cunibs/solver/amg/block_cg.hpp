@@ -32,6 +32,6 @@ void launch_cg_update_r(int n, int k, const float* alpha, const float* ap, float
 // beta = r . z / rz and rz = r . z, from the partials the preconditioner leaves.
 void launch_cg_beta(int n, int k, const double* partials, const double* rr, const double* target,
                     double* rz, float* beta, cudaStream_t stream);
-// x += alpha p, then p = z + beta p.
+// x += alpha p, then p = z + beta p unless z is null.
 void launch_cg_update_p(int n, int k, const float* alpha, const float* beta, const float* z,
                         float* p, double* x, cudaStream_t stream);

@@ -167,8 +167,7 @@ PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, doub
             for (int c = 0; c < k; ++c) out.column_iterations[c] += running[c];
             watch();
         }
-        // The last step's alpha p, with a beta of no consequence.
-        launch_cg_update_p(n_, k, alpha, beta, z, p, X, stream);
+        launch_cg_update_p(n_, k, alpha, beta, nullptr, p, X, stream);
         pend(false);
         residual(X);
     }

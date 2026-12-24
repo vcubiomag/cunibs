@@ -170,16 +170,16 @@ __global__ void update_p_kernel(int n, const float* __restrict__ alpha,
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const auto a = load_row<K>(alpha, 0);
-    const auto b = load_row<K>(beta, 0);
-    const auto zv = load_row<K>(z, i);
     auto pv = load_row<K>(p, i);
     auto xv = load_row<K>(x, i);
 #pragma unroll
-    for (int c = 0; c < K; ++c) {
-        xv[c] = fma(double{a[c]}, double{pv[c]}, xv[c]);
-        pv[c] = fmaf(b[c], pv[c], zv[c]);
-    }
+    for (int c = 0; c < K; ++c) xv[c] = fma(double{a[c]}, double{pv[c]}, xv[c]);
     store_row<K>(x, i, xv);
+    if (z == nullptr) return;
+    const auto b = load_row<K>(beta, 0);
+    const auto zv = load_row<K>(z, i);
+#pragma unroll
+    for (int c = 0; c < K; ++c) pv[c] = fmaf(b[c], pv[c], zv[c]);
     store_row<K>(p, i, pv);
 }
 
