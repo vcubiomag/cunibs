@@ -505,8 +505,8 @@ class Subject:
         }
         basis = self.context.sweep_basis
         if seeded and basis is not None:
-            provenance["sweep_basis_coil"] = basis.coil_name
-            provenance["sweep_basis_size"] = basis.requested_size
+            provenance["sweep_basis_coil"] = basis.coil.name
+            provenance["sweep_basis_size"] = basis.size
         return provenance
 
     def _recovery_operator(

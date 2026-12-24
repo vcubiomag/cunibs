@@ -14,35 +14,34 @@ DIDT = 1e6
 
 def test_sweep_seed_tiles_a_basis_wider_than_a_block(cp):
     """A basis past one block's threads is tiled."""
-    from cunibs.fem.sweep import SweepBasis
+    from cunibs.fem.sweep import expand_in, project_onto
 
     rng = np.random.default_rng(1)
     n, m = 3000, 1100
     q = cp.asarray((rng.standard_normal((n, m)) / np.sqrt(n)).astype(np.float32))
     b = cp.asarray(rng.standard_normal((n, 2)), dtype=cp.float32)
-    got = cp.asnumpy(SweepBasis(q).seed(b))
+    got = cp.asnumpy(expand_in(q, project_onto(q, b)))
     q64 = q.astype(cp.float64)
     np.testing.assert_allclose(got, cp.asnumpy(q64 @ (q64.T @ b)), rtol=1e-3, atol=1e-4)
 
 
 def test_sweep_seed_is_the_projection_and_ignores_the_block(cp):
     """x0 = q (q^T b), and a column's seed is bitwise the same at every block width."""
-    from cunibs.fem.sweep import SweepBasis
+    from cunibs.fem.sweep import expand_in, project_onto
 
     rng = np.random.default_rng(0)
     n, m = 5000, 12
     q = cp.asarray(rng.standard_normal((n, m)).astype(np.float32))
     b = cp.asarray(rng.standard_normal((n, 8)), dtype=cp.float32)
-    basis = SweepBasis(q)
-
-    got = basis.seed(b)
+    got = expand_in(q, project_onto(q, b))
     q64 = q.astype(cp.float64)
     np.testing.assert_allclose(
         cp.asnumpy(got), cp.asnumpy(q64 @ (q64.T @ b)), rtol=2e-4, atol=1e-3
     )
     for k in (1, 2, 3, 4):
         for c0 in range(0, 9 - k, k):
-            part = basis.seed(cp.ascontiguousarray(b[:, c0 : c0 + k]))
+            block = cp.ascontiguousarray(b[:, c0 : c0 + k])
+            part = expand_in(q, project_onto(q, block))
             np.testing.assert_array_equal(cp.asnumpy(part), cp.asnumpy(got[:, c0 : c0 + k]))
 
 
@@ -96,7 +95,7 @@ def test_a_basis_past_the_fields_rank_stays_a_orthonormal(
 
     ctx = fresh_subject(patch_mesh).context
     basis = ensure_sweep_basis(ctx, d70_coil, 128)
-    assert basis.size < 128
+    assert basis.q.shape[1] < 128
     q = basis.q.astype(cp.float64)
     gram = cp.asnumpy(q.T @ (stiffness(ctx) @ q))
     np.testing.assert_allclose(gram, np.eye(gram.shape[0]), atol=1e-2)

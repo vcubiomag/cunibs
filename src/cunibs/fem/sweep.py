@@ -13,7 +13,6 @@ Building it costs ``size`` solves, which a sweep repays after a few hundred plac
 
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -48,20 +47,12 @@ _SPAN_RTOL = 1e-6
 
 @dataclass(eq=False)
 class SweepBasis:
-    """An A-orthonormal basis ``q`` (n_nodes, m), fp32, of forward solutions on one subject.
-
-    ``coil_name``, ``coil_digest`` and ``requested_size`` identify what it was built from;
-    ``size`` can be smaller than ``requested_size`` when some placements added no new direction.
-    """
+    """An A-orthonormal basis ``q`` (n_nodes, m), fp32, of ``size`` placements' solutions under
+    ``coil``. ``m`` is under ``size`` when some of them added no new direction."""
 
     q: cp.ndarray
-    coil_name: str = ""
-    coil_digest: str = ""
-    requested_size: int = 0
-
-    @property
-    def size(self) -> int:
-        return int(self.q.shape[1])
+    coil: Coil
+    size: int
 
     def seed(self, b: cp.ndarray) -> cp.ndarray:
         """``q q^T b`` for an fp32 right-hand-side block (n_nodes, k), k up to 8."""
@@ -136,7 +127,7 @@ def build_sweep_basis(ctx: SolverContext, coil: Coil, size: int = 128) -> SweepB
             )
             b = assemble_rhs(ctx, dadt)
             del dadt
-            x0 = SweepBasis(q).seed(b) if q.shape[1] else None
+            x0 = expand_in(q, project_onto(q, b)) if q.shape[1] else None
             x, _ = solve_potential(ctx.solver, b, x0)
             x = x.astype(cp.float32)
             spanned = 0.0
@@ -152,14 +143,7 @@ def build_sweep_basis(ctx: SolverContext, coil: Coil, size: int = 128) -> SweepB
                 new = x @ (u[:, keep] / cp.sqrt(w[keep]))
                 q = cp.ascontiguousarray(cp.concatenate([q, new.astype(cp.float32)], axis=1))
         q = arena.keep(q)
-    return SweepBasis(q, coil.name, coil_digest(coil), size)
-
-
-def coil_digest(coil: Coil) -> str:
-    """A content hash of the coil's dipoles, which is what a basis depends on."""
-    h = hashlib.sha256(np.ascontiguousarray(coil.positions_m, dtype=np.float64).tobytes())
-    h.update(np.ascontiguousarray(coil.moments, dtype=np.float64).tobytes())
-    return h.hexdigest()
+    return SweepBasis(q, coil, size)
 
 
 def ensure_sweep_basis(ctx: SolverContext, coil: Coil, size: int = 128) -> SweepBasis:
@@ -170,12 +154,14 @@ def ensure_sweep_basis(ctx: SolverContext, coil: Coil, size: int = 128) -> Sweep
     """
     basis = ctx.sweep_basis
     if basis is None:
-        ctx.sweep_basis = build_sweep_basis(ctx, coil, size)
-        return ctx.sweep_basis
-    if basis.coil_digest != coil_digest(coil) or basis.requested_size != size:
+        basis = ctx.sweep_basis = build_sweep_basis(ctx, coil, size)
+        return basis
+    same_coil = np.array_equal(basis.coil.positions_m, coil.positions_m) and np.array_equal(
+        basis.coil.moments, coil.moments
+    )
+    if not same_coil or basis.size != size:
         raise ValueError(
-            f"this subject already seeds its solves from a basis of {basis.requested_size} "
-            f"placements of coil {basis.coil_name!r}. Call Subject.free() before preparing "
-            "another."
+            f"this subject already seeds its solves from a basis of {basis.size} placements of "
+            f"coil {basis.coil.name!r}. Call Subject.free() before preparing another."
         )
     return basis
