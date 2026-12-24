@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING
 import cupy as cp
 import numpy as np
 
+from cunibs._common import weak_cache
+
 if TYPE_CHECKING:
     import numpy.typing as npt
 
@@ -204,6 +206,7 @@ def fit_equivalent(
     return cp.asnumpy(s), cp.asnumpy(m), float(err / cp.linalg.norm(a * w[:, None]))
 
 
+@weak_cache
 def equivalent_dipoles(
     coil: Coil,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:

@@ -50,6 +50,8 @@ def test_a_coil_without_stored_dipoles_is_fitted(d70_coil):
     at = np.random.default_rng(0).uniform(-20, 20, (50, 3)) + [0.0, 0.0, 40.0]
     want = 2.0 * _potential(stored_pos, stored_mom, at)
     assert np.allclose(_potential(pos, mom, at), want, atol=3e-3 * np.abs(want).max())
+    # A fit takes half a second, and a search asks for it more than once.
+    assert equivalent_dipoles(doubled)[0] is pos
 
 
 @pytest.mark.gpu
