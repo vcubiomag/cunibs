@@ -52,7 +52,8 @@ NORMAL_RADIUS_MM = 20.0
 # along its ridges and of the head's elsewhere, and bilinear interpolation between exact nodes is
 # off by at most step^2 / (8 radius): 31 um on a ridge at 4 mm, 1.5 um on the head.
 MAP_STEP_MM = 1.0
-# The side of the cells the scalp's triangles are binned in: about a casing triangle's reach.
+# The side of the cells the scalp's triangles are binned in, and the longest edge a casing triangle
+# keeps, so that each is tested against the few scalp triangles in the cells about it.
 _CELL_MM = 4.0
 
 
@@ -246,9 +247,6 @@ MAX_REACH_MM = 50.0
 # Pairs of triangles farther apart than the clearance plus this do not hold a pose back from the
 # small move that clears it.
 _CERT_REACH_MM = 0.05
-# Casing triangles are split until no edge is longer than this, so that each is tested against the
-# few scalp triangles near it.
-_CERT_EDGE_MM = 6.0
 # Each dipole of a coil without a casing is a triangle this small, which measures as a point.
 _POINT_TRI_MM = 1e-3
 
@@ -256,8 +254,8 @@ _POINT_TRI_MM = 1e-3
 @weak_cache
 def casing_triangles(coil: Coil) -> cp.ndarray:
     """The triangles ``(T, 3, 3)`` (coil frame, fp32 mm) a coil's clearance is measured on: its
-    casing split to edges of at most :data:`_CERT_EDGE_MM`, or its dipoles as points for a coil
-    without one."""
+    casing split to edges of at most :data:`_CELL_MM`, or its dipoles as points for a coil without
+    one."""
     if coil.casing_m is None:
         p = coil.positions_m * 1e3
         tri = np.stack(
@@ -266,24 +264,18 @@ def casing_triangles(coil: Coil) -> cp.ndarray:
         return cp.asarray(tri, dtype=cp.float32)
     tri = coil.casing_m * 1e3
     while True:
-        edge = np.linalg.norm(tri - np.roll(tri, -1, axis=1), axis=2).max(axis=1)
-        big = edge > _CERT_EDGE_MM
-        if not big.any():
+        edges = np.linalg.norm(tri - np.roll(tri, -1, axis=1), axis=2)
+        long = edges.max(axis=1) > _CELL_MM
+        if not long.any():
             break
-        t = tri[big]
-        a, b, c = t[:, 0], t[:, 1], t[:, 2]
-        ab, bc, ca = 0.5 * (a + b), 0.5 * (b + c), 0.5 * (c + a)
-        split = np.concatenate(
-            [
-                np.stack([a, ab, ca], 1),
-                np.stack([ab, b, bc], 1),
-                np.stack([ca, bc, c], 1),
-                np.stack([ab, bc, ca], 1),
-            ]
-        )
-        tri = np.concatenate([tri[~big], split])
+        # Halved across its longest edge, a long thin triangle is not also cut along its width.
+        first = edges[long].argmax(axis=1)
+        a, b, c = (tri[long, (first + i) % 3] for i in range(3))
+        middle = 0.5 * (a + b)
+        halves = np.stack([a, middle, c], axis=1), np.stack([middle, b, c], axis=1)
+        tri = np.concatenate([tri[~long], *halves])
     # In Morton order of their centroids, so that a warp's triangles read the same scalp cells.
-    q = np.floor((tri.mean(axis=1) - tri.reshape(-1, 3).min(axis=0)) / _CERT_EDGE_MM)
+    q = np.floor((tri.mean(axis=1) - tri.reshape(-1, 3).min(axis=0)) / _CELL_MM)
     return cp.asarray(tri[np.argsort(morton_key(q), kind="stable")], dtype=cp.float32)
 
 
