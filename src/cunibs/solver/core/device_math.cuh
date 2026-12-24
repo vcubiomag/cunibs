@@ -5,16 +5,20 @@
 #include <cuda/std/array>
 #include <cuda/std/bit>
 #include <cuda/std/type_traits>
+#include <cuda_fp16.h>
 
 // __device__ helpers shared across kernels. .cu only.
 
 // The K-wide accumulators these helpers move are cuda::std::array. Index them only with
 // compile-time constants from unrolled loops; a runtime index spills one to local memory.
 
-// x y + z rounded once, in either precision. The build turns contraction off, so a fused product
-// is always written out.
+// x y + z rounded once, in any precision. The build turns contraction off, so a fused product is
+// always written out.
 __device__ __forceinline__ float mul_add(float x, float y, float z) { return fmaf(x, y, z); }
 __device__ __forceinline__ double mul_add(double x, double y, double z) { return fma(x, y, z); }
+__device__ __forceinline__ __half2 mul_add(__half2 x, __half2 y, __half2 z) {
+    return __hfma2(x, y, z);
+}
 
 template <typename V>
 concept Vector3 = cuda::std::is_same_v<V, float3> || cuda::std::is_same_v<V, double3>;
@@ -133,11 +137,14 @@ __device__ __forceinline__ T block_fold(const T& v, Op op) {
 // Row `row` of a row-major (n, K) operand, moved in the widest pieces that divide it. The compiler
 // does not join the loads of a row's values, and one request a value would bound a wide block by
 // the L1's request rate. Every operand starts at an allocation, so a row is aligned to its pieces.
+template <std::size_t BYTES>
+using Piece = cuda::std::conditional_t<
+    BYTES % 16 == 0, uint4,
+    cuda::std::conditional_t<BYTES % 8 == 0, uint2,
+                             cuda::std::conditional_t<BYTES % 4 == 0, unsigned, unsigned short>>>;
 template <typename T, int K>
-using RowPieces = cuda::std::conditional_t<
-    K * sizeof(T) % 16 == 0, cuda::std::array<uint4, K * sizeof(T) / 16>,
-    cuda::std::conditional_t<K * sizeof(T) % 8 == 0, cuda::std::array<uint2, K * sizeof(T) / 8>,
-                             cuda::std::array<unsigned, K * sizeof(T) / 4>>>;
+using RowPieces =
+    cuda::std::array<Piece<K * sizeof(T)>, K * sizeof(T) / sizeof(Piece<K * sizeof(T)>)>;
 
 template <int K, typename T>
 __device__ __forceinline__ cuda::std::array<T, K> load_row(const T* p, std::int64_t row) {

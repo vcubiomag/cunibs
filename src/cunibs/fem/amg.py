@@ -121,9 +121,9 @@ def aggregation_levels(
     return levels, a
 
 
-def _coarse_inverse(a: cp.ndarray) -> cp.ndarray:
-    """A symmetric ``m`` with ``a m a = a`` for a dense symmetric ``a`` whose nullspace is the
-    constant.
+def _coarse_inverse(a: cp.ndarray) -> tuple[cp.ndarray, cp.ndarray]:
+    """``(m D, d)`` for a dense symmetric ``a`` whose nullspace is the constant, ``d`` being its
+    diagonal and ``m`` symmetric with ``a m a = a``.
 
     The diagonal of a coarse matrix spans six decades and more, so what is inverted is ``a`` over
     the square roots ``s`` of its diagonal. The nullspace of that is ``s``, and adding the projector
@@ -131,11 +131,11 @@ def _coarse_inverse(a: cp.ndarray) -> cp.ndarray:
     """
     if a.shape[0] == 1:
         # What is left of a single node's matrix is rounding error about zero.
-        return cp.zeros_like(a)
+        return cp.zeros_like(a), cp.ones(1, dtype=a.dtype)
     s = cp.sqrt(cp.diag(a))
-    over = cp.outer(1.0 / s, 1.0 / s)
     null = cp.outer(s, s) / cp.trace(a)
-    return (cp.linalg.inv(a * over + null) - null) * over
+    inverse = cp.linalg.inv(a * cp.outer(1.0 / s, 1.0 / s) + null) - null
+    return inverse * cp.outer(1.0 / s, s), s * s
 
 
 def build_native_vcycle(
@@ -147,7 +147,8 @@ def build_native_vcycle(
     """Build the V-cycle preconditioner: aggregate, then upload each level's operators.
 
     The transfer kernels add up a row in the order it is stored, so the results are reproducible
-    because the rows are sorted.
+    because the rows are sorted. A level works on right-hand sides over its l1 diagonal ``D``, so
+    what restricts one to the next level is ``D_c^-1 P^T D``.
 
     The V-cycle copies every level into memory of its own, so no CuPy array outlives the build and
     all of it runs in an arena: a rebuild inside a caller's scratch allocator leaves nothing there.
@@ -159,12 +160,20 @@ def build_native_vcycle(
 
     with build_arena():
         levels, coarse = aggregation_levels(row_ptr, col_idx, values_f32, dense_rows)
+        ainv, coarsest = _coarse_inverse(coarse.todense().astype(cp.float32))
+        diagonals = [1.0 / level.dinv for level in levels] + [coarsest]
         stream = cp.cuda.get_current_stream().ptr
-        vc = NativeVCycle()
-        for a, dinv, p, r in levels:
+        # Over the root of its energy r . D^-1 r, any right-hand side has iterates of about the same
+        # size, one over the root of a typical D. fp16 then has room to spare on either side: a head
+        # solves in as many iterations with units 256 times smaller or larger than these.
+        vc = NativeVCycle(16.0 * float(cp.exp(0.5 * cp.log(diagonals[0]).mean())))
+        for (a, dinv, p, r), d, below in zip(levels, diagonals, diagonals[1:], strict=False):
+            r.data *= d[r.indices] / below[r.tocoo(copy=False).row]
+            # Around an aggregate cut off by a poor conductor, R grows with the contrast. The coarse
+            # level then works in larger units, which keep R within fp16's range.
+            excess = cp.maximum(cp.abs(r.data).max() / 2.0**15, 1.0)
+            r.data /= excess
+            p.data *= excess
             vc.add_level(*csr_f32(a), dinv, *half(p), *half(r), stream)
-        ainv = _coarse_inverse(coarse.todense().astype(cp.float32))
-        scale = cp.maximum(cp.abs(ainv).max(axis=1), cp.finfo(cp.float32).tiny)
-        ainv = cp.ascontiguousarray((ainv / scale[:, None]).astype(cp.float16))
-        vc.set_coarse(ainv, scale, stream)
+        vc.set_coarse(cp.ascontiguousarray(ainv.astype(cp.float16)), stream)
     return vc

@@ -38,9 +38,9 @@ SlotOperator AffineTerms::at(const double* sigma, int k, cudaStream_t stream) {
 PcgAmgSolver::PcgAmgSolver(const Csr& a, cudaStream_t stream)
     : n_(a.n),
       slots_(build_slot_csr<float>(a, nullptr, false, stream)),
-      scalars_(device_alloc<double>(4 * kMaxStageBlock)),
+      scalars_(device_alloc<double>(5 * kMaxStageBlock)),
       steps_(device_alloc<float>(2 * kMaxStageBlock)),
-      host_(pinned_alloc<double>(3 * kMaxStageBlock)),
+      host_(pinned_alloc<double>(4 * kMaxStageBlock)),
       host_alpha_(pinned_alloc<float>(kMaxStageBlock)) {}
 
 SlotOperator PcgAmgSolver::matrix(AffineTerms* terms, const double* sigma, int k,
@@ -64,7 +64,6 @@ void PcgAmgSolver::ensure_block_buffers(int k) {
     block_k_ = 0;
     const std::size_t nk = static_cast<std::size_t>(n_) * k;
     r_ = device_alloc<float>(nk);
-    z_ = device_alloc<float>(nk);
     p_ = device_alloc<float>(nk);
     ap_ = device_alloc<float>(nk);
     partials_ = device_alloc<double>(static_cast<std::size_t>(cg_partials(n_)) * k);
@@ -83,28 +82,28 @@ PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, doub
     const SlotOperator a = matrix(terms, sigma, k, stream);
     const std::size_t nk = static_cast<std::size_t>(n_) * k;
     float* const r = r_.get();
-    float* const z = z_.get();
     float* const p = p_.get();
     float* const ap = ap_.get();
     double* const partials = partials_.get();
     double* const rz = scalars_.get();
     double* const rr = rz + kMaxStageBlock;
-    double* const target = rr + kMaxStageBlock;
+    double* const target = rr + 2 * kMaxStageBlock;
     double* const mean = target + kMaxStageBlock;
     float* const alpha = steps_.get();
     float* const beta = alpha + kMaxStageBlock;
     double* const h_rr = host_.get();
-    double* const h_target = h_rr + kMaxStageBlock;
+    double* const h_target = h_rr + 2 * kMaxStageBlock;
     double* const h_rz = h_target + kMaxStageBlock;
     float* const h_alpha = host_alpha_.get();
 
-    const auto read_rr = [&] {
-        copy_async(h_rr, rr, k, stream);
+    // Each column's rr, then its r . D^-1 r.
+    const auto read_norms = [&] {
+        copy_async(h_rr, rr, 2 * k, stream);
         sync_stream(stream);
     };
     const auto residual = [&](const double* x) {
-        launch_cg_residual(n_, k, a, B, mean, x, r, partials, rr, stream);
-        read_rr();
+        launch_cg_residual(n_, k, a, B, mean, x, preconditioner.dinv(), r, partials, rr, stream);
+        read_norms();
     };
 
     launch_cg_mean(n_, k, B, partials, mean, stream);
@@ -121,8 +120,8 @@ PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, doub
     if (X0 != nullptr) {
         copy_async(p, X0, nk, stream);
         launch_cg_apply(n_, k, a, p, ap, partials, stream);
-        launch_cg_update_r(n_, k, alpha, ap, r, partials, rr, stream);
-        read_rr();
+        launch_cg_update_r(n_, k, alpha, ap, preconditioner.dinv(), r, partials, rr, stream);
+        read_norms();
     } else {
         zero_async(p, nk, stream);
     }
@@ -156,13 +155,13 @@ PcgResult PcgAmgSolver::solve(NativeVCycle& preconditioner, const float* B, doub
         copy_async(rz, h_rz, k, stream);
         watch();
         while (any_running() && out.iterations < max_iters) {
-            preconditioner.apply(k, r, z, partials, stream);
+            const __half* const z = preconditioner.apply(k, r, h_rr + k, partials, stream);
             launch_cg_beta(n_, k, partials, rr, target, rz, beta, stream);
             launch_cg_update_p(n_, k, alpha, beta, z, p, X, stream);
             launch_cg_apply(n_, k, a, p, ap, partials, stream);
             launch_cg_alpha(n_, k, partials, rz, rr, target, alpha, stream);
-            launch_cg_update_r(n_, k, alpha, ap, r, partials, rr, stream);
-            read_rr();
+            launch_cg_update_r(n_, k, alpha, ap, preconditioner.dinv(), r, partials, rr, stream);
+            read_norms();
             ++out.iterations;
             for (int c = 0; c < k; ++c) out.column_iterations[c] += running[c];
             watch();

@@ -172,21 +172,24 @@ def test_vcycle_solves_every_block_width_to_the_dense_answer(cp, two_region_mesh
 
 
 @pytest.mark.realmesh
-def test_a_tissue_that_barely_conducts_costs_no_iterations(cp, patch_subject):
-    """The coarse inverse is a million times larger there, and all of it is kept in fp16."""
+@pytest.mark.parametrize("factor", [1e-4, 1e4])
+def test_a_contrast_far_beyond_tissue_costs_few_iterations(cp, patch_subject, factor):
+    """The preconditioner's matrices and vectors are fp16, whose range a contrast uses up."""
     from cunibs.fem.assembly import assemble_stiffness, conductivity_per_tet
     from cunibs.fem.potential import prepare_solver, solve_potential
 
     ctx = patch_subject.context
     sigma = conductivity_per_tet(ctx.tet_tags)
-    weak = cp.where(ctx.tet_tags == 1, 1e-6 * sigma, sigma)
-    b = cp.asarray(np.random.default_rng(0).standard_normal((ctx.n_nodes, 1)))
     iterations = []
-    for cond in (sigma, weak):
+    for cond in (sigma, cp.where(ctx.tet_tags == 1, factor * sigma, sigma)):
         a = assemble_stiffness(ctx.g, ctx.vols, cond, ctx.n_nodes, ctx.tet_nodes)
-        _, (telemetry,) = solve_potential(prepare_solver(a), b)
-        iterations.append(telemetry.iterations)
-    assert iterations[1] <= iterations[0] + 3, iterations
+        b = cp.zeros((ctx.n_nodes, 2))
+        b[:, 0] = cp.asarray(np.random.default_rng(0).standard_normal(ctx.n_nodes))
+        # The source whose potential is the greatest.
+        b[a.diagonal().argmin(), 1] = 1.0
+        _, telemetry = solve_potential(prepare_solver(a), b)
+        iterations.append([t.iterations for t in telemetry])
+    assert max(iterations[1]) <= max(iterations[0]) + 3, iterations
 
 
 @pytest.mark.realmesh

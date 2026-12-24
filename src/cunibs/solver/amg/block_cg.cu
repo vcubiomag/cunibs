@@ -21,7 +21,7 @@ __device__ __forceinline__ auto row_product(const SlotOperator& a, const RowLane
     constexpr int kColumns = RowLane<K, kFineTpr>::kColumns;
     const auto product = [&](auto&& weights) {
         return at.sum([&](int s) {
-            return slot_sum<kColumns, kFineTpr>(
+            return slot_sum<kFineTpr>(
                 a.cols, a.ptr[at.row], a.ptr[at.row + 1], at.row, s,
                 [&](int node) { return at.load(x, node); }, weights);
         });
@@ -92,9 +92,11 @@ template <int K, bool AFFINE>
 __global__ void __launch_bounds__(kBlock)
     residual_kernel(int n, SlotOperator a, const float* __restrict__ b,
                     const double* __restrict__ mean, const double* __restrict__ x,
-                    float* __restrict__ r, double* __restrict__ partials, int n_blocks) {
+                    const float* __restrict__ dinv, float* __restrict__ r,
+                    double* __restrict__ partials, int n_blocks) {
     // In fp64: a b too small for its squares to be fp32 numbers must not pass for zero.
-    cuda::std::array<double, K> sq{};
+    cuda::std::array<double, K> rr{};
+    cuda::std::array<float, K> energy{};
     const int begin = blockIdx.x * kBlock * kRowsPerThread + threadIdx.x;
     const int end = min(n, begin + kBlock * kRowsPerThread);
     for (int row = begin; row < end; row += kBlock) {
@@ -106,11 +108,13 @@ __global__ void __launch_bounds__(kBlock)
         for (int c = 0; c < K; ++c) {
             const double d = (bv[c] - mean[c]) - ax[c];
             rv[c] = static_cast<float>(d);
-            sq[c] = fma(d, d, sq[c]);
+            rr[c] = fma(d, d, rr[c]);
+            energy[c] = fmaf(rv[c] * dinv[row], rv[c], energy[c]);
         }
         store_row<K>(r, row, rv);
     }
-    block_partials<K>(sq, partials, n_blocks);
+    block_partials<K>(rr, partials, n_blocks);
+    block_partials<K>(energy, partials + std::int64_t{K} * n_blocks, n_blocks);
 }
 
 template <int K, bool AFFINE>
@@ -145,10 +149,11 @@ __global__ void sum_kernel(int n, const float* __restrict__ b, double* __restric
 
 template <int K>
 __global__ void update_r_kernel(int n, const float* __restrict__ alpha,
-                                const float* __restrict__ ap, float* __restrict__ r,
-                                double* __restrict__ partials, int n_blocks) {
+                                const float* __restrict__ ap, const float* __restrict__ dinv,
+                                float* __restrict__ r, double* __restrict__ partials,
+                                int n_blocks) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    cuda::std::array<float, K> sq{};
+    cuda::std::array<float, 2 * K> norms{};
     if (i < n) {
         const auto step = load_row<K>(alpha, 0);
         const auto av = load_row<K>(ap, i);
@@ -156,16 +161,17 @@ __global__ void update_r_kernel(int n, const float* __restrict__ alpha,
 #pragma unroll
         for (int c = 0; c < K; ++c) {
             rv[c] = fmaf(-step[c], av[c], rv[c]);
-            sq[c] = rv[c] * rv[c];
+            norms[c] = rv[c] * rv[c];
+            norms[K + c] = rv[c] * dinv[i] * rv[c];
         }
         store_row<K>(r, i, rv);
     }
-    block_partials<K>(sq, partials, n_blocks);
+    block_partials<2 * K>(norms, partials, n_blocks);
 }
 
 template <int K>
 __global__ void update_p_kernel(int n, const float* __restrict__ alpha,
-                                const float* __restrict__ beta, const float* __restrict__ z,
+                                const float* __restrict__ beta, const __half* __restrict__ z,
                                 float* __restrict__ p, double* __restrict__ x) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -179,7 +185,7 @@ __global__ void update_p_kernel(int n, const float* __restrict__ alpha,
     const auto b = load_row<K>(beta, 0);
     const auto zv = load_row<K>(z, i);
 #pragma unroll
-    for (int c = 0; c < K; ++c) pv[c] = fmaf(b[c], pv[c], zv[c]);
+    for (int c = 0; c < K; ++c) pv[c] = fmaf(b[c], pv[c], __half2float(zv[c]));
     store_row<K>(p, i, pv);
 }
 
@@ -223,7 +229,7 @@ void dispatch_operator(int k, const SlotOperator& a, F&& f) {
 
 }  // namespace
 
-int cg_partials(int n) { return fine_blocks(n); }
+int cg_partials(int n) { return 2 * grid_for(n); }
 
 void launch_cg_mean(int n, int k, const float* b, double* partials, double* mean,
                     cudaStream_t stream) {
@@ -235,14 +241,14 @@ void launch_cg_mean(int n, int k, const float* b, double* partials, double* mean
 }
 
 void launch_cg_residual(int n, int k, const SlotOperator& a, const float* b, const double* mean,
-                        const double* x, float* r, double* partials, double* rr,
-                        cudaStream_t stream) {
+                        const double* x, const float* dinv, float* r, double* partials,
+                        double* norms, cudaStream_t stream) {
     const int n_blocks = grid_for(n, kBlock * kRowsPerThread);
     dispatch_operator(k, a, [&]<int K, bool AFFINE>() {
-        residual_kernel<K, AFFINE><<<n_blocks, kBlock, 0, stream>>>(n, a, b, mean, x, r, partials,
-                                                                   n_blocks);
+        residual_kernel<K, AFFINE><<<n_blocks, kBlock, 0, stream>>>(n, a, b, mean, x, dinv, r,
+                                                                   partials, n_blocks);
     });
-    total_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, 1.0, rr);
+    total_kernel<<<2 * k, kBlock, 0, stream>>>(partials, n_blocks, 1.0, norms);
 }
 
 void launch_cg_apply(int n, int k, const SlotOperator& a, const float* p, float* ap,
@@ -258,13 +264,13 @@ void launch_cg_alpha(int n, int k, const double* partials, const double* rz, con
     alpha_kernel<<<k, kBlock, 0, stream>>>(partials, fine_blocks(n), rz, rr, target, alpha);
 }
 
-void launch_cg_update_r(int n, int k, const float* alpha, const float* ap, float* r,
-                        double* partials, double* rr, cudaStream_t stream) {
+void launch_cg_update_r(int n, int k, const float* alpha, const float* ap, const float* dinv,
+                        float* r, double* partials, double* norms, cudaStream_t stream) {
     const int n_blocks = grid_for(n);
     dispatch<kBlockWidths>(k, [&]<int K>() {
-        launch_threads(n, update_r_kernel<K>, stream, n, alpha, ap, r, partials, n_blocks);
+        launch_threads(n, update_r_kernel<K>, stream, n, alpha, ap, dinv, r, partials, n_blocks);
     });
-    total_kernel<<<k, kBlock, 0, stream>>>(partials, n_blocks, 1.0, rr);
+    total_kernel<<<2 * k, kBlock, 0, stream>>>(partials, n_blocks, 1.0, norms);
 }
 
 void launch_cg_beta(int n, int k, const double* partials, const double* rr, const double* target,
@@ -272,7 +278,7 @@ void launch_cg_beta(int n, int k, const double* partials, const double* rr, cons
     beta_kernel<<<k, kBlock, 0, stream>>>(partials, fine_blocks(n), rr, target, rz, beta);
 }
 
-void launch_cg_update_p(int n, int k, const float* alpha, const float* beta, const float* z,
+void launch_cg_update_p(int n, int k, const float* alpha, const float* beta, const __half* z,
                         float* p, double* x, cudaStream_t stream) {
     dispatch<kBlockWidths>(k, [&]<int K>() {
         launch_threads(n, update_p_kernel<K>, stream, n, alpha, beta, z, p, x);

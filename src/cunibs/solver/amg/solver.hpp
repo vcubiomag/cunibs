@@ -79,11 +79,10 @@ private:
     // (n, k) work buffers for the widest block so far.
     int block_k_ = 0;
     DeviceBuffer<float> r_;
-    DeviceBuffer<float> z_;
     DeviceBuffer<float> p_;
     DeviceBuffer<float> ap_;
     DeviceBuffer<double> partials_;
-    // kMaxStageBlock entries per scalar.
+    // kMaxStageBlock entries per scalar, and as many again for the second of the norms.
     DeviceBuffer<double> scalars_;
     DeviceBuffer<float> steps_;
     PinnedBuffer<double> host_;

@@ -242,7 +242,9 @@ NB_MODULE(_solver_ext, m) {
         std::apply([](auto... w) { return nb::make_tuple(w...); }, kBlockWidths);
 
     nb::class_<NativeVCycle>(m, "NativeVCycle")
-        .def(nb::init<>(), "An empty hierarchy.")
+        .def(nb::init<double>(), nb::arg("units"),
+             "An empty hierarchy whose cycles scale a right-hand side r by "
+             "units / sqrt(r . D^-1 r).")
         .def(
             "add_level",
             [](NativeVCycle& self, const In<i32_1d>& row_ptr, const In<i32_1d>& col_idx,
@@ -252,7 +254,7 @@ NB_MODULE(_solver_ext, m) {
                 require(p_cols.shape(0) == p_vals.shape(0) && r_cols.shape(0) == r_vals.shape(0),
                         "each CSR must have one column per value");
                 require(dinv.shape(0) + 1 == row_ptr.shape(0), "dinv must have one entry per row");
-                require(r_vals.shape(0) == p_vals.shape(0), "R must be the transpose of P");
+                require(r_vals.shape(0) == p_vals.shape(0), "R must have P's transposed pattern");
                 require(p_ptr.shape(0) == row_ptr.shape(0), "P must have one row per fine row");
                 self.add_level(csr(row_ptr, col_idx, values), extent(r_ptr) - 1, dinv.data(),
                                extent(p_vals), p_ptr.data(), p_cols.data(), p_vals.data(),
@@ -262,18 +264,16 @@ NB_MODULE(_solver_ext, m) {
             dev("p_cols"), dev("p_vals"), dev("r_ptr"), dev("r_cols"), dev("r_vals"),
             nb::arg("stream"),
             "Append a level, finest first: its matrix as an fp32 CSR whose rows sum to zero, the "
-            "l1-Jacobi scaling, and the prolongator and its transpose as fp16 CSRs with sorted "
-            "columns. The arrays are copied.")
+            "l1-Jacobi scaling D^-1, the prolongator P and the restriction D_c^-1 P^T D as fp16 "
+            "CSRs with sorted columns, D_c being the next level's diagonal. The arrays are copied.")
         .def(
             "set_coarse",
-            [](NativeVCycle& self, const In<f16_2d>& ainv, const In<f32_1d>& scale, Stream stream) {
+            [](NativeVCycle& self, const In<f16_2d>& ainv, Stream stream) {
                 require(ainv.shape(0) == ainv.shape(1), "coarse inverse must be square");
-                require(scale.shape(0) == ainv.shape(0), "scale must have one entry per row");
-                self.set_coarse(extent(ainv), ainv.data(), scale.data(), stream);
+                self.set_coarse(extent(ainv), ainv.data(), stream);
             },
-            native_call, dev("ainv"), dev("scale"), nb::arg("stream"),
-            "Set the coarsest level's inverse, whose row i is scale[i] * ainv[i], which completes "
-            "the hierarchy.")
+            native_call, dev("ainv"), nb::arg("stream"),
+            "Set the coarsest level's (D^-1 A)^-1, which completes the hierarchy.")
         .def_prop_ro("n_levels", &NativeVCycle::n_levels, "Sparse levels above the coarsest.");
 
     m.def(

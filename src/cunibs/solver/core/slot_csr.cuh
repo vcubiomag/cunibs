@@ -9,9 +9,9 @@
 // The layout of the sparse operators the solve streams: the CG's and every V-cycle level's. Each is
 // a conductivity operator, whose rows sum to zero, so a row's product is
 //     (A x)_i = sum_{j != i} a_ij (x_j - x_i)
-// and the diagonal is not stored. The difference form is what makes fp32 enough: summed as a_ij x_j
-// the terms of a smooth x cancel down to a small fraction of their size, and their rounding leaves
-// A x with a relative error near 1e-5.
+// and the diagonal is not stored. The difference form is what makes fp32 enough for the CG and fp16
+// for a V-cycle: summed as a_ij x_j the terms of a smooth x cancel down to a small fraction of
+// their size, and their rounding leaves A x with a relative error near 1e-5 even in fp32.
 //
 // A node's neighbours sit close to it in the spatially ordered numbering, so a column is one 16-bit
 // slot holding its offset from the row, which covers 96% of a head mesh's nonzeros. The rest are
@@ -54,20 +54,20 @@ struct Quad {
 constexpr int kQuad = 4;
 
 // Every TPR-th aligned quad of a row's slots [begin, end) from the s-th, summed as
-// weights(j)(u)[c] (x_j - x_i)[c] for K columns, u being a slot's place in the quad at j and
-// load(node) x's K values there. The quad at either end of the row can hold slots of the next one
-// along. They read as the row's own node, whose difference is exactly zero.
-template <int K, int TPR, typename Load, typename Weights>
-__device__ __forceinline__ cuda::std::array<float, K> slot_sum(
-    const std::int16_t* __restrict__ cols, int begin, int end, int row, int s, Load&& load,
-    Weights&& weights) {
-    const auto xi = load(row);
-    cuda::std::array<float, K> sum{};
+// weights(j)(u)[c] (x_j - x_i)[c], u being a slot's place in the quad at j and load(node) x's
+// columns there, in the precision they come in. The quad at either end of the row can hold slots of
+// the next one along. They read as the row's own node, whose difference is exactly zero.
+template <int TPR, typename Load, typename Weights>
+__device__ __forceinline__ auto slot_sum(const std::int16_t* __restrict__ cols, int begin, int end,
+                                         int row, int s, Load&& load, Weights&& weights) {
+    auto xi = load(row);
+    using Values = decltype(xi);
+    Values sum{};
     for (int j = (begin & -kQuad) + kQuad * s; j < end; j += kQuad * TPR) {
         const Quad<short4> c(cols + j);
         const int after = c[3] < kSlotNearMin ? cols[j + kQuad] : 0;
         const auto weight = weights(j);
-        cuda::std::array<float, K> w[kQuad], xj[kQuad];
+        Values w[kQuad], xj[kQuad];
 #pragma unroll
         for (int u = 0; u < kQuad; ++u) {
             const bool own = j + u >= begin && j + u < end;
@@ -78,7 +78,9 @@ __device__ __forceinline__ cuda::std::array<float, K> slot_sum(
 #pragma unroll
         for (int u = 0; u < kQuad; ++u) {
 #pragma unroll
-            for (int k = 0; k < K; ++k) sum[k] = fmaf(w[u][k], xj[u][k] - xi[k], sum[k]);
+            for (cuda::std::size_t k = 0; k < sum.size(); ++k) {
+                sum[k] = mul_add(w[u][k], xj[u][k] - xi[k], sum[k]);
+            }
         }
     }
     return sum;
