@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 import cupy as cp
@@ -28,13 +29,13 @@ if TYPE_CHECKING:
 
 @dataclass(eq=False)
 class SolverContext:
-    """GPU state shared by all placements for one mesh."""
+    """GPU state shared by all placements for one mesh, laid out along a Morton curve."""
 
-    mesh: HeadMesh
     nodes_mm: cp.ndarray
     tet_nodes: cp.ndarray
     tet_tags: cp.ndarray
-    n_nodes: int
+    surf_tris: cp.ndarray
+    surf_tags: cp.ndarray
     g: cp.ndarray
     vols: cp.ndarray
     # Where every metric and ROI locates an element. HeadMesh computes the same thing on the
@@ -56,6 +57,16 @@ class SolverContext:
     # Set only by ensure_sweep_basis. While present, every placement block solve starts from its
     # Galerkin seed rather than from zero.
     sweep_basis: SweepBasis | None = None
+
+    @property
+    def n_nodes(self) -> int:
+        return int(self.nodes_mm.shape[0])
+
+    @cached_property
+    def mesh(self) -> HeadMesh:
+        """The mesh on the host, in the order every array here and every field is indexed by."""
+        arrays = (self.nodes_mm, self.tet_nodes, self.tet_tags, self.surf_tris, self.surf_tags)
+        return HeadMesh(*map(cp.asnumpy, arrays))
 
 
 def context_of(subject: Subject | SolverContext) -> SolverContext:
@@ -124,8 +135,8 @@ def skin_triangle_normals(nodes_mm: cp.ndarray, skin_tris: cp.ndarray) -> cp.nda
 def build_context(mesh: HeadMesh) -> SolverContext:
     """Build the GPU state shared by all placements.
 
-    The mesh is first laid out along a Morton curve, and ``ctx.mesh`` is that reordering: it is
-    what every array here, and every field a solve returns, is indexed by.
+    The mesh is first laid out along a Morton curve, and every array here and every field a solve
+    returns is indexed by that order.
 
     The context's arrays come from the caller's allocator; everything else is a temporary of the
     build's arena.
@@ -156,14 +167,12 @@ def build_context(mesh: HeadMesh) -> SolverContext:
         skin_tris = surf_tris[surf_tags == SKIN_SURFACE_TAG]
         skin_verts = arena.keep(nodes_mm[skin_tris].astype(cp.float32))
         skin_tri_normals = arena.keep(skin_triangle_normals(nodes_mm, skin_tris))
-    # Device arrays throughout, so reading any of the mesh on the host is a caller's decision
-    # rather than a cost of building the context.
     return SolverContext(
-        mesh=HeadMesh(nodes_mm, tet_nodes, tet_tags, surf_tris, surf_tags, validate=False),
         nodes_mm=nodes_mm,
         tet_nodes=tet_nodes,
         tet_tags=tet_tags,
-        n_nodes=n_nodes,
+        surf_tris=surf_tris,
+        surf_tags=surf_tags,
         g=g,
         vols=vols,
         tet_barycenters_mm=barycenters,

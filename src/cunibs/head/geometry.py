@@ -14,6 +14,7 @@ import numpy as np
 
 from cunibs.fem.context import context_of
 from cunibs.fem.placement import compute_coil_transforms, scalp_points
+from cunibs.mesh import select_surface
 from cunibs.metrics import region_tag
 from cunibs.solver import ray_first_hit
 
@@ -45,7 +46,7 @@ def _rays(ctx: SolverContext, points_mm: npt.ArrayLike) -> cp.ndarray:
 
 def _depth_to_tag(ctx: SolverContext, rays: cp.ndarray, tag: int) -> npt.NDArray[np.float64]:
     """How far along each ray surface ``tag`` is, ``NaN`` on a miss."""
-    tris = ctx.nodes_mm[ctx.mesh.surface(tag, host=False)].astype(cp.float32)
+    tris = ctx.nodes_mm[select_surface(ctx.surf_tris, ctx.surf_tags, tag)].astype(cp.float32)
     depth = cp.empty(rays.shape[0], dtype=cp.float32)
     ray_first_hit(rays, tris, depth, _SELF_HIT_MM, cp.cuda.get_current_stream().ptr)
     found = cp.asnumpy(depth).astype(np.float64)

@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import io
 import struct
 
 import numpy as np
 import pytest
 
-from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh, _pack_msh
+from cunibs._msh import write_msh
+from cunibs.mesh import VOLUME_KEY_TO_LABEL, HeadMesh
 
 
 def pack_msh(nodes, tets, tet_tags, tris, tri_tags, extra_blocks=()):
-    """A packed mesh with raw ``(elem_type, count, payload)`` element blocks after its tets."""
-    blob = _pack_msh(nodes, tets, tet_tags, tris, tri_tags)
+    """The file of a mesh with one-based indices, and with raw ``(elem_type, count, payload)``
+    element blocks after its tets."""
+    file = io.BytesIO()
+    write_msh(file, nodes, tets - 1, np.asarray(tet_tags), tris - 1, np.asarray(tri_tags))
+    blob = file.getvalue()
     head, opener, rest = blob.partition(b"$EndNodes\n$Elements\n")
     count, _, body = rest.partition(b"\n")
     extra = b"".join(
@@ -140,7 +145,7 @@ def test_parser_rejects_nonfinite_referenced_nodes(tmp_path):
             np.empty(0, np.int32),
         )
     )
-    with pytest.raises(ValueError, match="1 referenced node has non-finite coordinates"):
+    with pytest.raises(ValueError, match="1 nodes have non-finite coordinates"):
         HeadMesh.load(path)
 
 
@@ -334,10 +339,10 @@ def test_parser_rejects_a_mesh_with_no_tetrahedra(tmp_path):
     assert empty_tet_header in blob
     path = tmp_path / "surfonly.msh"
     path.write_bytes(blob.replace(empty_tet_header, b"", 1))
-    with pytest.raises(ValueError, match="no tetrahedron block"):
+    with pytest.raises(ValueError, match="no tetrahedra"):
         HeadMesh.load(path)
     report = validate_mesh(path)
-    assert not report.ok and "no tetrahedron block" in report.errors[0]
+    assert not report.ok and "no tetrahedra" in report.errors[0]
 
 
 @pytest.mark.parametrize("ids", [[2, 1, 3, 4, 5], [1, 2, 3, 4, 7]], ids=["permuted", "sparse"])
@@ -361,7 +366,7 @@ def test_parser_rejects_out_of_range_node_ids(tmp_path, bad_id):
     path.write_bytes(
         pack_msh(_NODES, tets, _TET_TAGS, np.empty((0, 3), np.int32), np.empty(0, np.int32))
     )
-    with pytest.raises(ValueError, match="node id outside the node table"):
+    with pytest.raises(ValueError, match=r"names? a node outside"):
         HeadMesh.load(path)
 
 
@@ -373,7 +378,7 @@ def test_parser_rejects_out_of_range_surface_node_ids(tmp_path, bad_id):
     tets = np.array([[1, 2, 3, 4]], dtype=np.int32)
     path = tmp_path / "badtriid.msh"
     path.write_bytes(pack_msh(nodes, tets, _TET_TAGS, tris, _TRI_TAGS))
-    with pytest.raises(ValueError, match="node id outside the node table"):
+    with pytest.raises(ValueError, match=r"names? a node outside"):
         HeadMesh.load(path)
 
 
@@ -397,13 +402,16 @@ def test_parsed_arrays_do_not_alias_the_mapping(tmp_path, all_nodes_used):
     np.testing.assert_array_equal(mesh.surf_tags, [1005])
 
 
-def test_parsed_arrays_are_writable(tmp_path):
-    """A view of a read-only mapping would be non-writable; owned copies are not."""
-    path = tmp_path / "writable.msh"
-    path.write_bytes(pack_msh(_NODES, _TETS_1B, _TET_TAGS, _TRIS_1B, _TRI_TAGS))
-    mesh = HeadMesh.load(path)
-    for name in ("nodes_mm", "tet_nodes", "tet_tags", "surf_tris", "surf_tags"):
-        assert getattr(mesh, name).flags.writeable, name
+def test_a_mesh_cannot_be_edited_in_place(tmp_path):
+    """Its checks, its content hash and its derived geometry are all made once."""
+    tags = _TET_TAGS.copy()
+    loaded = HeadMesh.load(_write(tmp_path))
+    built = HeadMesh(_NODES[:4], _TETS_1B - 1, tags, _TRIS_1B - 1, _TRI_TAGS)
+    for mesh in (loaded, built):
+        for name in ("nodes_mm", "tet_nodes", "tet_tags", "surf_tris", "surf_tags"):
+            with pytest.raises(ValueError, match="read-only"):
+                getattr(mesh, name)[0] = 1
+    tags[0] = 3  # the caller's own array stays theirs
 
 
 def _write_mesh(tmp_path, nodes, tets, tags, tris=None, tri_tags=None, name="m.msh"):
@@ -455,8 +463,7 @@ def test_validate_mesh_reports_a_degenerate_tet_without_a_gpu(tmp_path):
     nodes[3] = nodes[2]  # collapse the first tetrahedron onto a face
     report = validate_mesh(_write_mesh(tmp_path, nodes, tets, tags))
     assert not report.ok
-    assert report.n_nonpositive_volume == 1
-    assert "zero or non-finite volume" in report.errors[0]
+    assert "1 tetrahedron has zero or non-finite volume" in report.errors[0]
 
 
 @pytest.mark.gpu
@@ -478,8 +485,7 @@ def test_validate_mesh_volume_verdict_agrees_with_build_context(tmp_path):
     tets[0, [0, 1]] = tets[0, [1, 0]]
     inverted = _write_mesh(tmp_path, nodes, tets, tags, name="inverted.msh")
     report = validate_mesh(inverted)
-    assert report.ok and any("inverted" in w for w in report.warnings)
-    assert report.n_nonpositive_volume == 1
+    assert report.ok and any("1 tetrahedron has inverted" in w for w in report.warnings)
     build_context(HeadMesh.load(inverted))  # must not raise
 
     nodes[3] = nodes[2]
@@ -544,10 +550,12 @@ def test_validate_mesh_returns_a_reason_instead_of_raising(tmp_path):
 @pytest.mark.parametrize(
     ("change", "match"),
     [
-        ({"tet_tags": _TET_TAGS[:0]}, "differ in length"),
-        ({"surf_tags": np.array([1005, 1005], np.int32)}, "differ in length"),
-        ({"tet_nodes": np.array([[0, 1, 2]], np.int32)}, "expected"),
-        ({"nodes_mm": _NODES[:, :2]}, "expected"),
+        ({"tet_tags": _TET_TAGS[:0]}, "1 tetrahedra but 0 tags"),
+        ({"surf_tags": np.array([1005, 1005], np.int32)}, "1 surface triangles but 2 tags"),
+        ({"tet_nodes": np.array([[0, 1, 2]], np.int32)}, r"tet_nodes has shape \(1, 3\)"),
+        ({"nodes_mm": _NODES[:, :2]}, r"expected \(n, 3\)"),
+        ({"tet_tags": np.array([42])}, "absent from"),
+        ({"surf_tags": np.array([[1005]])}, r"expected \(n,\)"),
     ],
 )
 def test_head_mesh_rejects_arrays_that_disagree_in_shape(change, match):
@@ -629,14 +637,14 @@ def _rewrite_h5(path, **changes):
     ("changes", "match"),
     [
         ({"format_version": 99}, "format version 99"),
-        ({"tet_nodes": np.array([[0, 1, 2, 7]], np.int32)}, "outside the node table"),
-        ({"surf_tris": np.array([[0, 1, 9]], np.int32)}, "outside the node table"),
+        ({"tet_nodes": np.array([[0, 1, 2, 7]], np.int32)}, "name a node outside"),
+        ({"surf_tris": np.array([[0, 1, 9]], np.int32)}, "name a node outside"),
         ({"tet_tags": np.array([42], np.uint8)}, "absent from"),
         ({"nodes_mm": np.full((4, 3), np.nan)}, "non-finite"),
-        ({"tet_tags": np.array([2, 2], np.uint8)}, "differ in length"),
-        ({"surf_tags": np.array([1005, 1005], np.uint16)}, "differ in length"),
+        ({"tet_tags": np.array([2, 2], np.uint8)}, "2 tags"),
+        ({"surf_tags": np.array([1005, 1005], np.uint16)}, "2 tags"),
         ({"nodes_mm": np.zeros((4, 2))}, "expected \\(n, 3\\)"),
-        ({"tet_nodes": np.array([[-1, 1, 2, 3]], np.int32)}, "outside the node table"),
+        ({"tet_nodes": np.array([[-1, 1, 2, 3]], np.int32)}, "name a node outside"),
     ],
 )
 def test_h5_load_applies_the_msh_checks(tmp_path, changes, match):
@@ -693,13 +701,12 @@ def test_reference_mesh_round_trips_with_its_caps(tmp_path, reference_mesh_path)
         np.testing.assert_array_equal(from_h5[label], xyz)
 
 
-@pytest.mark.parametrize(("name", "value"), [("tet_tags", 258), ("surf_tags", 66541)])
-def test_save_refuses_a_tag_the_file_cannot_hold(tmp_path, name, value):
-    """Stored narrowed, tag 258 would reload as 2, which is gray matter."""
-    mesh = HeadMesh.load(_write(tmp_path))
-    getattr(mesh, name)[0] = value
-    with pytest.raises(ValueError, match=name):
+def test_save_refuses_a_tag_the_file_cannot_hold(tmp_path):
+    """Stored narrowed, tag 66541 would reload as 1005, which is the scalp."""
+    mesh = HeadMesh(_NODES, _TETS_1B - 1, _TET_TAGS, _TRIS_1B - 1, [66541])
+    with pytest.raises(ValueError, match="surf_tags"):
         mesh.save(tmp_path / "saved.h5")
+    assert not (tmp_path / "saved.h5").exists()
 
 
 @pytest.mark.gpu
@@ -724,11 +731,12 @@ def test_a_mesh_given_in_other_widths_solves_like_the_same_mesh(
         )
 
 
-def test_a_mesh_rejects_indices_that_are_not_integers(cube_mesh):
-    with pytest.raises(ValueError, match="tet_nodes has dtype float64"):
+@pytest.mark.parametrize("shift", [0.5, 2.0**32])
+def test_a_mesh_rejects_indices_an_int32_cannot_hold(cube_mesh, shift):
+    with pytest.raises(ValueError, match="tet_nodes holds a value that int32 cannot"):
         HeadMesh(
             cube_mesh.nodes_mm,
-            cube_mesh.tet_nodes.astype(np.float64),
+            cube_mesh.tet_nodes + shift,
             cube_mesh.tet_tags,
             cube_mesh.surf_tris,
             cube_mesh.surf_tags,

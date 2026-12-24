@@ -30,16 +30,14 @@ TISSUE_CONDUCTIVITY: dict[int, float] = {
 
 
 def conductivity_per_tet(tet_tags: cp.ndarray) -> cp.ndarray:
-    """Map tetrahedron tags to isotropic conductivities (S/m), in fp32."""
-    # NaN entries detect missing tags after the table lookup.
-    max_tag = max(TISSUE_CONDUCTIVITY)
-    lut = np.full(max_tag + 1, np.nan, dtype=np.float32)
-    lut[list(TISSUE_CONDUCTIVITY)] = list(TISSUE_CONDUCTIVITY.values())
-    cond = cp.asarray(lut)[cp.clip(tet_tags, 0, max_tag)]
-    unknown = cp.isnan(cond) | (tet_tags < 0) | (tet_tags > max_tag)
-    if bool(unknown.any()):
-        raise ValueError(f"Tetrahedra with unknown tags: {cp.unique(tet_tags[unknown])}")
-    return cond
+    """The isotropic conductivity (S/m) of each tetrahedron's tissue, in fp32.
+
+    A tag outside :data:`TISSUE_CONDUCTIVITY` never gets here: no :class:`~cunibs.HeadMesh` holds
+    one.
+    """
+    table = np.zeros(max(TISSUE_CONDUCTIVITY) + 1, dtype=np.float32)
+    table[list(TISSUE_CONDUCTIVITY)] = list(TISSUE_CONDUCTIVITY.values())
+    return cp.asarray(table)[tet_tags]
 
 
 def tet_geometry(

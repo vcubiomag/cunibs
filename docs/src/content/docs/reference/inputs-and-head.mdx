@@ -9,11 +9,11 @@ description: File readers, tissue tags, coil data, cap positions, and measuremen
 | --- | --- |
 | `HeadMesh.load(path)` | Read binary Gmsh 2.2 or a cuNIBS HDF5 mesh into a `HeadMesh`. |
 | `validate_mesh(mesh_file)` | Return a `MeshReport` with `ok`, errors, warnings, counts, a bounding box in mm, and element quality statistics. |
-| `HeadMesh(nodes_mm, tet_nodes, tet_tags, surf_tris, surf_tags, *, validate=True)` | Construct a mesh from arrays with zero-based node indices. Coordinates are held as float64 and indices and tags as int32, converted from other widths. |
-| `mesh.surface(tag, *, host=True)` | Return node indices for triangles with a given surface tag. With `host=False`, the result stays on the mesh's storage backend. |
+| `HeadMesh(nodes_mm, tet_nodes, tet_tags, surf_tris, surf_tags)` | Construct a mesh from arrays with zero-based node indices. Coordinates are held as float64 and indices and tags as int32, converted from types whose values those hold. |
+| `mesh.surface(tag)` | Return node indices for triangles with a given surface tag. |
 | `mesh.save(path, *, eeg_positions=None)` | Write `.msh`, `.h5`, or `.hdf5`. To embed cap CSV files, use HDF5 and pass one CSV or the CHARM cap directory. |
 
-The coordinate array `nodes_mm` has shape `(n_nodes, 3)`. Connectivity arrays `tet_nodes` and `surf_tris` have four and three indices per row. Tag arrays `tet_tags` and `surf_tags` have one entry per row. `tet_barycenters_mm` gives the centre of each tetrahedron. `skin_tris` selects the scalp triangles. `n_nodes`, `n_tets`, and `surface_tags` describe mesh contents. `content_hash` identifies the mesh arrays.
+The coordinate array `nodes_mm` has shape `(n_nodes, 3)`. Connectivity arrays `tet_nodes` and `surf_tris` have four and three indices per row. Tag arrays `tet_tags` and `surf_tags` have one entry per row. `tet_barycenters_mm` gives the centre of each tetrahedron. `skin_tris` selects the scalp triangles. `n_nodes` and `n_tets` give its size. `content_hash` identifies the mesh arrays. The arrays are read-only. To change a mesh, change copies and construct a new one.
 
 ### Tissue labels and tags
 
@@ -32,7 +32,7 @@ Use the label strings for tissue selections. `"all"` is supported by volume metr
 | `blood` | 9 | 1009 | 0.600 |
 | `muscle` | 10 | 1010 | 0.160 |
 
-Surface tag 1099 denotes internal air. Volume tags outside the table are rejected by the mesh reader.
+Surface tag 1099 denotes internal air. `HeadMesh` rejects volume tags outside the table.
 
 ## Coils
 

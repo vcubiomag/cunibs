@@ -128,7 +128,6 @@ def test_scalp_to_cortex_at_real_electrode_sites(reference_mesh_path):
     lateral = [cap[k] for k in ("C3", "C4", "F3", "P3")]
 
     with Subject.from_mesh(reference_mesh_path) as subject:
-        assert 1002 in subject.context.mesh.surface_tags
         scd = depth_to_surface_mm(subject.context, np.array(lateral))
         midline = depth_to_surface_mm(subject.context, np.array([cap["Cz"]]))
 
@@ -144,10 +143,8 @@ def test_a_mesh_without_the_surface_says_so(patch_subject):
     """The cropped patch carries only the scalp, and the error has to name what is there."""
     from cunibs.head import depth_to_surface_mm
 
-    ctx = patch_subject.context
-    assert ctx.mesh.surface_tags == (1005,)
-    with pytest.raises(KeyError, match="no surface with tag 1002"):
-        depth_to_surface_mm(ctx, np.array([[0.0, 0.0, 0.0]]))
+    with pytest.raises(KeyError, match=r"no surface with tag 1002 \(has: 1005\)"):
+        depth_to_surface_mm(patch_subject, np.array([[0.0, 0.0, 0.0]]))
 
 
 _CAP = """\

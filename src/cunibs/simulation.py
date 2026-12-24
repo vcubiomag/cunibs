@@ -444,7 +444,8 @@ class Subject:
 
         :func:`~cunibs.fem.build_context` lays the loaded mesh out along a Morton curve, so this
         is a reordering of the file's nodes and tetrahedra rather than the arrays
-        :meth:`HeadMesh.load <cunibs.HeadMesh.load>` returned. Reading it builds the solver context.
+        :meth:`HeadMesh.load <cunibs.HeadMesh.load>` returned. Reading it builds the solver
+        context and copies its mesh to the host.
         """
         return self.context.mesh
 

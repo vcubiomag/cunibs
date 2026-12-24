@@ -13,8 +13,7 @@ def _retagged(mesh, tags):
     return HeadMesh(mesh.nodes_mm, mesh.tet_nodes, tags, mesh.surf_tris, mesh.surf_tags)
 
 
-def test_conductivity_mapping_and_unknown_tag(cp, refined_cube_mesh):
-    """Every tissue tag takes its table conductivity, and a tag outside the table is refused."""
+def test_every_tissue_takes_its_table_conductivity(cp, refined_cube_mesh):
     from cunibs.fem import TISSUE_CONDUCTIVITY, build_context
 
     table = np.array(sorted(TISSUE_CONDUCTIVITY))
@@ -24,11 +23,6 @@ def test_conductivity_mapping_and_unknown_tag(cp, refined_cube_mesh):
     assert set(tags) == set(table)
     cond = -cp.asnumpy(ctx.neg_vc).astype(np.float64) / cp.asnumpy(ctx.vols)
     np.testing.assert_allclose(cond, [TISSUE_CONDUCTIVITY[t] for t in tags], rtol=1e-6)
-
-    tags = refined_cube_mesh.tet_tags.copy()
-    tags[0] = 99
-    with pytest.raises(ValueError, match="unknown tags"):
-        build_context(_retagged(refined_cube_mesh, tags))
 
 
 def test_tet_geometry_reference_tet(cp):
@@ -274,5 +268,5 @@ def test_head_mesh_rejects_a_node_outside_the_mesh(cube_mesh, field, bad):
         "surf_tags": cube_mesh.surf_tags,
     }
     arrays[field][0, 0] = bad
-    with pytest.raises(ValueError, match="outside the"):
+    with pytest.raises(ValueError, match="name a node outside"):
         HeadMesh(*arrays.values())
