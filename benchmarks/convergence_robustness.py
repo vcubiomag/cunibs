@@ -10,9 +10,8 @@ fixed anatomy. Counts are per placement: in a block solve each column stops at i
 The ladder solves C3 only, its pose derived on each rung, which moves the field slightly but not
 the iteration count. A rung that does not fit on the device is listed under ``skipped``.
 
-A ``SolverConvergenceError`` is raised only after a preconditioner rebuild and a restart have
-both missed tolerance. A block that raises is re-solved one placement at a time, so a failure is
-charged to its own placement.
+A block whose solve raises ``SolverConvergenceError`` is solved again one placement at a time, so
+a failure is charged to its own placement.
 """
 
 from __future__ import annotations
