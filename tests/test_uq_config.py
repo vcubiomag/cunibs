@@ -36,6 +36,7 @@ def test_distribution_moments_are_the_closed_forms():
     assert u.mean == pytest.approx(0.5) and u.std == pytest.approx(0.6 / math.sqrt(12))
     b = uq.Beta(0.1, 0.4)
     assert b.mean == pytest.approx(0.25) and b.std == pytest.approx(0.3 / math.sqrt(28))
+    assert u == uq.Beta(0.2, 0.8, 1.0, 1.0)
     skew = uq.Beta(1.0, 2.0, a=2.0, b=6.0)
     assert skew.mean == pytest.approx(1.25)
 
@@ -49,6 +50,7 @@ def test_distribution_moments_are_the_closed_forms():
         (lambda: uq.Beta(0.1, 0.4, a=0.0), "shapes"),
         (lambda: uq.Prior({}), "at least one"),
         (lambda: uq.Prior({"gray_matter": 0.2}), "uq.Beta or uq.Uniform"),
+        (lambda: uq.ConductivityUQConfig(n_samples=2.5), "n_samples"),
         (
             lambda: uq.Prior({2: uq.Uniform(0.1, 0.2), "gray_matter": uq.Uniform(0.1, 0.2)}),
             "twice",
@@ -159,7 +161,7 @@ def test_supplied_draws_are_validated_and_sorted_by_tag():
     np.testing.assert_array_equal(d.sigma, [[0.2, 1.5], [0.3, 1.6]])
     np.testing.assert_allclose(d.center, [0.25, 1.55])
     np.testing.assert_allclose(d.spread, [0.05, 0.05])
-    with pytest.raises(ValueError, match="same number"):
+    with pytest.raises(ValueError, match="all of one length"):
         uq.ConductivityDraws({2: [0.2, 0.3], 3: [1.5]})
     with pytest.raises(ValueError, match="> 0"):
         uq.ConductivityDraws({2: [0.2, -0.3]})

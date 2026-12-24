@@ -22,8 +22,6 @@ from typing import TYPE_CHECKING
 import numpy as np
 import numpy.typing as npt
 
-from cunibs.uq.prior import Beta
-
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -100,36 +98,27 @@ def _jacobi(
     x: npt.NDArray[np.float64], degree: int, alpha: float, beta: float
 ) -> npt.NDArray[np.float64]:
     """``(degree + 1, n)``: the Jacobi polynomials at ``x``, orthonormal to the probability
-    density proportional to ``(1 - x)^alpha (1 + x)^beta`` on [-1, 1]."""
-    p = [np.ones_like(x), 0.5 * ((alpha - beta) + (alpha + beta + 2.0) * x)]
-    for n in range(1, degree):
-        s = 2.0 * n + alpha + beta
-        p.append(
-            (
-                (s + 1.0) * ((s + 2.0) * s * x + alpha**2 - beta**2) * p[n]
-                - 2.0 * (n + alpha) * (n + beta) * (s + 2.0) * p[n - 1]
-            )
-            / (2.0 * (n + 1.0) * (n + alpha + beta + 1.0) * s)
-        )
+    density proportional to ``(1 - x)^alpha (1 + x)^beta`` on [-1, 1].
 
-    def log_norm(n: int) -> float:
-        # gamma(n + alpha + beta + 1) (2n + alpha + beta + 1) at n = 0 is gamma(alpha + beta + 2),
-        # the form that stays finite for a prior with alpha + beta <= -1.
-        tail = (
-            math.lgamma(alpha + beta + 2.0)
-            if n == 0
-            else math.lgamma(n + alpha + beta + 1.0) + math.log(2.0 * n + alpha + beta + 1.0)
-        )
-        return (
-            math.lgamma(n + alpha + 1.0)
-            + math.lgamma(n + beta + 1.0)
-            - math.lgamma(n + 1.0)
-            - tail
-        )
-
-    return np.stack(
-        [p[n] * math.exp(0.5 * (log_norm(0) - log_norm(n))) for n in range(degree + 1)]
-    )
+    Their recurrence is ``x p_n = scale_n+1 p_n+1 + centre_n p_n + scale_n p_n-1`` (Golub and
+    Welsch 1969).
+    """
+    s = alpha + beta
+    p = [np.ones_like(x)]
+    below = np.zeros_like(x)
+    for n in range(degree):
+        m = n + 1
+        # Each closed form is 0/0 at its first order for some priors, and has these limits there.
+        centre = (beta - alpha) / (s + 2.0)
+        ratio = 1.0
+        if n > 0:
+            centre *= s / (2.0 * n + s) * (s + 2.0) / (2.0 * n + s + 2.0)
+            ratio = (m + s) / (2.0 * m + s - 1.0)
+        scale = math.sqrt(4.0 * m * (m + alpha) * (m + beta) * ratio / (2.0 * m + s + 1.0))
+        scale /= 2.0 * m + s
+        p.append(((x - centre) * p[n] - below) / scale)
+        below = scale * p[n]
+    return np.stack(p)
 
 
 def _basis(
@@ -144,9 +133,8 @@ def _basis(
     columns = []
     for j, tag in enumerate(tags):
         dist = prior[tag]
-        a, b = (dist.a, dist.b) if isinstance(dist, Beta) else (1.0, 1.0)
         x = 2.0 * (sigma[:, j] - dist.lo) / (dist.hi - dist.lo) - 1.0
-        columns.append(_jacobi(x, degree, b - 1.0, a - 1.0))
+        columns.append(_jacobi(x, degree, dist.b - 1.0, dist.a - 1.0))
     orders = _orders(len(tags), degree, norm)
     psi = np.ones((sigma.shape[0], len(orders)))
     for j, column in enumerate(columns):

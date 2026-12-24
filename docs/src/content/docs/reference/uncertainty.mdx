@@ -10,7 +10,7 @@ uq.Beta(lo, hi, a=3.0, b=3.0)
 uq.Uniform(lo, hi)
 ```
 
-A conductivity in S/m between `lo` and `hi`, with `0 < lo < hi`. `Beta` follows a beta(`a`, `b`) distribution scaled to that range, and `Uniform` is uniform over it. Both expose `mean`, `std` and `ppf(u)`, the conductivity at quantile `u`.
+A conductivity in S/m between `lo` and `hi`, with `0 < lo < hi`. `Beta` follows a beta(`a`, `b`) distribution scaled to that range. `Uniform` is uniform over it and returns the equivalent `Beta(lo, hi, 1, 1)`. A distribution exposes `mean`, `std` and `ppf(u)`, the conductivities at quantiles `u` given as a CuPy array.
 
 | SimNIBS `COND` | cuNIBS |
 | --- | --- |

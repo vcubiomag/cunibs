@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import cupy as cp
@@ -16,7 +16,7 @@ from cunibs import _files, metrics
 from cunibs._common import DEFAULT_REGION
 from cunibs.placement.pose import CoilPose, Placement, read_placement, write_placement
 from cunibs.uq.config import ConductivityUQConfig
-from cunibs.uq.prior import Beta, Prior, Uniform, _tissue_name
+from cunibs.uq.prior import Beta, Prior, tissue_name
 from cunibs.uq.sobol import fit_sobol
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
 
     from cunibs.fem import Recovery
     from cunibs.mesh import TissueLabel
-    from cunibs.uq.prior import Distribution
 
 type ArrayT = cp.ndarray | np.ndarray
 
@@ -131,7 +130,7 @@ class SobolIndices(Mapping[int, SobolIndex]):
         def share(value: float, interval: tuple[float, float]) -> str:
             return f"{value:.3f} [{interval[0]:.3f}, {interval[1]:.3f}]"
 
-        names = {t: _tissue_name(t) for t in self.tissues}
+        names = {t: tissue_name(t) for t in self.tissues}
         width = max(len(n) for n in (*names.values(), "interactions"))
         lines = [f"Sobol indices of {self.output} (degree {self.degree}, r2 {self.r2:.4f})"]
         lines += [
@@ -467,24 +466,15 @@ class ConductivityUQResult:
             )
 
 
-_FAMILIES: dict[str, type[Distribution]] = {"beta": Beta, "uniform": Uniform}
-
-
 def _write_config(grp: h5py.Group, config: ConductivityUQConfig) -> None:
     _files.write_attrs(grp, {"n_samples": config.n_samples, "seed": config.seed})
-    prior = grp.create_group("prior")
-    for tag, dist in config.prior.items():
-        family = next(name for name, cls in _FAMILIES.items() if isinstance(dist, cls))
-        _files.write_attrs(prior.create_group(str(tag)), {"family": family, **asdict(dist)})
+    grp["prior"] = np.array([(tag, d.lo, d.hi, d.a, d.b) for tag, d in config.prior.items()])
+    grp["prior"].attrs["columns"] = ["tag", "lo", "hi", "a", "b"]
 
 
 def _read_config(grp: h5py.Group) -> ConductivityUQConfig:
-    tissues: dict[int, Distribution] = {}
-    for tag, g in grp["prior"].items():
-        parameters = {name: float(value) for name, value in g.attrs.items() if name != "family"}
-        tissues[int(tag)] = _FAMILIES[str(g.attrs["family"])](**parameters)
     return ConductivityUQConfig(
-        Prior(tissues),
+        Prior({int(tag): Beta(*shape) for tag, *shape in grp["prior"][...].tolist()}),
         n_samples=int(grp.attrs["n_samples"]),
         seed=int(grp.attrs["seed"]),
     )

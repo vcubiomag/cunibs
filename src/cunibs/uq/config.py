@@ -18,13 +18,7 @@ if TYPE_CHECKING:
     from cunibs.uq.prior import TissueMapping
 
 
-def _check_count(name: str, value: int, minimum: int) -> int:
-    if isinstance(value, bool) or int(value) != value or value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}.")
-    return int(value)
-
-
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class ConductivityUQConfig:
     """How a conductivity Monte Carlo draws its conductivities.
 
@@ -36,21 +30,17 @@ class ConductivityUQConfig:
     whichever other tissues vary.
     """
 
-    prior: Prior
-    n_samples: int
-    seed: int
+    prior: Prior = SATURNINO_2019
+    n_samples: int = 500
+    seed: int = 0
 
-    def __init__(
-        self,
-        prior: Prior = SATURNINO_2019,
-        n_samples: int = 500,
-        seed: int = 0,
-    ) -> None:
-        if not isinstance(prior, Prior):
-            raise TypeError(f"prior must be a uq.Prior, got {type(prior).__name__}.")
-        object.__setattr__(self, "prior", prior)
-        object.__setattr__(self, "n_samples", _check_count("n_samples", n_samples, 1))
-        object.__setattr__(self, "seed", _check_count("seed", seed, 0))
+    def __post_init__(self) -> None:
+        if not isinstance(self.prior, Prior):
+            raise TypeError(f"prior must be a uq.Prior, got {type(self.prior).__name__}.")
+        for name, least in (("n_samples", 1), ("seed", 0)):
+            value = getattr(self, name)
+            if not isinstance(value, int | np.integer) or value < least:
+                raise ValueError(f"{name} must be an integer >= {least}, got {value!r}.")
 
     def draw(self, mesh_tags: Iterable[int]) -> ConductivityDraws:
         """The conductivities this configuration solves on a mesh holding ``mesh_tags``.
@@ -72,23 +62,19 @@ class ConductivityUQConfig:
                 f"their elements (it holds {sorted(present)}).",
                 stacklevel=2,
             )
+
         # Each column comes from its own tissue's stream, so a tissue's draws do not depend on
         # which other tissues vary. The trailing zero keeps the streams earlier versions drew.
-        u = np.stack(
-            [np.random.default_rng([self.seed, tag, 0]).random(self.n_samples) for tag in tags],
-            axis=1,
-        )
-        u_dev = cp.asarray(u)
-        sigma = cp.empty_like(u_dev)
-        for j, tag in enumerate(tags):
-            sigma[:, j] = self.prior[tag].ppf(u_dev[:, j])
-        return ConductivityDraws._make(tags, cp.asnumpy(sigma), self)
+        def column(tag: int) -> npt.NDArray[np.float64]:
+            u = np.random.default_rng([self.seed, tag, 0]).random(self.n_samples)
+            return cp.asnumpy(self.prior[tag].ppf(cp.asarray(u)))
+
+        return ConductivityDraws({tag: column(tag) for tag in tags}, self)
 
     def __str__(self) -> str:
         return f"{self.n_samples} independent draws, seed {self.seed}: {self.prior}"
 
 
-@dataclass(frozen=True, eq=False, init=False)
 class ConductivityDraws:
     """The conductivity vectors a Monte Carlo solves, one row per draw.
 
@@ -97,61 +83,35 @@ class ConductivityDraws:
     not named keep their nominal conductivity. :meth:`ConductivityUQConfig.draw` builds one from a
     prior.
 
-    ``sigma`` is ``(n_samples, len(tags))`` in S/m, columns in ``tags`` order. ``config`` is the
-    configuration that drew them, or ``None`` for draws you supplied.
+    ``sigma`` is ``(n_samples, len(tags))`` in S/m, read-only, columns in ``tags`` order.
+    ``config`` is the configuration that drew them, or ``None`` for draws you supplied.
     """
 
-    tags: tuple[int, ...]
-    sigma: npt.NDArray[np.float64]
-    config: ConductivityUQConfig | None
-
-    def __init__(self, draws: TissueMapping[npt.ArrayLike]) -> None:
+    def __init__(
+        self,
+        draws: TissueMapping[npt.ArrayLike],
+        config: ConductivityUQConfig | None = None,
+    ) -> None:
         columns: dict[int, npt.NDArray[np.float64]] = {}
         for key, values in draws.items():
             tag = as_tissue_tag(key, "ConductivityDraws")
             if tag in columns:
                 raise ValueError(f"ConductivityDraws names tissue {tag} twice.")
-            col = np.asarray(values, dtype=np.float64)
-            if col.ndim != 1 or col.size == 0:
-                raise ValueError(
-                    f"ConductivityDraws[{key!r}] must be a non-empty 1-D array, got shape "
-                    f"{col.shape}."
-                )
-            if not (np.isfinite(col).all() and (col > 0.0).all()):
-                raise ValueError(f"ConductivityDraws[{key!r}] must be finite and > 0 S/m.")
-            columns[tag] = col
-        if not columns:
-            raise ValueError("ConductivityDraws must name at least one tissue.")
-        lengths = {c.size for c in columns.values()}
-        if len(lengths) != 1:
+            columns[tag] = np.asarray(values, dtype=np.float64)
+        if len({c.shape for c in columns.values()}) != 1 or any(
+            c.ndim != 1 or c.size == 0 for c in columns.values()
+        ):
+            shapes = {tag: c.shape for tag, c in columns.items()}
             raise ValueError(
-                f"Every tissue needs the same number of draws, got {sorted(lengths)}."
+                "ConductivityDraws takes one non-empty 1-D array per tissue, all of one length, "
+                f"got shapes {shapes}."
             )
-        tags = tuple(sorted(columns))
-        self._set(tags, np.stack([columns[t] for t in tags], axis=1), None)
-
-    @classmethod
-    def _make(
-        cls,
-        tags: tuple[int, ...],
-        sigma: npt.NDArray[np.float64],
-        config: ConductivityUQConfig | None,
-    ) -> ConductivityDraws:
-        out = cls.__new__(cls)
-        out._set(tags, sigma, config)
-        return out
-
-    def _set(
-        self,
-        tags: tuple[int, ...],
-        sigma: npt.NDArray[np.float64],
-        config: ConductivityUQConfig | None,
-    ) -> None:
-        sigma = np.ascontiguousarray(sigma, dtype=np.float64)
-        sigma.setflags(write=False)
-        object.__setattr__(self, "tags", tags)
-        object.__setattr__(self, "sigma", sigma)
-        object.__setattr__(self, "config", config)
+        self.config = config
+        self.tags = tuple(sorted(columns))
+        self.sigma = np.stack([columns[t] for t in self.tags], axis=1)
+        if not (np.isfinite(self.sigma) & (self.sigma > 0.0)).all():
+            raise ValueError("ConductivityDraws must be finite and > 0 S/m.")
+        self.sigma.flags.writeable = False
 
     @property
     def n_samples(self) -> int:
@@ -195,6 +155,4 @@ class ConductivityDraws:
             f"mesh holds none of their elements (it holds {sorted(present)}).",
             stacklevel=2,
         )
-        return ConductivityDraws._make(
-            tuple(self.tags[j] for j in keep), self.sigma[:, keep], self.config
-        )
+        return ConductivityDraws({self.tags[j]: self.sigma[:, j] for j in keep})

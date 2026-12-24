@@ -19,48 +19,7 @@ if TYPE_CHECKING:
     from cunibs.mesh import TissueLabel
 
 
-def _check_range(name: str, lo: float, hi: float) -> tuple[float, float]:
-    lo, hi = float(lo), float(hi)
-    if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo < hi):
-        raise ValueError(
-            f"{name} needs finite bounds with 0 < lo < hi, got lo={lo!r}, hi={hi!r}."
-        )
-    return lo, hi
-
-
-def _bounds(lo: float, hi: float) -> str:
-    return f"{lo:g} to {hi:g} S/m"
-
-
-@dataclass(frozen=True, init=False)
-class Uniform:
-    """A conductivity drawn uniformly between ``lo`` and ``hi`` S/m."""
-
-    lo: float
-    hi: float
-
-    def __init__(self, lo: float, hi: float) -> None:
-        lo, hi = _check_range("Uniform", lo, hi)
-        object.__setattr__(self, "lo", lo)
-        object.__setattr__(self, "hi", hi)
-
-    @property
-    def mean(self) -> float:
-        return 0.5 * (self.lo + self.hi)
-
-    @property
-    def std(self) -> float:
-        return (self.hi - self.lo) / math.sqrt(12.0)
-
-    def ppf(self, u: cp.ndarray) -> cp.ndarray:
-        """The conductivities at quantiles ``u`` in [0, 1)."""
-        return self.lo + (self.hi - self.lo) * u
-
-    def __str__(self) -> str:
-        return f"uniform on {_bounds(self.lo, self.hi)}"
-
-
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class Beta:
     """A conductivity drawn from a beta(``a``, ``b``) distribution scaled to ``lo``-``hi`` S/m.
 
@@ -72,15 +31,11 @@ class Beta:
     a: float = 3.0
     b: float = 3.0
 
-    def __init__(self, lo: float, hi: float, a: float = 3.0, b: float = 3.0) -> None:
-        lo, hi = _check_range("Beta", lo, hi)
-        a, b = float(a), float(b)
-        if not (math.isfinite(a) and math.isfinite(b) and a > 0.0 and b > 0.0):
-            raise ValueError(f"Beta needs finite shapes a, b > 0, got a={a!r}, b={b!r}.")
-        object.__setattr__(self, "lo", lo)
-        object.__setattr__(self, "hi", hi)
-        object.__setattr__(self, "a", a)
-        object.__setattr__(self, "b", b)
+    def __post_init__(self) -> None:
+        if not 0.0 < self.lo < self.hi < math.inf:
+            raise ValueError(f"{self!r} needs finite bounds with 0 < lo < hi.")
+        if not (0.0 < self.a < math.inf and 0.0 < self.b < math.inf):
+            raise ValueError(f"{self!r} needs finite shapes a, b > 0.")
 
     @property
     def mean(self) -> float:
@@ -96,10 +51,14 @@ class Beta:
         return self.lo + (self.hi - self.lo) * cps.betaincinv(self.a, self.b, u)
 
     def __str__(self) -> str:
-        return f"beta({self.a:g}, {self.b:g}) on {_bounds(self.lo, self.hi)}"
+        family = "uniform" if self.a == self.b == 1.0 else f"beta({self.a:g}, {self.b:g})"
+        return f"{family} on {self.lo:g} to {self.hi:g} S/m"
 
 
-type Distribution = Beta | Uniform
+def Uniform(lo: float, hi: float) -> Beta:
+    """A conductivity drawn uniformly between ``lo`` and ``hi`` S/m, which is a beta(1, 1)."""
+    return Beta(lo, hi, 1.0, 1.0)
+
 
 # Keyed by volume tag, by tissue label, or by a mix of both.
 type TissueMapping[V] = (
@@ -118,13 +77,13 @@ def as_tissue_tag(key: int | TissueLabel, what: str) -> int:
     return tag
 
 
-def _tissue_name(tag: int) -> str:
+def tissue_name(tag: int) -> str:
     label = VOLUME_KEY_TO_LABEL[tag]
     return "CSF" if label == "csf" else label.replace("_", " ")
 
 
-class Prior(Mapping[int, Distribution]):
-    """An independent conductivity distribution for each tissue that varies.
+class Prior(Mapping[int, Beta]):
+    """An independent :class:`Beta` or :func:`Uniform` conductivity for each tissue that varies.
 
     Tissues are named by volume tag or by label (``"gray_matter"``) and stored as tags. The
     tissues a prior names vary, and every other tissue keeps its nominal conductivity.
@@ -132,13 +91,13 @@ class Prior(Mapping[int, Distribution]):
 
     __slots__ = ("_items",)
 
-    def __init__(self, tissues: TissueMapping[Distribution]) -> None:
-        items: dict[int, Distribution] = {}
+    def __init__(self, tissues: TissueMapping[Beta]) -> None:
+        items: dict[int, Beta] = {}
         for key, dist in tissues.items():
             tag = as_tissue_tag(key, "Prior")
             if tag in items:
                 raise ValueError(f"Prior names tissue {tag} twice.")
-            if not isinstance(dist, Beta | Uniform):
+            if not isinstance(dist, Beta):
                 raise TypeError(
                     f"Prior[{key!r}] must be a uq.Beta or uq.Uniform, got {type(dist).__name__}."
                 )
@@ -147,7 +106,7 @@ class Prior(Mapping[int, Distribution]):
             raise ValueError("A prior must name at least one tissue.")
         self._items = dict(sorted(items.items()))
 
-    def __getitem__(self, tag: int) -> Distribution:
+    def __getitem__(self, tag: int) -> Beta:
         return self._items[tag]
 
     def __iter__(self) -> Iterator[int]:
@@ -162,7 +121,7 @@ class Prior(Mapping[int, Distribution]):
     def __hash__(self) -> int:
         return hash(tuple(self._items.items()))
 
-    def replace(self, **tissues: Distribution) -> Prior:
+    def replace(self, **tissues: Beta) -> Prior:
         """This prior with the named tissues set or added, by label."""
         return Prior(
             {
@@ -183,7 +142,7 @@ class Prior(Mapping[int, Distribution]):
         return Prior({t: self._items[t] for t in tags})
 
     def __str__(self) -> str:
-        return "; ".join(f"{_tissue_name(t)} {d}" for t, d in self._items.items())
+        return "; ".join(f"{tissue_name(t)} {d}" for t, d in self._items.items())
 
     def __repr__(self) -> str:
         body = ", ".join(f"{VOLUME_KEY_TO_LABEL[t]!r}: {d!r}" for t, d in self._items.items())
