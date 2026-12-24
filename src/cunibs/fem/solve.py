@@ -8,7 +8,7 @@ import cupy as cp
 import numpy as np
 import numpy.typing as npt
 
-from cunibs.fem.placement import coil_dadt_block, compute_coil_transform
+from cunibs.fem.placement import coil_dadt_block
 from cunibs.fem.potential import MAX_BLOCK, solve_potential
 from cunibs.fem.recovery import evaluate_field
 from cunibs.solver import rhs_operator_apply
@@ -45,36 +45,6 @@ class PlacementResult(TypedDict):
     iterations: int
     relative_residual: float
     E_slots: NotRequired[cp.ndarray]
-
-
-def solve_placement(
-    ctx: SolverContext,
-    dip_pos_m: npt.ArrayLike,
-    dip_moment: npt.ArrayLike,
-    center_mm: npt.ArrayLike,
-    handle_mm: npt.ArrayLike,
-    distance_mm: float,
-    didt: float,
-    *,
-    recovery: RecoveryOperator | None = None,
-    vectors: bool = True,
-    potential: bool = True,
-) -> PlacementResult:
-    """Solve one placement and return device arrays plus the host transform.
-
-    The width-1 case of :func:`solve_placements_block`, which has the parameters it shares.
-    """
-    (result,) = solve_placements_block(
-        ctx,
-        dip_pos_m,
-        dip_moment,
-        compute_coil_transform(ctx, center_mm, handle_mm, distance_mm)[None],
-        didt,
-        recovery=recovery,
-        vectors=vectors,
-        potential=potential,
-    )
-    return result
 
 
 def solve_placements_block(

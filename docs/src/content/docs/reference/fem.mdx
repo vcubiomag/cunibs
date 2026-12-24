@@ -10,19 +10,18 @@ Use `cunibs.fem` when you need direct CuPy arrays or control over the finite-ele
 | API | Purpose |
 | --- | --- |
 | `build_context(mesh)` | Build a `SolverContext` with reordered mesh arrays, scalp geometry, the finite-element operators, and the GPU solver. |
-| `solve_placement(ctx, dip_pos_m, dip_moment, center_mm, handle_mm, distance_mm, didt, ...)` | Solve one placement. Returns a `PlacementResult` with device arrays and a host coil transform. |
-| `solve_placements_block(ctx, dip_pos_m, dip_moment, transforms, didt, ...)` | Solve up to `MAX_BLOCK` placements given as `(k, 4, 4)` coil-to-head transforms in mm. Returns a list in that order. |
+| `solve_placements_block(ctx, dip_pos_m, dip_moment, transforms, didt, ...)` | Solve up to `MAX_BLOCK` placements given as `(k, 4, 4)` coil-to-head transforms in mm. Returns a list in that order, each a `PlacementResult` with device arrays and the host coil transform. |
 | `solve_potential(solver, b, x0=None, *, tolerance=None, max_iters=None)` | Solve up to `MAX_BLOCK` right-hand sides, `(n_nodes, k)`, from the initial guess `x0`. Returns the potentials in the same shape and one `ColumnTelemetry` per column. The potential is defined up to a constant. |
 | `ensure_sweep_basis(ctx, coil, size=128)` | Build or return the context's basis for estimating initial guesses on later forward solves. |
 
-The placement solvers return the raw field unless you provide a prebuilt recovery operator. They compute field magnitude and, by default, also return field vectors and potential. They accept `vectors=False` or `potential=False` to omit those arrays. With a recovery operator, each result also holds `E_slots`, the field where the recovery fitted it.
+`solve_placements_block` returns the raw field unless you provide a prebuilt recovery operator. It computes field magnitude and, by default, also returns field vectors and potential. It accepts `vectors=False` or `potential=False` to omit those arrays. With a recovery operator, each result also holds `E_slots`, the field where the recovery fitted it.
 
 `ColumnTelemetry` describes the iteration count and relative residual for an individual right-hand side. If a solve misses tolerance within its iteration budget, the solver raises `SolverConvergenceError`.
 
 ## Coil transforms and source field
 
-- `compute_coil_transform(ctx, center_mm, handle_mm, distance_mm)` returns one coil-to-head affine and `compute_coil_transforms(ctx, centers_mm, handles_mm, distances_mm)` one per placement, `(P, 4, 4)`, as NumPy arrays with translations in mm. For the batched version, send paired arrays of shape `(P, 3)` and one offset or one per placement. With `handles_mm=None`, the in-plane axes use a deterministic default. These are rigid frames along the scalp normal with the coil origin offset from the scalp, as `cunibs.placement.scalp_normal_poses` builds, with no casing check.
-- `coil_dadt_at_nodes` and `coil_dadt_block` evaluate the rate of change of the coil vector potential at mesh nodes, in V/m. The dipole positions are in metres and the affine translations are in mm.
+- `compute_coil_transforms(ctx, centers_mm, handles_mm, distances_mm)` returns one coil-to-head affine per placement, `(P, 4, 4)`, as a NumPy array with translations in mm. Send paired arrays of shape `(P, 3)`, or one point each, and one offset or one per placement. With `handles_mm=None`, the in-plane axes use a deterministic default. These are rigid frames along the scalp normal with the coil origin offset from the scalp, as `cunibs.placement.scalp_normal_poses` builds, with no casing check.
+- `coil_dadt_block` evaluates the rate of change of the coil vector potential at mesh nodes, in V/m, as `(n_nodes, k, 3)` for `k` transforms. The dipole positions are in metres and the affine translations are in mm.
 
 ## Recovery operators
 

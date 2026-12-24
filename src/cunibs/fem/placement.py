@@ -68,10 +68,10 @@ def compute_coil_transforms(
 ) -> npt.NDArray[np.float64]:
     """Compute batched 4x4 coil-to-head affines in millimetres, ``(P, 4, 4)``.
 
-    ``centers_mm`` and ``handles_mm`` are ``(P, 3)`` points; ``distances_mm`` is ``(P,)`` or one
-    value for all. The columns of an affine are ``[x | y | z | c]``. ``y`` follows the handle,
-    ``z`` points inward along the scalp normal, ``x = y × z``, and ``c`` is offset from the scalp
-    by the distance.
+    ``centers_mm`` and ``handles_mm`` are ``(P, 3)`` points, or one each; ``distances_mm`` is
+    ``(P,)`` or one value for all. The columns of an affine are ``[x | y | z | c]``. ``y`` follows
+    the handle, ``z`` points inward along the scalp normal, ``x = y × z``, and ``c`` is offset
+    from the scalp by the distance.
 
     ``handles_mm`` may be ``None`` for callers that only want the scalp point and normal; the
     in-plane axes are then arbitrary but orthonormal and deterministic. A handle that leaves
@@ -116,16 +116,6 @@ def compute_coil_transforms(
     return transforms
 
 
-def compute_coil_transform(
-    ctx: SolverContext,
-    center_mm: npt.ArrayLike,
-    handle_mm: npt.ArrayLike,
-    distance_mm: float,
-) -> npt.NDArray[np.float64]:
-    """One placement of :func:`compute_coil_transforms`, ``(4, 4)``."""
-    return compute_coil_transforms(ctx, center_mm, handle_mm, distance_mm)[0]
-
-
 def coil_dadt_block(
     dip_pos_m: npt.ArrayLike,
     dip_moment: npt.ArrayLike,
@@ -139,9 +129,9 @@ def coil_dadt_block(
         A(r) = (μ0/4π) Σ_j m_j × (r - s_j) / |r - s_j|³
         dA/dt = didt · A(r)
 
-    ``transforms`` is ``(k, 4, 4)``: the full affine applies to positions and only its rotation
-    to moments. The kernel places the dipoles itself, in float64, and sums them in float32 about
-    each placement's coil origin.
+    ``transforms`` is ``(k, 4, 4)``, or one ``(4, 4)``: the full affine applies to positions and
+    only its rotation to moments. The kernel places the dipoles itself, in float64, and sums them
+    in float32 about each placement's coil origin.
 
     Returns ``(n_nodes, k, 3)`` float32, interleaved so that a node's values sit together for the
     RHS gather.
@@ -161,20 +151,3 @@ def coil_dadt_block(
         cp.cuda.get_current_stream().ptr,
     )
     return out
-
-
-def coil_dadt_at_nodes(
-    dip_pos_m: npt.ArrayLike,
-    dip_moment: npt.ArrayLike,
-    transform: npt.NDArray[np.float64] | cp.ndarray,
-    didt: float,
-    target_nodes_mm: cp.ndarray,
-) -> cp.ndarray:
-    """dA/dt at each target node for one placement, ``(n_nodes, 3)``: :func:`coil_dadt_block` at
-    ``k = 1``."""
-    if transform.ndim == 3 and transform.shape[0] != 1:
-        raise ValueError(
-            f"coil_dadt_at_nodes takes one transform, got {transform.shape[0]}. "
-            "Use coil_dadt_block for several."
-        )
-    return coil_dadt_block(dip_pos_m, dip_moment, transform, didt, target_nodes_mm)[:, 0, :]

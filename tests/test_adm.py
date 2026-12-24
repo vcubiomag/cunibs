@@ -35,14 +35,13 @@ def _forward(cube_mesh, coil):
     peaks and ``E`` there."""
     import cupy as cp
 
-    from cunibs.fem import build_context, solve_placement
-    from cunibs.fem.placement import compute_coil_transform
+    from cunibs.fem import build_context, compute_coil_transforms, solve_placements_block
 
     ctx = build_context(cube_mesh)
-    res = solve_placement(ctx, coil.positions_m, coil.moments, CENTER, HANDLE, DIST, DIDT)
+    frames = compute_coil_transforms(ctx, CENTER, HANDLE, DIST)
+    (res,) = solve_placements_block(ctx, coil.positions_m, coil.moments, frames, DIDT)
     elem = int(cp.argmax(res["magnE"]))
-    frame = compute_coil_transform(ctx, CENTER, HANDLE, DIST)
-    return ctx, frame, elem, cp.asnumpy(res["E"][elem]).astype(np.float64)
+    return ctx, frames[0], elem, cp.asnumpy(res["E"][elem]).astype(np.float64)
 
 
 def test_reciprocity_matches_forward_directional(cp, cube_mesh, coil):
@@ -75,29 +74,19 @@ def test_optimize_consistent_with_forward(cp, cube_mesh, coil):
     """The optimizer's reported optimum matches a forward solve at that placement."""
     from cunibs import adm
     from cunibs.adm.target import Target
-    from cunibs.fem import build_context, solve_placement
-    from cunibs.fem.placement import compute_coil_transform
+    from cunibs.fem import solve_placements_block
 
-    ctx = build_context(cube_mesh)
-    res0 = solve_placement(ctx, coil.positions_m, coil.moments, CENTER, HANDLE, DIST, DIDT)
-    tgt_elm = int(cp.argmax(res0["magnE"]))
+    ctx, frame, tgt_elm, _ = _forward(cube_mesh, coil)
     tgt_pt = cp.asnumpy(ctx.tet_barycenters_mm[tgt_elm])
-
-    tf = compute_coil_transform(ctx, CENTER, HANDLE, DIST)
-    x0, y0 = cp.asnumpy(tf[:3, 0]), cp.asnumpy(tf[:3, 1])
+    x0, y0 = frame[:3, 0], frame[:3, 1]
     centers = np.array(
         [CENTER + dx * x0 + dy * y0 for dx in (-10, 0, 10) for dy in (-10, 0, 10)]
     )
 
     result = adm.optimize(ctx, coil, Target(tgt_pt, region="gray_matter"), centers)
-    fwd = solve_placement(
-        ctx,
-        coil.positions_m,
-        coil.moments,
-        result.best_center_mm,
-        result.best_handle_mm,
-        DIST,
-        DIDT,
+    pose = _pose(ctx, result.best_center_mm, result.best_handle_mm)
+    (fwd,) = solve_placements_block(
+        ctx, coil.positions_m, coil.moments, pose.matrix[None], DIDT
     )
     fwd_mag = float(cp.linalg.norm(fwd["E"][tgt_elm]))
     assert result.best_objective == pytest.approx(fwd_mag, rel=5e-3, abs=5e-3)
@@ -382,7 +371,7 @@ def patch_reciprocity(patch_subject, patch_target):
 
 @pytest.mark.realmesh
 def test_reciprocity_matches_forward_on_patch(
-    cp, patch_subject, patch_target, d70_coil, patch_placement, patch_top_mm
+    cp, patch_subject, patch_target, d70_coil, patch_placement
 ):
     """The adjoint functional against E from a forward solve, on multi-tissue geometry.
 
@@ -391,15 +380,13 @@ def test_reciprocity_matches_forward_on_patch(
     default tolerance, so that what is compared is the weights and not where the solver stopped.
     """
     from cunibs.adm import Target, build_reciprocity, evaluate
-    from cunibs.fem import solve_placement
+    from cunibs.fem import solve_placements_block
 
-    res = solve_placement(
+    (res,) = solve_placements_block(
         patch_subject.context,
         d70_coil.positions_m,
         d70_coil.moments,
-        patch_top_mm,
-        patch_top_mm + np.array([0.0, 50.0, 0.0]),
-        DIST,
+        patch_placement.matrix[None],
         DIDT,
     )
     recip = build_reciprocity(patch_subject, Target(patch_target), tolerance=1e-7)
@@ -449,13 +436,11 @@ def test_optimize_matches_brute_force_on_patch(
 ):
     """The closed-form rotation optimum against a 360-angle brute-force sweep on real scalp."""
     from cunibs.adm import evaluate, optimize_placement
-    from cunibs.fem.placement import compute_coil_transform
 
     ctx = patch_subject.context
     result = optimize_placement(patch_reciprocity, d70_coil, patch_top_mm[None], n_samples=17)
 
-    tf = compute_coil_transform(ctx, patch_top_mm, patch_top_mm + [0.0, 50.0, 0.0], 4.0)
-    x0, y0 = tf[:3, 0], tf[:3, 1]
+    x0, y0 = _pose(ctx, patch_top_mm, patch_top_mm + [0.0, 50.0, 0.0]).rotation.T[:2]
     proj = result.best_center_mm
     angles = np.linspace(0, 2 * np.pi, 360, endpoint=False)
     sweep = [_pose(ctx, proj, proj + 50 * (np.cos(a) * y0 + np.sin(a) * x0)) for a in angles]

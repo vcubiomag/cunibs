@@ -174,19 +174,14 @@ def test_a_tissue_that_barely_conducts_costs_no_iterations(cp, patch_subject):
     assert iterations[1] <= iterations[0] + 3, iterations
 
 
-def test_solve_placement_is_linear_in_didt(cp, cube_subject, synthetic_coil):
-    from cunibs.fem import solve_placement
+def test_a_solve_is_linear_in_didt(cp, cube_subject, synthetic_coil):
+    from cunibs.fem import compute_coil_transforms, solve_placements_block
 
     ctx = cube_subject.context
-    args = (
-        synthetic_coil.positions_m,
-        synthetic_coil.moments,
-        [50, 50, 100],
-        [50, 100, 100],
-        4.0,
-    )
-    one = solve_placement(ctx, *args, 1e6)
-    two = solve_placement(ctx, *args, 2e6)
+    frames = compute_coil_transforms(ctx, [50, 50, 100], [50, 100, 100], 4.0)
+    dipoles = synthetic_coil.positions_m, synthetic_coil.moments
+    (one,) = solve_placements_block(ctx, *dipoles, frames, 1e6)
+    (two,) = solve_placements_block(ctx, *dipoles, frames, 2e6)
     np.testing.assert_allclose(
         cp.asnumpy(two["E"]), 2.0 * cp.asnumpy(one["E"]), rtol=1e-5, atol=0
     )
@@ -211,16 +206,17 @@ def test_build_node2corner_on_patch(cp, patch_mesh):
 
 
 def test_reconstruct_matches_numpy_reference(cp, cube_subject):
-    from cunibs.fem import coil_dadt_at_nodes, solve_placement
+    from cunibs.fem import coil_dadt_block, compute_coil_transforms, solve_placements_block
 
     ctx = cube_subject.context
     coil_pos = np.array([[-0.02, 0, 0], [0.02, 0, 0]])
     coil_mom = np.array([[0, 0, 1.0], [0, 0, -1.0]])
-    out = solve_placement(ctx, coil_pos, coil_mom, [50, 50, 100], [50, 100, 100], 4.0, 1e6)
+    frames = compute_coil_transforms(ctx, [50, 50, 100], [50, 100, 100], 4.0)
+    (out,) = solve_placements_block(ctx, coil_pos, coil_mom, frames, 1e6)
     v = cp.asnumpy(out["v"])
     g = cp.asnumpy(ctx.g).astype(np.float64)
     tet_nodes = cp.asnumpy(ctx.tet_nodes)
-    dadt_nodes = coil_dadt_at_nodes(coil_pos, coil_mom, out["transform"], 1e6, ctx.nodes_mm)
+    dadt_nodes = coil_dadt_block(coil_pos, coil_mom, frames, 1e6, ctx.nodes_mm)[:, 0]
     dadt = cp.asnumpy(dadt_nodes).astype(np.float64)[tet_nodes].mean(axis=1)
     grad_v = np.einsum("ei,eik->ek", v[tet_nodes], g)
     e_ref = -grad_v - dadt

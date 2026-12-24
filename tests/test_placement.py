@@ -14,7 +14,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from cunibs.fem.placement import compute_coil_transform, compute_coil_transforms
+from cunibs.fem.placement import compute_coil_transforms
 
 pytestmark = pytest.mark.gpu
 
@@ -89,7 +89,7 @@ def test_transform_columns_follow_the_documented_convention(
     aligned.
     """
     center, handle, dist = np.array([50.0, 50.0, 120.0]), np.array([50.0, 150.0, 100.0]), 4.0
-    tf = compute_coil_transform(cube_subject.context, center, handle, dist)
+    tf = compute_coil_transforms(cube_subject.context, center, handle, dist)[0]
 
     proj, tri = project_to_skin(cube_mesh, center)
     normal = cube_skin_normals[tri]
@@ -146,14 +146,14 @@ def test_transform_rejects_a_handle_along_the_normal(
     normal = cube_skin_normals[tri]
 
     with pytest.raises(ValueError, match="Degenerate coil placement"):
-        compute_coil_transform(ctx, center, proj + 10.0 * normal, 4.0)
+        compute_coil_transforms(ctx, center, proj + 10.0 * normal, 4.0)
 
 
 def test_transform_rejects_a_handle_on_the_projected_centre(cube_subject, cube_mesh):
     center = np.array([50.0, 50.0, 120.0])
     proj, _ = project_to_skin(cube_mesh, center)
     with pytest.raises(ValueError, match="Degenerate coil placement"):
-        compute_coil_transform(cube_subject.context, center, proj, 4.0)
+        compute_coil_transforms(cube_subject.context, center, proj, 4.0)
 
 
 def test_transform_batch_names_the_degenerate_placement(
@@ -186,10 +186,10 @@ def test_near_degenerate_handle_is_rejected_before_it_becomes_noise(
     tangent /= np.linalg.norm(tangent)
 
     with pytest.raises(ValueError, match="Degenerate coil placement"):
-        compute_coil_transform(ctx, center, proj + 10.0 * (normal + 1e-5 * tangent), 4.0)
+        compute_coil_transforms(ctx, center, proj + 10.0 * (normal + 1e-5 * tangent), 4.0)
 
     # One well clear of the threshold still resolves, and follows the tangent it was given.
-    tf = compute_coil_transform(ctx, center, proj + 10.0 * (normal + 1e-2 * tangent), 4.0)
+    tf = compute_coil_transforms(ctx, center, proj + 10.0 * (normal + 1e-2 * tangent), 4.0)[0]
     np.testing.assert_allclose(tf[:3, 1], tangent, atol=1e-3)
 
 
@@ -204,7 +204,7 @@ def test_transform_without_a_handle_is_orthonormal(cube_subject):
         np.testing.assert_allclose(r @ r.T, np.eye(3), atol=1e-12)
         assert np.linalg.det(r) == pytest.approx(1.0, abs=1e-12)
         # The translation and inward normal must match the handled path exactly.
-        withhandle = compute_coil_transform(ctx, centers[i], centers[i] + [0, 50, 0], 4.0)
+        withhandle = compute_coil_transforms(ctx, centers[i], centers[i] + [0, 50, 0], 4.0)[0]
         np.testing.assert_allclose(tf[i, :3, 3], withhandle[:3, 3], atol=1e-12)
         np.testing.assert_allclose(tf[i, :3, 2], withhandle[:3, 2], atol=1e-12)
 
@@ -215,8 +215,8 @@ def test_transform_distance_offsets_along_the_outward_normal(
     """distance_mm slides the origin along the outward normal and rotates nothing."""
     ctx = cube_subject.context
     center = np.array([50.0, 50.0, 120.0])
-    near = compute_coil_transform(ctx, center, [50, 150, 100], 0.0)
-    far = compute_coil_transform(ctx, center, [50, 150, 100], 10.0)
+    near = compute_coil_transforms(ctx, center, [50, 150, 100], 0.0)[0]
+    far = compute_coil_transforms(ctx, center, [50, 150, 100], 10.0)[0]
 
     proj, tri = project_to_skin(cube_mesh, center)
     normal = cube_skin_normals[tri]
@@ -239,7 +239,9 @@ def test_transform_projection_matches_numpy_closest_point(
     cube_subject, cube_mesh, center, cube_skin_normals
 ):
     """Every branch of the closest-point ladder, against an independent NumPy transcription."""
-    tf = compute_coil_transform(cube_subject.context, center, np.add(center, [0, 50, 0]), 4.0)
+    tf = compute_coil_transforms(cube_subject.context, center, np.add(center, [0, 50, 0]), 4.0)[
+        0
+    ]
     expected_q, tri = project_to_skin(cube_mesh, np.asarray(center, float))
     normal = cube_skin_normals[tri]
     np.testing.assert_allclose(tf[:3, 3] - 4.0 * normal, expected_q, atol=POINT_MM)
@@ -256,7 +258,7 @@ def test_transforms_batched_equals_serial(cube_subject):
 
     batched = compute_coil_transforms(ctx, centers, handles, dists)
     for i in range(len(centers)):
-        one = compute_coil_transform(ctx, centers[i], handles[i], float(dists[i]))
+        one = compute_coil_transforms(ctx, centers[i], handles[i], float(dists[i]))[0]
         np.testing.assert_array_equal(batched[i], one, err_msg=f"placement {i}")
 
 
@@ -265,7 +267,7 @@ def test_transform_from_inside_the_head_projects_outward(patch_subject, patch_me
     """A centre buried in gray matter still projects onto the real, non-convex scalp."""
     gm = patch_mesh.tet_barycenters_mm[patch_mesh.tet_tags == 2]
     inside = gm[np.argmin(gm[:, 2])]
-    tf = compute_coil_transform(patch_subject.context, inside, inside + [0, 50, 0], 4.0)
+    tf = compute_coil_transforms(patch_subject.context, inside, inside + [0, 50, 0], 4.0)[0]
 
     r = tf[:3, :3]
     np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-12)
@@ -301,13 +303,12 @@ def test_transform_curved_scalp_offset(patch_subject, patch_mesh, patch_skin_nor
 @pytest.mark.realmesh
 def test_dadt_matches_analytic_on_real_nodes(cp, patch_subject, patch_placement, d70_coil):
     """8.4k real nodes and a 3000-dipole coil: the fp64-centre / fp32-N-body split at scale."""
-    from cunibs.fem.placement import coil_dadt_at_nodes
+    from cunibs.fem.placement import coil_dadt_block
 
     ctx = patch_subject.context
     tf = patch_placement.matrix
-    got = cp.asnumpy(
-        coil_dadt_at_nodes(d70_coil.positions_m, d70_coil.moments, tf, 1e6, ctx.nodes_mm)
-    )
+    dadt = coil_dadt_block(d70_coil.positions_m, d70_coil.moments, tf, 1e6, ctx.nodes_mm)
+    got = cp.asnumpy(dadt[:, 0])
     ref = dadt_reference(
         d70_coil.positions_m, d70_coil.moments, tf, 1e6, cp.asnumpy(ctx.nodes_mm)
     )
@@ -325,16 +326,3 @@ def test_a_non_finite_placement_input_is_rejected(cp, cube_subject, bad, on_devi
     to = cp.asarray if on_device else np.asarray
     with pytest.raises(ValueError, match="must be finite"):
         compute_coil_transforms(cube_subject.context, to(centers), to(handles), to(dists))
-
-
-def test_coil_dadt_at_nodes_refuses_several_transforms(cube_subject, synthetic_coil):
-    from cunibs.fem.placement import coil_dadt_at_nodes
-
-    with pytest.raises(ValueError, match="one transform"):
-        coil_dadt_at_nodes(
-            synthetic_coil.positions_m,
-            synthetic_coil.moments,
-            np.eye(4)[None].repeat(2, axis=0),
-            1e6,
-            cube_subject.context.nodes_mm,
-        )

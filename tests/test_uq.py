@@ -50,10 +50,11 @@ def test_the_affine_operator_is_the_stiffness_at_its_conductivities(
 def _dense_gray_matter_peak(cp, ctx, coil, placement, stiffness, sigma_by_tag):
     """The gray-matter peak ``|E|`` of a dense fp64 solve at explicit per-tag conductivities."""
     from cunibs.fem.assembly import tet_geometry
-    from cunibs.fem.placement import coil_dadt_at_nodes
+    from cunibs.fem.placement import coil_dadt_block
 
-    transform = placement.matrix
-    dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, transform, 1e6, ctx.nodes_mm)
+    dadt = coil_dadt_block(coil.positions_m, coil.moments, placement.matrix, 1e6, ctx.nodes_mm)[
+        :, 0
+    ]
     g, vols, _ = map(cp.asnumpy, tet_geometry(ctx.nodes_mm, ctx.tet_nodes))
     tets, tags = cp.asnumpy(ctx.tet_nodes), cp.asnumpy(ctx.tet_tags)
     dadt_elm = cp.asnumpy(dadt).astype(np.float64)[tets].mean(axis=1)
@@ -469,7 +470,7 @@ def test_uq_reduced_basis_guess_tracks_the_solution(
     a step in one tissue the span holds the first and second derivatives, so what the guess misses
     is third order in the step and far below the step's own effect.
     """
-    from cunibs.fem.placement import coil_dadt_at_nodes
+    from cunibs.fem.placement import coil_dadt_block
     from cunibs.uq.assembly import build_conductivity_uq_precompute
     from cunibs.uq.solve import ReducedBasis, placement_rhs
 
@@ -479,8 +480,8 @@ def test_uq_reduced_basis_guess_tracks_the_solution(
     stream = cp.cuda.get_current_stream().ptr
 
     coil = synthetic_coil
-    dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, pose.matrix, 1e6, ctx.nodes_mm)
-    b_terms = placement_rhs(pre, dadt)
+    dadt = coil_dadt_block(coil.positions_m, coil.moments, pose.matrix, 1e6, ctx.nodes_mm)
+    b_terms = placement_rhs(pre, dadt[:, 0])
 
     def solve_at(sigma):
         b = b_terms @ cp.asarray(pre.affine_coefficients(sigma).T, dtype=cp.float32)

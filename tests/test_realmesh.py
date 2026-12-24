@@ -89,18 +89,12 @@ def test_patch_default_recovery_peak_regression(patch_subject, patch_placement, 
 
 
 @pytest.mark.realmesh
-def test_patch_solve_converged(patch_subject, patch_top_mm, d70_coil):
-    from cunibs.fem import solve_placement
+def test_patch_solve_converged(patch_subject, patch_placement, d70_coil):
+    from cunibs.fem import solve_placements_block
 
     ctx = patch_subject.context
-    out = solve_placement(
-        ctx,
-        d70_coil.positions_m,
-        d70_coil.moments,
-        patch_top_mm,
-        patch_top_mm + np.array([0.0, 50.0, 0.0]),
-        4.0,
-        1e6,
+    (out,) = solve_placements_block(
+        ctx, d70_coil.positions_m, d70_coil.moments, patch_placement.matrix[None], 1e6
     )
     assert out["relative_residual"] <= ctx.solver.tolerance
     assert 0 < out["iterations"] < ctx.solver.max_iters
@@ -114,14 +108,14 @@ def test_patch_solve_true_residual(cp, patch_subject, patch_placement, d70_coil,
     recomputes that residual independently, so the check cannot vouch for itself.
     """
     from cunibs.fem import solve_potential
-    from cunibs.fem.placement import coil_dadt_at_nodes
+    from cunibs.fem.placement import coil_dadt_block
     from cunibs.fem.solve import assemble_rhs
 
     ctx = patch_subject.context
-    dadt_nodes = coil_dadt_at_nodes(
+    dadt = coil_dadt_block(
         d70_coil.positions_m, d70_coil.moments, patch_placement.matrix, 1e6, ctx.nodes_mm
     )
-    b = assemble_rhs(ctx, dadt_nodes.reshape(ctx.n_nodes, 1, 3))
+    b = assemble_rhs(ctx, dadt)
     v, _ = solve_potential(ctx.solver, b)
     residual = b.astype(cp.float64) - stiffness(ctx) @ v
     assert float(cp.linalg.norm(residual) / cp.linalg.norm(b)) <= ctx.solver.tolerance

@@ -11,7 +11,7 @@ import numpy as np
 from cunibs import metrics
 from cunibs._common import NO_ROIS
 from cunibs.adm.target import RoiSet
-from cunibs.fem.placement import coil_dadt_at_nodes
+from cunibs.fem.placement import coil_dadt_block
 from cunibs.fem.potential import MAX_BLOCK
 from cunibs.fem.recovery import check_operator, evaluate_field
 from cunibs.placement.pose import CoilPose
@@ -145,8 +145,8 @@ def run_conductivity_uq(
         pose = placement
     expansion = map_expansion(draws) if sobol_maps else None
 
-    dadt = coil_dadt_at_nodes(coil.positions_m, coil.moments, pose.matrix, didt, ctx.nodes_mm)
-    solver = DrawSolver(pre, dadt, draws, width)
+    dadt = coil_dadt_block(coil.positions_m, coil.moments, pose.matrix, didt, ctx.nodes_mm)
+    solver = DrawSolver(pre, dadt[:, 0], draws, width)
     # What the draws accumulate is allocated after the warm start is built, which takes room too.
     running = _Moments(n_tet, None if recovery is None else recovery.elements)
     maps = None if expansion is None else SobolMapFit(expansion, n_tet)
@@ -158,7 +158,7 @@ def run_conductivity_uq(
         fields = evaluate_field(
             ctx,
             x,
-            dadt[:, None],
+            dadt,
             recovery,
             vectors=False,
             magnE=None if maps is None else maps.stage(block),

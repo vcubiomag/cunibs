@@ -324,24 +324,16 @@ def test_another_hierarchy_reaches_the_same_field(
     The substitute coarsens on where production solves its second level densely, so it also covers
     a cycle of more than one sparse level, which the patch's own hierarchy does not reach.
     """
-    from cunibs.fem import solve_placement
     from cunibs.fem.amg import build_native_vcycle
 
     ctx = fresh_subject(patch_mesh).context
-
-    def solve():
-        return solve_placement(
-            ctx, d70_coil.positions_m, d70_coil.moments, *patch_sites[0], DIDT, vectors=False,
-            potential=False,
-        )  # fmt: skip
-
-    reference = solve()
+    (reference,) = block(ctx, d70_coil, patch_sites[:1])
     a = stiffness(ctx)
     other = build_native_vcycle(a.indptr, a.indices, a.data.astype(cp.float32), dense_rows=64)
     assert other.n_levels > ctx.solver.precond.n_levels >= 1
     ctx.solver.precond = other
 
-    swapped = solve()
+    (swapped,) = block(ctx, d70_coil, patch_sites[:1])
     assert swapped["relative_residual"] <= ctx.solver.tolerance
     assert not bool((swapped["magnE"] == reference["magnE"]).all())
     assert rel_l2(swapped["magnE"], reference["magnE"]) <= PARITY
