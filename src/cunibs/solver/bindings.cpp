@@ -411,23 +411,21 @@ NB_MODULE(_solver_ext, m) {
     m.def(
         "dadt_block",
         [](const In<Rows3d>& pos_m, const In<Rows3d>& mom, const In<Frames>& transforms,
-           const In<Rows3d>& nodes_mm, const f32_2d& out, float didt, Stream stream) {
-            const std::size_t n_nodes = nodes_mm.shape(0);
-            const int k = extent(transforms);
+           const In<Rows3d>& nodes_mm, const Interleaved& out, float didt, Stream stream) {
             require(mom.shape(0) == pos_m.shape(0),
                     "dadt_block: pos_m and mom must have one row per dipole");
-            require(out.shape(0) == n_nodes && out.shape(1) == 3 * transforms.shape(0),
-                    "dadt_block: out must be (n_nodes, 3k)");
+            require(out.shape(0) == nodes_mm.shape(0) && out.shape(1) == transforms.shape(0),
+                    "dadt_block: out must be (n_nodes, k, 3)");
             require(transforms.shape(0) <= kMaxGridRows,
                     "dadt_block: at most 65535 transforms a call");
-            launch_dadt_block(pos_m.data(), mom.data(), transforms.data(), extent(pos_m), k,
-                              nodes_mm.data(), narrow(n_nodes), out.data(), 3 * k, didt, stream);
+            launch_dadt_block(rows<double3>(pos_m), rows<double3>(mom), transforms.data(),
+                              extent(pos_m), extent(transforms), rows<double3>(nodes_mm),
+                              extent(nodes_mm), rows<float3>(out), didt, stream);
         },
         native_call, dev("pos_m"), dev("mom"), dev("transforms"), dev("nodes_mm"), dev("out"),
         nb::arg("didt"), nb::arg("stream"),
-        "dA/dt at nodes (mm) for k placements of one coil: coil-frame dipoles (m) and moments, "
-        "and (k, 4, 4) coil-to-head affines in mm. out is (n_nodes, 3k), an interleaved "
-        "(n_nodes, k, 3) block.");
+        "dA/dt at nodes (mm) for k placements of one coil, out (n_nodes, k, 3): coil-frame dipoles "
+        "(m) and moments, and (k, 4, 4) coil-to-head affines in mm.");
 
     m.def(
         "rhs_operator_fill",

@@ -162,7 +162,7 @@ def coil_dadt_block(
         cp.ascontiguousarray(cp.asarray(dip_moment, dtype=cp.float64)),
         tf,
         nodes,
-        out.reshape(n, 3 * k),
+        out,
         float(didt),
         cp.cuda.get_current_stream().ptr,
     )

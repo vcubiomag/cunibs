@@ -7,12 +7,11 @@
 // Launchers for the coil-side stages: where the coil sits on the scalp, and the field its
 // dipoles induce.
 
-// dA/dt at n_nodes nodes (fp64, mm) for k placements of one coil: pos_m and mom are its (n_dip, 3)
-// coil-frame dipoles in fp64, transforms the k (4, 4) coil-to-head affines in mm. Column c of node
-// n lands at out[n * out_stride + 3 c], so out_stride = 3k fills an interleaved (n, k, 3) block.
-void launch_dadt_block(const double* pos_m, const double* mom, const double* transforms,
-                       int n_dip, int k, const double* nodes_mm, int n_nodes, float* out,
-                       int out_stride, float didt, cudaStream_t stream);
+// out (n_nodes, k): dA/dt at the nodes for k placements of one coil. pos_m and mom are its dipoles
+// in its own frame, transforms (k, 4, 4) the affines from it to the head's in mm.
+void launch_dadt_block(const double3* pos_m, const double3* mom, const double* transforms,
+                       int n_dip, int k, const double3* nodes_mm, int n_nodes, float3* out,
+                       float didt, cudaStream_t stream);
 
 void launch_dadt_element_average(const float* dadt_nodes, const int* tet_nodes, float* dadt_elm,
                                  int n_tet, cudaStream_t stream);

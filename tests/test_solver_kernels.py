@@ -205,7 +205,7 @@ def test_a_launch_names_the_most_rows_its_grid_takes(cp):
     from cunibs.fem import coil_dadt_block
 
     one = np.ones((1, 3))
-    frames = cp.broadcast_to(cp.eye(4, dtype=cp.float64), (65536, 4, 4)).copy()
+    frames = cp.broadcast_to(cp.eye(4, dtype=cp.float64), (65536, 4, 4))
     with pytest.raises(ValueError, match="at most 65535 transforms"):
         coil_dadt_block(one, one, frames, 1e6, cp.asarray(one))
 

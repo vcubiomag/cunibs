@@ -1,7 +1,7 @@
 #include "coil/coil.hpp"
+#include "core/device_math.cuh"
 #include "core/launch.cuh"
 
-#include <algorithm>
 #include <cstdint>
 
 // Evaluate dA/dt without storing the node-by-dipole weight matrix.
@@ -10,6 +10,12 @@
 //   W = Σ_j w_j m_j
 //   P = Σ_j w_j (m_j × s_j)
 //   dA/dt = didt · kMu0Over4Pi · (W × r - P)
+// When every moment is a multiple m_j = μ_j u of one direction, as flat windings' are, W = u A and
+// P = u × V with A = Σ_j w_j μ_j and V = Σ_j w_j μ_j s_j, so
+//   dA/dt = didt · kMu0Over4Pi · u × (A r - V)
+// takes four accumulations a pair instead of six. The pair loop is issue-bound at 13 instructions
+// (four for |r - s|^2, the rsqrt, two multiplies for |r - s|^-3, six accumulations), all but the
+// rsqrt on the FP32 pipe, so the two saved are worth a path of their own.
 
 namespace {
 
@@ -22,222 +28,161 @@ constexpr int kDipTile = kDadtBlock;
 // them.
 constexpr int kNodesPerThread = 8;
 
-// Tolerance on |m_j x u| / |m_j| below which a coil counts as having one moment direction u.
+// Tolerance on |m_j x m_0| / (|m_j| |m_0|) below which a moment lies along the first.
 constexpr double kPlanarTol = 1e-9;
 
-// planar stays nonzero only if every moment is parallel to the first, which flat coil models are
-// by construction: their windings lie in one plane and every dipole points along its normal. The
-// test only ever clears the flag, so the order threads reach it in cannot change the outcome.
-__global__ void dadt_planar_kernel(const double* __restrict__ mom, int n_dip,
-                                   int* __restrict__ planar) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= n_dip) return;
-    const double ax = mom[0], ay = mom[1], az = mom[2];
-    const double a2 = __fma_rn(az, az, __fma_rn(ay, ay, ax * ax));
-    const double mx = mom[3 * j + 0], my = mom[3 * j + 1], mz = mom[3 * j + 2];
-    const double cx = my * az - mz * ay, cy = mz * ax - mx * az, cz = mx * ay - my * ax;
-    const double c2 = __fma_rn(cz, cz, __fma_rn(cy, cy, cx * cx));
-    const double m2 = __fma_rn(mz, mz, __fma_rn(my, my, mx * mx));
-    if (a2 == 0.0 || c2 > kPlanarTol * kPlanarTol * m2 * a2) atomicAnd(planar, 0);
-}
+// The dipoles of every column, (k, n_dip) of each, centred on the coil origin.
+struct Placed {
+    float4* s;      // s, |s|^2
+    float4* m;      // m, (m x s).x
+    float2* h;      // (m x s).yz
+    float4* flat;   // mu, mu s, with the first moment for u
+    int* general;   // nonzero when some moment does not lie along the first
+};
 
-// One thread per (column, dipole): the coil-frame dipoles placed by column c's transform, centred
-// on the coil origin and narrowed to fp32 once. Centring is what keeps the expanded |r - s|^2
-// accurate, and with the origin at the transform's translation the centred position is the
-// rotation alone: R s_coil, rather than (s_coil R^T + t) - t with its cancellation.
-//
-// General coils stage (s, |s|^2), (m, (m x s).x) and ((m x s).y, (m x s).z). A coil with one moment
-// direction u stages (s, |s|^2) and (mu, mu s) with mu = m . u, which is all the planar loop reads.
-//
-// A coil with no dipoles still gets its origins, one thread per column, and stages nothing.
-__global__ void place_dipoles_kernel(const double* __restrict__ pos_m,
-                                     const double* __restrict__ mom,
-                                     const double* __restrict__ tf, int n_dip, int k,
-                                     const int* __restrict__ planar, float4* __restrict__ s4,
-                                     float4* __restrict__ m4, float2* __restrict__ m2,
-                                     double* __restrict__ origin, float* __restrict__ axis) {
-    const int rows = n_dip > 0 ? n_dip : 1;
+// One thread per (column, dipole): the coil-frame dipoles turned by column c's rotation and
+// narrowed to fp32 once. Staying centred on the coil origin is what keeps the expanded |r - s|^2
+// accurate.
+__global__ void place_dipoles_kernel(const double3* __restrict__ pos_m,
+                                     const double3* __restrict__ mom,
+                                     const double* __restrict__ tf, int n_dip, int k, Placed out) {
     const std::int64_t t = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (t >= static_cast<std::int64_t>(rows) * k) return;
-    const int c = static_cast<int>(t / rows);
-    const int j = static_cast<int>(t % rows);
-    const double* R = tf + 16 * c;
-    if (j == 0) {
-#pragma unroll
-        for (int i = 0; i < 3; ++i) origin[3 * c + i] = R[4 * i + 3] * 1e-3;
-    }
-    if (n_dip == 0) return;
-    const double* p = pos_m + 3 * j;
-    const double* m = mom + 3 * j;
-    double sp[3], mr[3];
-#pragma unroll
-    for (int i = 0; i < 3; ++i) {
-        sp[i] = R[4 * i] * p[0] + R[4 * i + 1] * p[1] + R[4 * i + 2] * p[2];
-        mr[i] = R[4 * i] * m[0] + R[4 * i + 1] * m[1] + R[4 * i + 2] * m[2];
-    }
-    const float sx = static_cast<float>(sp[0]), sy = static_cast<float>(sp[1]),
-                sz = static_cast<float>(sp[2]);
-    s4[t] = make_float4(sx, sy, sz, sx * sx + sy * sy + sz * sz);
-    const auto dot = [](const double* a, const double* b) {
-        return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    if (t >= static_cast<std::int64_t>(n_dip) * k) return;
+    const int c = static_cast<int>(t / n_dip);
+    const int j = static_cast<int>(t % n_dip);
+    const auto turned = [&](double3 v) {
+        const double* const r = tf + 16 * c;
+        return make_double3(dot(make_double3(r[0], r[1], r[2]), v),
+                            dot(make_double3(r[4], r[5], r[6]), v),
+                            dot(make_double3(r[8], r[9], r[10]), v));
     };
-    const auto cross = [&](int a, int b) {
-        return static_cast<float>(mr[a] * sp[b] - mr[b] * sp[a]);
-    };
-    if (*planar) {
-        const double un = sqrt(dot(mom, mom));
-        const double mu = dot(m, mom) / un;
-        m4[t] = make_float4(static_cast<float>(mu), static_cast<float>(mu * sp[0]),
-                            static_cast<float>(mu * sp[1]), static_cast<float>(mu * sp[2]));
-        if (j == 0) {
-#pragma unroll
-            for (int i = 0; i < 3; ++i) axis[3 * c + i] = static_cast<float>(mr[i] / un);
-        }
-    } else {
-        m4[t] = make_float4(static_cast<float>(mr[0]), static_cast<float>(mr[1]),
-                            static_cast<float>(mr[2]), cross(1, 2));
-        m2[t] = make_float2(cross(2, 0), cross(0, 1));
+    const double3 mj = mom[j], s = turned(pos_m[j]), m = turned(mj);
+    const float3 sf = narrow(s), mf = narrow(m), h = narrow(cross(m, s));
+    out.s[t] = make_float4(sf.x, sf.y, sf.z, dot(sf, sf));
+    out.m[t] = make_float4(mf.x, mf.y, mf.z, h.x);
+    out.h[t] = make_float2(h.y, h.z);
+
+    const double3 first = mom[0], off = cross(mj, first);
+    const double square = dot(first, first), mu = dot(mj, first) / square;
+    const float3 flat = narrow(mu * s);
+    out.flat[t] = make_float4(static_cast<float>(mu), flat.x, flat.y, flat.z);
+    if (square == 0.0 || dot(off, off) > kPlanarTol * kPlanarTol * dot(mj, mj) * square) {
+        atomicOr(out.general, 1);
     }
 }
 
+// One column's field at out[k n] for node n, with that column's transform and dipoles.
 template <bool kFlat>
-__device__ __forceinline__ void dadt_column(const double* __restrict__ nodes_mm,
-                                            const float4* __restrict__ sc,
-                                            const float4* __restrict__ mc,
-                                            const float2* __restrict__ hc,
-                                            const double* __restrict__ o,
-                                            const float* __restrict__ u, float* __restrict__ out,
-                                            int out_stride, int n_dip, int n_nodes, float scale) {
+__device__ __forceinline__ void dadt_column(const double3* __restrict__ nodes_mm,
+                                            const double* __restrict__ tf, const Placed& dip,
+                                            float3* __restrict__ out, int k, int n_dip,
+                                            int n_nodes, float scale) {
+    // W and P, or for flat windings A and V.
+    constexpr int kSums = kFlat ? 4 : 6;
     __shared__ float4 s_pos[kDipTile];
     __shared__ float4 s_mlo[kDipTile];
     __shared__ float2 s_mhi[kDipTile];
-    const int T = gridDim.x * blockDim.x;
-    const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    int node[kNodesPerThread];
-    float rx[kNodesPerThread], ry[kNodesPerThread], rz[kNodesPerThread], rn[kNodesPerThread];
-    float qx[kNodesPerThread], qy[kNodesPerThread], qz[kNodesPerThread];
-    // General: W = a0..a2, P = a3..a5. Flat: A = a0, V = a1..a3.
-    float a0[kNodesPerThread], a1[kNodesPerThread], a2[kNodesPerThread];
-    float a3[kNodesPerThread], a4[kNodesPerThread], a5[kNodesPerThread];
+    const int threads = gridDim.x * blockDim.x;
+    const int first = blockIdx.x * blockDim.x + threadIdx.x;
+    const double3 origin = make_double3(tf[3], tf[7], tf[11]);
+    // -2 r of each node r, in metres about the origin, and |r|^2. Holding r as well would have the
+    // compiler rebuild one from the other in the loop.
+    float3 q[kNodesPerThread];
+    float rr[kNodesPerThread], sum[kNodesPerThread][kSums];
 #pragma unroll
-    for (int k = 0; k < kNodesPerThread; ++k) {
-        node[k] = t + k * T;
-        rx[k] = ry[k] = rz[k] = rn[k] = 0.f;
-        if (node[k] < n_nodes) {
-            const double* x = nodes_mm + 3 * static_cast<std::int64_t>(node[k]);
-            // In metres about the coil origin, rounded once from fp64.
-            rx[k] = static_cast<float>(x[0] * 1e-3 - o[0]);
-            ry[k] = static_cast<float>(x[1] * 1e-3 - o[1]);
-            rz[k] = static_cast<float>(x[2] * 1e-3 - o[2]);
-            rn[k] = __fmaf_rn(rz[k], rz[k], __fmaf_rn(ry[k], ry[k], rx[k] * rx[k]));
-        }
-        qx[k] = -2.f * rx[k];
-        qy[k] = -2.f * ry[k];
-        qz[k] = -2.f * rz[k];
-        a0[k] = a1[k] = a2[k] = a3[k] = a4[k] = a5[k] = 0.f;
+    for (int i = 0; i < kNodesPerThread; ++i) {
+        const int node = first + i * threads;
+        q[i] = node < n_nodes ? -2e-3f * narrow(nodes_mm[node] - origin)
+                              : make_float3(0.0f, 0.0f, 0.0f);
+        rr[i] = 0.25f * dot(q[i], q[i]);
+#pragma unroll
+        for (int a = 0; a < kSums; ++a) sum[i][a] = 0.0f;
     }
 
     for (int base = 0; base < n_dip; base += kDipTile) {
         const int tile = min(kDipTile, n_dip - base);
-        if (const int i = threadIdx.x; i < tile) {
-            s_pos[i] = sc[base + i];
-            s_mlo[i] = mc[base + i];
-            if constexpr (!kFlat) s_mhi[i] = hc[base + i];
+        if (const int j = threadIdx.x; j < tile) {
+            s_pos[j] = dip.s[base + j];
+            s_mlo[j] = kFlat ? dip.flat[base + j] : dip.m[base + j];
+            if constexpr (!kFlat) s_mhi[j] = dip.h[base + j];
         }
         __syncthreads();
 #pragma unroll 4
         for (int j = 0; j < tile; ++j) {
-            const float4 sp = s_pos[j];
-            const float4 ml = s_mlo[j];
+            const float4 s = s_pos[j], ml = s_mlo[j];
             float2 mh;
             if constexpr (!kFlat) mh = s_mhi[j];
 #pragma unroll
-            for (int k = 0; k < kNodesPerThread; ++k) {
+            for (int i = 0; i < kNodesPerThread; ++i) {
+                // The coil-scalp gap keeps it positive.
                 const float d2 =
-                    fmaf(qx[k], sp.x, fmaf(qy[k], sp.y, fmaf(qz[k], sp.z, rn[k] + sp.w)));
-                // The coil-scalp gap keeps d2 positive.
-                const float inv = rsqrtf(d2);
-                const float w = inv * inv * inv;
-                a0[k] = __fmaf_rn(w, ml.x, a0[k]);
-                a1[k] = __fmaf_rn(w, ml.y, a1[k]);
-                a2[k] = __fmaf_rn(w, ml.z, a2[k]);
-                a3[k] = __fmaf_rn(w, ml.w, a3[k]);
+                    fmaf(q[i].x, s.x, fmaf(q[i].y, s.y, fmaf(q[i].z, s.z, rr[i] + s.w)));
+                const float inv = rsqrtf(d2), w = inv * inv * inv;
+                sum[i][0] = fmaf(w, ml.x, sum[i][0]);
+                sum[i][1] = fmaf(w, ml.y, sum[i][1]);
+                sum[i][2] = fmaf(w, ml.z, sum[i][2]);
+                sum[i][3] = fmaf(w, ml.w, sum[i][3]);
                 if constexpr (!kFlat) {
-                    a4[k] = __fmaf_rn(w, mh.x, a4[k]);
-                    a5[k] = __fmaf_rn(w, mh.y, a5[k]);
+                    sum[i][4] = fmaf(w, mh.x, sum[i][4]);
+                    sum[i][5] = fmaf(w, mh.y, sum[i][5]);
                 }
             }
         }
         __syncthreads();
     }
 
+    const float4 m = dip.m[0];
+    const float3 u = make_float3(m.x, m.y, m.z);
 #pragma unroll
-    for (int k = 0; k < kNodesPerThread; ++k) {
-        if (node[k] >= n_nodes) continue;
-        float* const p = out + static_cast<std::int64_t>(node[k]) * out_stride;
+    for (int i = 0; i < kNodesPerThread; ++i) {
+        const int node = first + i * threads;
+        if (node >= n_nodes) continue;
+        const float3 r = -0.5f * q[i];
+        float3 a;
         if constexpr (kFlat) {
-            const float cx = __fmaf_rn(a0[k], rx[k], -a1[k]);
-            const float cy = __fmaf_rn(a0[k], ry[k], -a2[k]);
-            const float cz = __fmaf_rn(a0[k], rz[k], -a3[k]);
-            p[0] = scale * (u[1] * cz - u[2] * cy);
-            p[1] = scale * (u[2] * cx - u[0] * cz);
-            p[2] = scale * (u[0] * cy - u[1] * cx);
+            const float3 v = make_float3(sum[i][1], sum[i][2], sum[i][3]);
+            a = cross(u, sum[i][0] * r - v);
         } else {
-            p[0] = scale * ((a1[k] * rz[k] - a2[k] * ry[k]) - a3[k]);
-            p[1] = scale * ((a2[k] * rx[k] - a0[k] * rz[k]) - a4[k]);
-            p[2] = scale * ((a0[k] * ry[k] - a1[k] * rx[k]) - a5[k]);
+            a = cross(make_float3(sum[i][0], sum[i][1], sum[i][2]), r) -
+                make_float3(sum[i][3], sum[i][4], sum[i][5]);
         }
+        out[static_cast<std::int64_t>(node) * k] = scale * a;
     }
 }
 
-// dA/dt at every node for k placements of one coil, blockIdx.y the placement. Node n of column c
-// lands at out[n * out_stride + 3 c].
-//
-// The pair loop is issue-bound: 13 instructions per pair (four for |r - s|^2, the rsqrt, two
-// multiplies for |r - s|^-3, six accumulations), all but the rsqrt on the FP32 pipe. A coil with
-// one moment direction u needs only A = sum w mu and V = sum w mu s, since W = u A and P = u x V
-// give dA/dt = u x (A r - V): four accumulations instead of six. The flag is uniform, and each
-// branch is a whole column's loop, so neither path is scheduled around the other's registers.
-__global__ void dadt_block_kernel(const double* __restrict__ nodes_mm,
-                                  const float4* __restrict__ s4, const float4* __restrict__ m4,
-                                  const float2* __restrict__ m2,
-                                  const double* __restrict__ origin,
-                                  const float* __restrict__ axis, const int* __restrict__ planar,
-                                  float* __restrict__ out, int out_stride, int n_dip,
-                                  int n_nodes, float scale) {
+// dA/dt at every node for k placements of one coil, blockIdx.y the placement. The branch is uniform
+// and each side a whole column's loop, so neither path is scheduled around the other's registers.
+__global__ void dadt_block_kernel(const double3* __restrict__ nodes_mm,
+                                  const double* __restrict__ tf, Placed dip,
+                                  float3* __restrict__ out, int k, int n_dip, int n_nodes,
+                                  float scale) {
     const int c = blockIdx.y;
-    const std::int64_t off = static_cast<std::int64_t>(c) * n_dip;
-    if (*planar != 0) {
-        dadt_column<true>(nodes_mm, s4 + off, m4 + off, m2 + off, origin + 3 * c, axis + 3 * c,
-                             out + 3 * c, out_stride, n_dip, n_nodes, scale);
+    const std::int64_t at = static_cast<std::int64_t>(c) * n_dip;
+    const Placed col{dip.s + at, dip.m + at, dip.h + at, dip.flat + at, dip.general};
+    if (*dip.general) {
+        dadt_column<false>(nodes_mm, tf + 16 * c, col, out + c, k, n_dip, n_nodes, scale);
     } else {
-        dadt_column<false>(nodes_mm, s4 + off, m4 + off, m2 + off, origin + 3 * c,
-                              axis + 3 * c, out + 3 * c, out_stride, n_dip, n_nodes, scale);
+        dadt_column<true>(nodes_mm, tf + 16 * c, col, out + c, k, n_dip, n_nodes, scale);
     }
 }
 
 }  // namespace
 
-void launch_dadt_block(const double* pos_m, const double* mom, const double* transforms,
-                       int n_dip, int k, const double* nodes_mm, int n_nodes, float* out,
-                       int out_stride, float didt, cudaStream_t stream) {
-    if (k <= 0 || n_nodes <= 0) return;
-    const std::int64_t placed = static_cast<std::int64_t>(k) * std::max(n_dip, 1);
-    const ScratchBuffer<int> planar = scratch_alloc<int>(1, stream, "dadt", "planar");
-    const ScratchBuffer<float4> s4 = scratch_alloc<float4>(placed, stream, "dadt", "positions");
-    const ScratchBuffer<float4> m4 = scratch_alloc<float4>(placed, stream, "dadt", "moments");
-    const ScratchBuffer<float2> m2 = scratch_alloc<float2>(placed, stream, "dadt", "moments");
-    const ScratchBuffer<double> origin = scratch_alloc<double>(3 * k, stream, "dadt", "origin");
-    const ScratchBuffer<float> axis = scratch_alloc<float>(3 * k, stream, "dadt", "axis");
-    // With no dipoles nothing sets the axis the planar path reads.
-    check_cuda(cudaMemsetAsync(planar.get(), n_dip > 0 ? 1 : 0, sizeof(int), stream), "dadt",
-               "planar");
-    launch_threads(n_dip, dadt_planar_kernel, stream, mom, n_dip, planar.get());
-    launch_threads(placed, place_dipoles_kernel, stream, pos_m, mom, transforms, n_dip, k,
-                   planar.get(), s4.get(), m4.get(), m2.get(), origin.get(), axis.get());
-    const std::int64_t threads = grid_for(n_nodes, kNodesPerThread);
-    const dim3 grid(grid_for(threads, kDadtBlock), k);
-    dadt_block_kernel<<<grid, kDadtBlock, 0, stream>>>(
-        nodes_mm, s4.get(), m4.get(), m2.get(), origin.get(), axis.get(), planar.get(), out,
-        out_stride, n_dip, n_nodes, didt * static_cast<float>(kMu0Over4Pi));
+void launch_dadt_block(const double3* pos_m, const double3* mom, const double* transforms,
+                       int n_dip, int k, const double3* nodes_mm, int n_nodes, float3* out,
+                       float didt, cudaStream_t stream) {
+    if (n_dip <= 0 || k <= 0 || n_nodes <= 0) return;
+    const std::int64_t placed = static_cast<std::int64_t>(k) * n_dip;
+    const auto s = scratch_alloc<float4>(placed, stream, "dadt", "positions");
+    const auto m = scratch_alloc<float4>(placed, stream, "dadt", "moments");
+    const auto h = scratch_alloc<float2>(placed, stream, "dadt", "moments");
+    const auto flat = scratch_alloc<float4>(placed, stream, "dadt", "moments");
+    const auto general = scratch_alloc<int>(1, stream, "dadt", "flag");
+    zero_async(general.get(), 1, stream, "dadt", "flag");
+    const Placed dip{s.get(), m.get(), h.get(), flat.get(), general.get()};
+    launch_threads(placed, place_dipoles_kernel, stream, pos_m, mom, transforms, n_dip, k, dip);
+    const dim3 grid(grid_for(grid_for(n_nodes, kNodesPerThread), kDadtBlock), k);
+    dadt_block_kernel<<<grid, kDadtBlock, 0, stream>>>(nodes_mm, transforms, dip, out, k, n_dip,
+                                                       n_nodes,
+                                                       didt * static_cast<float>(kMu0Over4Pi));
 }
