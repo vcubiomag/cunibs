@@ -8,8 +8,8 @@ targets:
 - ``Subject.place``: one site's resting placement, certified, and the four sites in one call;
 - ``Subject.clearance``: the exact check of a pose given as a matrix, which ``simulate`` runs on
   every pose not placed for the coil;
-- ``Subject.target``: the whole search, with the stages the library times (contact map, adjoint,
-  field, search and certify). ``search_stages_ms`` is each stage's range over coils and targets.
+- ``Subject.target``: the whole search, and in calls of their own its stages (:data:`STAGES`).
+  ``search_stages_ms`` is each stage's range over coils and targets.
 
 Every call is warm: the subject's contact geometry and source tree are built by a call before
 the timed ones.
@@ -17,9 +17,16 @@ the timed ones.
 
 from __future__ import annotations
 
+import contextlib
+from typing import TYPE_CHECKING
+from unittest import mock
+
 import numpy as np
 
 from benchmarks import _data, _measure, _objective, _run
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 COILS = (
     "MagStim_D70",
@@ -28,6 +35,38 @@ COILS = (
     "MagStim_DCC",
     "MagVenture_MST_Twin",
 )
+
+
+# A search's stages, by the function of cunibs.placement.search that runs each.
+STAGES = {
+    "contact map": "build_contact_map",
+    "adjoint": "build_reciprocity",
+    "field": "graded_field",
+    "search": "evolve",
+    "certify": "_certify",
+}
+
+
+def _stage_times(run: Callable[[], object]) -> dict[str, float]:
+    """Milliseconds each stage takes in one call of ``run``, between device synchronisations."""
+    from cunibs.placement import search
+
+    took = dict.fromkeys(STAGES, 0.0)
+
+    def timed(stage: str, fn: Callable) -> Callable:
+        def call(*args: object, **kwargs: object) -> object:
+            ms, value = _measure.once(lambda: fn(*args, **kwargs))
+            took[stage] += ms
+            return value
+
+        return call
+
+    with contextlib.ExitStack() as patched:
+        for stage, name in STAGES.items():
+            fn = timed(stage, getattr(search, name))
+            patched.enter_context(mock.patch.object(search, name, fn))
+        run()
+    return took
 
 
 def run(ctx: _run.Context) -> dict:
@@ -51,21 +90,18 @@ def run(ctx: _run.Context) -> dict:
         check = _measure.timed(lambda c=coil, p=bare: subject.clearance(c, p), n_place)
         for label in labels:
             roi = resolve_target(subject, _objective.cortical_target(subject, path, label))
-            stages = []
 
-            def search(c=coil, r=roi, out=stages):
-                out.append(subject.target(c, r, didt=_data.DIDT).search.timings)
+            def search(c=coil, r=roi):
+                return subject.target(c, r, didt=_data.DIDT)
 
             total = _measure.timed(search, n_search, warmup=2)
-            stages = stages[2:]
+            stages = [_stage_times(search) for _ in range(n_search)]
             rows.append(
                 {
                     "coil": name,
                     "target": label,
                     "search_ms": _measure.stats(total),
-                    "stages_ms": {
-                        k: float(np.median([s[k] for s in stages])) for k in stages[0]
-                    },
+                    "stages_ms": {k: float(np.median([s[k] for s in stages])) for k in STAGES},
                 }
             )
             print(f"{name} {label}: {rows[-1]['search_ms']['median']:.1f} ms", flush=True)

@@ -124,6 +124,33 @@ __device__ __forceinline__ void cross3(const double* u, const double* v, double*
     out[2] = u[0] * v[1] - u[1] * v[0];
 }
 
+// The point q of triangle (a, b, c) closest to p, trying corner A, corner B, edge AB, corner C,
+// edge AC, edge BC and then the interior (Ericson 5.1.5); returns their squared distance.
+__device__ __forceinline__ float closest_point(float3 p, float3 a, float3 b, float3 c, float3& q) {
+    const float3 ab = b - a, ac = c - a, ap = p - a, bp = p - b, cp = p - c;
+    const float d1 = dot(ab, ap), d2 = dot(ac, ap), d3 = dot(ab, bp), d4 = dot(ac, bp),
+                d5 = dot(ab, cp), d6 = dot(ac, cp);
+    // Both products of each difference round on their own: fusing one would round only the other.
+    const float vc = d1 * d4 - d3 * d2, vb = d5 * d2 - d1 * d6, va = d3 * d6 - d5 * d4;
+    if (d1 <= 0.0f && d2 <= 0.0f) {
+        q = a;
+    } else if (d3 >= 0.0f && d4 <= d3) {
+        q = b;
+    } else if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+        q = mul_add(d1 / (d1 - d3), ab, a);
+    } else if (d6 >= 0.0f && d5 <= d6) {
+        q = c;
+    } else if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+        q = mul_add(d2 / (d2 - d6), ac, a);
+    } else if (va <= 0.0f && d4 >= d3 && d5 >= d6) {
+        q = mul_add((d4 - d3) / ((d4 - d3) + (d5 - d6)), c - b, b);
+    } else {
+        const float inv = 1.0f / (va + vb + vc);
+        q = mul_add(vb * inv, ab, mul_add(vc * inv, ac, a));
+    }
+    return dot(p - q, p - q);
+}
+
 // Squared distance from p to the triangle (a, b, c) and the closest point q on it (Ericson 5.1.5),
 // trying vertex A, vertex B, edge AB, vertex C, edge AC, edge BC and then the interior.
 template <typename T>

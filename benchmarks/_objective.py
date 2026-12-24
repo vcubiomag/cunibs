@@ -97,19 +97,29 @@ def score(test: np.ndarray, ref: np.ndarray) -> dict:
     }
 
 
-def resting_grid(radius_mm: float, step_mm: float, angle_deg: float, hotspot: np.ndarray):
-    """Untilted search poses ``(P, 5)`` with the coil's hotspot on a ``step_mm`` lattice through
-    the press axis within ``radius_mm``, each at every ``angle_deg`` of handle, position outer and
-    angle inner."""
-    import cupy as cp
-
+def lattice_in_disc(radius_mm: float, step_mm: float) -> np.ndarray:
+    """The points ``(N, 2)`` of a ``step_mm`` lattice within ``radius_mm`` of its origin."""
     n = math.floor(radius_mm / step_mm)
     g = np.arange(-n, n + 1) * step_mm
-    gu, gv = np.meshgrid(g, g, indexing="ij")
-    keep = gu**2 + gv**2 <= radius_mm**2 + 1e-9
-    th = np.radians(np.arange(0.0, 360.0, angle_deg))
-    hv = np.stack([gu[keep], gv[keep]], 1).repeat(len(th), 0)
-    ang = np.tile(th, int(keep.sum()))
-    c, s = np.cos(ang), np.sin(ang)
-    turned = np.stack([c * hotspot[0] - s * hotspot[1], s * hotspot[0] + c * hotspot[1]], 1)
-    return cp.asarray(np.concatenate([hv - turned, ang[:, None], np.zeros((len(ang), 2))], 1))
+    points = np.stack(np.meshgrid(g, g, indexing="ij"), axis=-1).reshape(-1, 2)
+    return points[(points**2).sum(axis=1) <= radius_mm**2 + 1e-9]
+
+
+def resting_grid(
+    ctx, coil, press, clearance_mm: float, spots: np.ndarray, angle_deg: float
+) -> np.ndarray:
+    """The untilted poses ``(P, 4, 4)`` at rest that put the coil's hotspot at each of ``spots``
+    ``(N, 2)`` across the ``press`` axis, each at every ``angle_deg`` of handle, position outer
+    and angle inner."""
+    from cunibs.placement.contact import build_contact_map, coil_reach_mm, contact_frames
+    from cunibs.placement.search import coil_hotspot_mm, pose_parameters
+
+    angles = np.radians(np.arange(0.0, 360.0, angle_deg))
+    q = np.zeros((len(spots), len(angles), 5))
+    q[:, :, :2], q[:, :, 2] = spots[:, None], angles
+    params = pose_parameters(q.reshape(-1, 5), coil_hotspot_mm(coil), 1.0)
+    width = float(np.linalg.norm(params[:, :2], axis=1).max()) + coil_reach_mm(coil)
+    frames = contact_frames(build_contact_map(ctx, press, clearance_mm, width), coil, params)
+    if not np.isfinite(frames).all():
+        raise RuntimeError("a grid pose has no scalp to rest on")
+    return frames

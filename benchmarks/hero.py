@@ -17,8 +17,6 @@ arrays the figure draws go to ``hero.npz`` beside this machine's results.
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
 from benchmarks import _data, _objective, _run
@@ -31,53 +29,6 @@ N_DRAWS = 500
 QUICK_SWEEP_RADIUS_MM = 5.0
 QUICK_SWEEP_ANGLE_DEG = 90.0
 QUICK_DRAWS = 20
-
-
-def _sweep_frames(subject, coil, roi, radius_mm: float, angle_deg: float):
-    """Untilted resting poses with their hotspot on the sweep lattice, each pose's lattice
-    position across the press axis in mm, the number of handle angles, and the press frame."""
-    import cupy as cp
-
-    from cunibs.placement.contact import (
-        build_contact_map,
-        contact_clusters,
-        contact_frames,
-        press_frames,
-    )
-    from cunibs.placement.search import coil_hotspot_mm
-
-    ctx = subject.context
-    hotspot = coil_hotspot_mm(coil)[:2]
-    offset = float(np.hypot(*hotspot))
-    clusters = contact_clusters(coil)
-    press = press_frames(ctx, roi.barycenter_mm)[0]
-    cmap = build_contact_map(
-        ctx,
-        press,
-        _data.CLEARANCE_MM,
-        radius_mm + offset + clusters.margin_mm,
-        radius_mm + offset + 5.0,
-        clusters,
-    )
-    params = _objective.resting_grid(radius_mm, SWEEP_STEP_MM, angle_deg, hotspot)
-    frames, _, flags = contact_frames(cmap, clusters, params)
-    if int(flags.max()) != 0:
-        raise RuntimeError("a sweep pose fell off its contact map")
-    # The lattice resting_grid builds, position outer and angle inner.
-    g = (
-        np.arange(
-            -math.floor(radius_mm / SWEEP_STEP_MM),
-            math.floor(radius_mm / SWEEP_STEP_MM) + 1,
-        )
-        * SWEEP_STEP_MM
-    )
-    gu, gv = np.meshgrid(g, g, indexing="ij")
-    keep = gu**2 + gv**2 <= radius_mm**2 + 1e-9
-    lattice = np.stack([gu[keep], gv[keep]], 1)
-    n_angles = round(360.0 / angle_deg)
-    if len(lattice) * n_angles != frames.shape[0]:
-        raise RuntimeError("the sweep lattice does not match the sweep parameters")
-    return cp.asnumpy(frames), lattice, n_angles, press
 
 
 def _sweep_objective(subject, coil, frames, roi) -> np.ndarray:
@@ -104,6 +55,7 @@ def _sweep_objective(subject, coil, frames, roi) -> np.ndarray:
 def run(ctx: _run.Context) -> dict:
     import cunibs
     from cunibs.adm import resolve_target
+    from cunibs.placement.contact import press_frames
     from cunibs.uq import ConductivityUQConfig
 
     radius_mm = QUICK_SWEEP_RADIUS_MM if ctx.quick else SWEEP_RADIUS_MM
@@ -119,8 +71,12 @@ def run(ctx: _run.Context) -> dict:
 
     rest_field = subject.simulate(coil, rest, _data.DIDT, magnitude=True).magnE
 
-    frames, lattice, n_angles, press = _sweep_frames(subject, coil, roi, radius_mm, angle_deg)
-    objective = _sweep_objective(subject, coil, frames, roi)
+    press = press_frames(subject.context, roi.barycenter_mm)[0]
+    lattice = _objective.lattice_in_disc(radius_mm, SWEEP_STEP_MM)
+    frames = _objective.resting_grid(
+        subject.context, coil, press, _data.CLEARANCE_MM, lattice, angle_deg
+    )
+    objective = _sweep_objective(subject, coil, frames, roi).reshape(len(lattice), -1)
 
     found = subject.target(coil, roi, clearance_mm=_data.CLEARANCE_MM, didt=_data.DIDT)
     opt_field = subject.simulate(coil, found.pose, _data.DIDT, magnitude=True).magnE
@@ -159,7 +115,7 @@ def run(ctx: _run.Context) -> dict:
         press_t2=press.t2,
         press_n0=press.n0,
         lattice_mm=lattice,
-        objective=objective.reshape(len(lattice), n_angles),
+        objective=objective,
     )
     values = {
         "subject": sid,
@@ -172,7 +128,7 @@ def run(ctx: _run.Context) -> dict:
             "radius_mm": radius_mm,
             "step_mm": SWEEP_STEP_MM,
             "angle_step_deg": angle_deg,
-            "n_angles": n_angles,
+            "n_angles": objective.shape[1],
             "n_placements": len(frames),
         },
         "search": {"tilt_deg": float(found.pose.tilt_deg)},

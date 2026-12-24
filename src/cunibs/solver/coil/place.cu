@@ -48,7 +48,7 @@ struct Candidate {
 };
 
 // The corners (n_tri, 3, 3) and outward normals (n_tri, 3) of the scalp triangles.
-struct Scalp {
+struct ScalpSurface {
     TriVertView<const double> verts;
     Vec3View<const double> normals;
 
@@ -59,7 +59,7 @@ struct Scalp {
 };
 
 // One block per (placement, chunk): the closest triangle in this block's slice of the scan.
-__global__ void place_scan_kernel(const double* __restrict__ centers, Scalp scalp,
+__global__ void place_scan_kernel(const double* __restrict__ centers, ScalpSurface scalp,
                                   Candidate* __restrict__ cand, int n_tri, int n_chunks) {
     using BlockReduce = cub::BlockReduce<Candidate, kBlock>;
     __shared__ typename BlockReduce::TempStorage temp;
@@ -91,7 +91,7 @@ __global__ void place_scan_kernel(const double* __restrict__ centers, Scalp scal
 // One thread per placement: pick the winning chunk candidate, then build that placement's frame.
 __global__ void place_frame_kernel(const double* __restrict__ centers,
                                    const double* __restrict__ handles,
-                                   const double* __restrict__ dists, Scalp scalp,
+                                   const double* __restrict__ dists, ScalpSurface scalp,
                                    const Candidate* __restrict__ cand, double* __restrict__ out,
                                    int* __restrict__ degenerate, int n_pl, int n_chunks) {
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -179,7 +179,7 @@ __global__ void place_frame_kernel(const double* __restrict__ centers,
 // than the disc still has the triangle under the point in it.
 __global__ void __launch_bounds__(kBlock)
     disc_slice_kernel(const double* __restrict__ points, const double* __restrict__ facing,
-                      Scalp scalp, double r2, double* __restrict__ part, int n_tri,
+                      ScalpSurface scalp, double r2, double* __restrict__ part, int n_tri,
                       int n_slices) {
     __shared__ double sh[kBlock];
     const int p = blockIdx.x;
@@ -235,7 +235,7 @@ void launch_disc_normals(const double* points, const double* facing, const doubl
     if (n_points <= 0) return;
     // The slices depend on the scalp alone, so a point's sum does not depend on its batch.
     const int n_slices = cuda::ceil_div(n_tri, kBlock);
-    const Scalp scalp{TriVertView<const double>(verts, n_tri),
+    const ScalpSurface scalp{TriVertView<const double>(verts, n_tri),
                       Vec3View<const double>(tnorm, n_tri)};
     const ScratchBuffer<double> part = scratch_alloc<double>(
         static_cast<std::size_t>(n_points) * n_slices * 3, stream, "disc_normals", "slice sums");
@@ -251,7 +251,7 @@ void launch_place(const double* centers, const double* handles, const double* di
     if (n_pl <= 0) return;
 
     const int n_chunks = scan_chunks(n_pl, n_tri);
-    const Scalp scalp{TriVertView<const double>(verts, n_tri),
+    const ScalpSurface scalp{TriVertView<const double>(verts, n_tri),
                       Vec3View<const double>(tnorm, n_tri)};
 
     const ScratchBuffer<Candidate> cand = scratch_alloc<Candidate>(

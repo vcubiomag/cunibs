@@ -1,6 +1,9 @@
 #pragma once
 #include "core/common.hpp"
 
+#include <array>
+#include <vector>
+
 // Launchers for the coil-side stages: where the coil sits on the scalp, and the field its
 // dipoles induce.
 
@@ -33,74 +36,50 @@ void launch_disc_normals(const double* points, const double* facing, const doubl
                          const double* tnorm, double radius, double* out, int n_points, int n_tri,
                          cudaStream_t stream);
 
-// A lattice across the press axis in the map frame, in mm: node (i, j) sits at
-// (x0 + i step, y0 + j step), and arrays over it are (nx, ny) row-major.
-struct ContactMapGeom {
-    float x0;
-    float y0;
-    float step;
-    int nx;
-    int ny;
+// The scalp's triangles, three corners each in mm in the head's frame, wound so that their normals
+// point out, and a grid of cubic cells of side `size` from `low` over them: cell c holds triangles
+// [cell_ptr[c], cell_ptr[c + 1]), each in the cell of its centroid, cells in C order. sphere is
+// each triangle's centroid and radius about it, and max_radius the largest.
+struct Scalp {
+    const float3* tris;
+    int n_tri;
+    const float4* sphere;
+    const int* cell_ptr;
+    float low[3];
+    float size;
+    int n[3];
+    float max_radius;
 };
 
-// The map frame in world mm: its origin on the scalp, the two axes across the press axis and the
-// outward press axis itself.
-struct ContactFrame {
-    double origin[3];
-    double t1[3];
-    double t2[3];
-    double n0[3];
-};
+// The height of a map node with no scalp under it, below any head.
+inline constexpr float kNoScalp = -1e3f;
 
-// The height along the press axis below which a point comes within clearance of the scalp, at
-// each lattice node (-inf where no scalp lies under it). verts (n_tri, 3, 3) and normals
-// (n_tri, 3) are the scalp in the map frame; bits is (nx * ny) scratch.
-void launch_contact_map(const float* verts, const float* normals, int n_tri,
-                        const ContactMapGeom& g, float clearance, unsigned* bits, float* height,
-                        cudaStream_t stream);
+// height[j * pitch + i], for nodes at step (i, j) - step (n - 1) / 2 across the press axis: the
+// highest point along the axis within `clearance` of the scalp, or kNoScalp. to_map holds the rows
+// of the affine that takes the head's frame to the map's, whose z axis is the press axis.
+void launch_contact_map(const Scalp& scalp, const std::array<float, 12>& to_map, int n, int pitch,
+                        float step, float clearance, float* height, cudaStream_t stream);
 
-// The map's bounds on a lattice of tiles, tile (i, j) centred at (x0, y0) + step (i, j) and taken
-// over the map's nodes within half of it: planes (nx * ny, 4) its plane (height at the centre, the
-// two slopes) and how far the map rises above it, tops (nx * ny) its largest height.
-struct SeatTiles {
-    const float4* planes;
-    const float* tops;
-    ContactMapGeom g;
+// A contact map as a pose reads it: a texture that interpolates between its nodes, a point x mm
+// from the press axis at coordinate inv x + mid. normal_mm is the radius of the disc a pose's local
+// normal is taken over, or 0 for a map whose normal is the press axis everywhere.
+struct MapView {
+    cudaTextureObject_t height;
     float inv;
+    float mid;
+    float normal_mm;
 };
 
-void launch_contact_tiles(const float* height, const ContactMapGeom& g, const ContactMapGeom& t,
-                          int half, float* planes, float* tops, cudaStream_t stream);
-
-// Groups of clusters a pose's seat can open at once.
-constexpr int kMaxSupers = 2048;
-
-// Everything a pose's seat reads: the contact map and its tiles (for clusters, then for groups of
-// them, each tile's window covering a cluster's or a group's box), the unnormalised local normals
-// in the map frame, and the coil's contact points in clusters, the clusters in groups (coil frame,
-// mm). A box is its centre and three half-axis vectors, 12 floats; sup_rep is each group's
-// head-most point.
-struct SeatArgs {
-    const float* height;
-    ContactMapGeom g;
-    float inv_step;
-    SeatTiles tiles[2];
-    const float* nmap;
-    ContactMapGeom ng;
-    const float4* clusters;
-    const int* cl_ptr;
-    const float4* points;
-    const float4* supers;
-    const int* sup_ptr;
-    const int* sup_rep;
-    int n_supers;
+// A coil's contact points, in mm in its own frame.
+struct ContactPoints {
+    const float4* at;
+    int n;
 };
 
-// Frames (n_poses, 4, 4) world mm, seats (n_poses,) and fault flags for poses (n_poses, 5) =
-// (u, v, theta, a, b) seated on the map.
-void launch_contact_pose(const double* params, int n_poses, const ContactFrame& frame,
-                         const SeatArgs& args, double* frames, float* seat, int* flags,
-                         cudaStream_t stream);
+// Where poses (n_poses, 5) = (u, v, theta, a, b) rest on the map: out (n_poses, 3) holds the rows
+// of the affines from the coil's frame to the map's, NaN for a pose that cannot rest.
+void launch_contact_pose(const float* params, int n_poses, const MapView& map,
+                         const ContactPoints& points, float4* out, cudaStream_t stream);
 
 // One level of a graded field lattice in the map frame: node (i, j, k) at
 // (x0, y0, z0) + step (i, j, k), inv = 1 / step, nodes numbered from node_off in C order. Its
@@ -126,67 +105,81 @@ static_assert(sizeof(FieldLevel) == kFieldLevelWords * sizeof(long long));
 // A field node holds n_dir vectors in the map frame.
 constexpr int field_node_floats(int n_dir) { return whole_quads(3 * n_dir); }
 
-// What a pose's functional reads beside its seat's arrays: the coil's dipoles (coil frame, mm and
-// A m^2) and the graded field lattices. fine holds the nodes of the lattices' refinements, NaN
-// where not sampled, and need receives the lattice cells a pose would read, each marked at its
-// lowest corner.
-struct PoseArgs : SeatArgs {
-    const float* dip_pos;
-    const float* dip_mom;
+// What a pose's functional reads: the coil's dipoles (its own frame, mm and A m^2) and the graded
+// field lattices. fine holds the nodes of the lattices' refinements, NaN where not sampled, and
+// need receives the unsampled lattice cells a pose reads, each marked at its lowest corner.
+struct CoilField {
+    const float3* dip_pos;
+    const float3* dip_mom;
     int n_dip;
     const FieldLevel* levels;
     int n_levels;
     float r0;
     const float* fine;
     unsigned char* need;
-    double didt;
+    float didt;
 };
 
-// Contact points that held up a generation's best candidates, which the next one's try first.
-constexpr int kHints = 8;
+// One CMA-ES run, all in mm: the coil's hotspot across the press axis, then the handle angle and
+// the two tilts times the lever. factor is the lower Cholesky factor of cov, width the largest
+// standard deviation of a coordinate. A run whose last generation read unsampled field nodes is
+// `waiting` and repeats that generation at the next call.
+struct EvolveRun {
+    float mean[5];
+    float cov[5][5];
+    float factor[5][5];
+    float path_c[5];
+    float path_s[5];
+    float best_x[5];
+    float best_f;
+    float sigma;
+    float width;
+    int gen;
+    int done;
+    int waiting;
+};
+// The Python side packs a run as this many 4-byte words.
+inline constexpr int kEvolveRunWords = 76;
+static_assert(sizeof(EvolveRun) == kEvolveRunWords * 4);
 
-// n_gen generations of a CMA-ES search in place for each of n_runs runs, lam candidates each, every
-// live run's candidates scored in one launch per generation. A run searches in mm: its hotspot
-// (hx, hy in the coil frame) across the press axis, kept within window, then the handle angle and
-// the two tilts times lever, the tilt kept under cap. mean, path_c, path_s and best_x are
-// (n_runs, 5), cov and its lower Cholesky factor (n_runs, 5, 5), contact (n_runs, kHints), sigma,
-// width, best_f, gen, done and flags (n_runs,); cand (n_runs, lam, 5), score and cand_contact
-// (n_runs, lam) are scratch. Start with cov and factor the identity, the paths 0, best_f -inf,
-// contact -1 and flags 4: a run with flag 4 waits for the nodes its generation reads, whose cells a
-// call with mark marks; sample them, clear the flag, and call again. A run is done when its width,
-// the largest standard deviation of a coordinate, falls below sigma_stop or after max_gen
-// generations. Draws depend on seed, search, the run, its generation and the candidate only.
-void launch_contact_evolve(float* mean, float* sigma, float* cov, float* factor, float* width,
-                           float* path_c, float* path_s, float* best_x, double* best_f, int* gen,
-                           int* done, int* flags, int* contact, float* cand, double* score,
-                           int* cand_contact, int n_runs, int lam, const PoseArgs& args, int n_dir,
-                           bool magnitude, double lever, double cap, double window, double hx,
-                           double hy, double sigma_stop, int max_gen, unsigned seed,
-                           unsigned search, int n_gen, bool mark, cudaStream_t stream);
-
-// A uniform grid of scalp triangles: cells of side size from origin (world mm), n per axis.
-struct ScalpBins {
-    double origin[3];
-    float size;
-    int n[3];
+// How runs search: candidates a generation, the hotspot (hx, hy) in the coil's frame, kept within
+// `window` of the press axis, the tilt kept under `cap`, and the width at which, or the generation
+// after which, a run is done. Draws depend on seed, search, the run, its generation and the
+// candidate only.
+struct EvolveSettings {
+    int population;
+    float lever;
+    float cap;
+    float window;
+    float hx;
+    float hy;
+    float stop_width;
+    int max_gen;
+    unsigned seed;
+    unsigned search;
 };
 
-// For each frame (n_frames, 4, 4) placing the casing triangles (n_casing, 3, 3) (coil-frame mm),
-// each casing triangle's least distance to the scalp triangles (bin-relative mm, binned by
-// cell_ptr / cell_tri, each entry's triangle's bounding sphere (centre, radius) in sphere) and the
-// unit vector from the scalp's closest point to the casing's, out (n_frames, n_casing, 4);
-// distance inf when nothing lies within reach, or for a triangle active (optional) leaves out.
-void launch_casing_clearance(const double* frame, int n_frames, const float* casing,
-                             int n_casing, const float* scalp, const float* scalp_n,
-                             const int* cell_ptr, const int* cell_tri, const float* sphere,
-                             const ScalpBins& bins, float reach, const unsigned char* active,
-                             float* out, cudaStream_t stream);
+// n_gen generations of every live run, in place.
+void launch_contact_evolve(EvolveRun* runs, int n_runs, const EvolveSettings& settings,
+                           const MapView& map, const ContactPoints& points,
+                           const CoilField& field, int n_dir, int n_gen, cudaStream_t stream);
 
-// From the contacts con (n_frames, n_casing, 4) of launch_casing_clearance: each pose's least
-// distance (clear), and for one short of clearance - tol the shortest first-order push clearing
-// its contacts within clearance + reach, added to its frame (moved its length). status: 0 clear,
-// 1 moved, 2 too many contacts for the device (solve on the host), 3 no translation clears it.
-// active (n_casing) then marks the triangles the largest move can bring within clearance + reach.
-void launch_casing_push(const float* con, int n_frames, int n_casing, double clearance,
-                        double reach, double tol, double* frames, int* status, double* moved,
-                        float* clear, unsigned char* active, cudaStream_t stream);
+// A coil's casing triangles, three corners each in mm in its own frame, in poses (n_poses, 3), the
+// rows of the affines from it to the head's.
+struct PosedCasing {
+    const float3* tris;
+    int n_tri;
+    const float4* poses;
+    int n_poses;
+};
+
+// A pose's least distance from the casing to the scalp, inf where that is past the reach it was
+// looked for in, and the shortest translation that, to first order, moves every pair of triangles
+// within that reach at least the clearance apart.
+using CasingPush = std::pair<float, std::array<double, 3>>;
+std::vector<CasingPush> launch_casing_push(const Scalp& scalp, const PosedCasing& casing,
+                                           double clearance, float reach, cudaStream_t stream);
+
+// Lowers within[pose] to the pose's least distance from the casing to the scalp where that is less.
+void launch_casing_distance(const Scalp& scalp, const PosedCasing& casing, float* within,
+                            cudaStream_t stream);

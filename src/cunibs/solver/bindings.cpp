@@ -2,6 +2,7 @@
 #include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
@@ -58,7 +59,8 @@ using Tets = Rows4i;
 using Tris = Dev<int32_t, -1, 3>;
 using TetGradd = Dev<double, -1, 4, 3>;
 using TetGradf = Dev<float, -1, 4, 3>;
-using TriVerts = Dev<double, -1, 3, 3>;
+using TriVertsd = Dev<double, -1, 3, 3>;
+using TriVerts = Dev<float, -1, 3, 3>;
 using Frames = Dev<double, -1, 4, 4>;
 // Affines by their rows.
 using Affines = Dev<float, -1, 3, 4>;
@@ -215,79 +217,6 @@ BlockResult as_tuple(PcgBlockResult r) {
     return {r.iterations, std::move(r.relative_residual), std::move(r.column_iterations)};
 }
 
-// The seat arrays a pose's kernels read, from the arrays its fields point into: geometries are
-// (x0, y0, step), shapes (nx, ny), and the two tile lattices follow each other in planes and tops.
-SeatArgs make_seat_args(const In<f32_1d>& height, const std::array<float, 3>& geom,
-                   const std::array<int, 2>& shape, const In<Rows4f>& planes,
-                   const In<f32_1d>& tops, const std::array<float, 6>& tile_geom,
-                   const std::array<int, 4>& tile_shape, const In<f32_1d>& nmap,
-                   const std::array<float, 3>& ngeom, const std::array<int, 2>& nshape,
-                   const In<Dev<float, -1, 12>>& clusters, const In<i32_1d>& cl_ptr,
-                   const In<Rows4f>& points, const In<Dev<float, -1, 12>>& supers,
-                   const In<i32_1d>& sup_ptr, const In<i32_1d>& sup_rep) {
-    const std::int64_t n0 = static_cast<std::int64_t>(tile_shape[0]) * tile_shape[1];
-    const std::int64_t n1 = static_cast<std::int64_t>(tile_shape[2]) * tile_shape[3];
-    require(static_cast<std::int64_t>(height.shape(0)) ==
-                    static_cast<std::int64_t>(shape[0]) * shape[1] &&
-                static_cast<std::int64_t>(planes.shape(0)) == n0 + n1 &&
-                static_cast<std::int64_t>(tops.shape(0)) == n0 + n1 &&
-                static_cast<std::int64_t>(nmap.shape(0)) ==
-                    static_cast<std::int64_t>(nshape[0]) * nshape[1] * 3 &&
-                nshape[0] >= 2 && nshape[1] >= 2,
-            "seat_args: lattice shape mismatch");
-    require(extent(clusters) > 0 && points.shape(0) > 0,
-            "seat_args: the coil has no contact points");
-    require(cl_ptr.shape(0) == clusters.shape(0) + 1 && sup_ptr.shape(0) == supers.shape(0) + 1 &&
-                sup_rep.shape(0) == supers.shape(0) && supers.shape(0) <= kMaxSupers,
-            "seat_args: cluster mismatch, or more groups than a seat can open");
-    const float4* pl = reinterpret_cast<const float4*>(planes.data());
-    SeatArgs a{};
-    a.height = height.data();
-    a.g = ContactMapGeom{geom[0], geom[1], geom[2], shape[0], shape[1]};
-    a.inv_step = 1.0f / geom[2];
-    a.tiles[0] = SeatTiles{
-        pl, tops.data(),
-        ContactMapGeom{tile_geom[0], tile_geom[1], tile_geom[2], tile_shape[0], tile_shape[1]},
-        1.0f / tile_geom[2]};
-    a.tiles[1] = SeatTiles{
-        pl + n0, tops.data() + n0,
-        ContactMapGeom{tile_geom[3], tile_geom[4], tile_geom[5], tile_shape[2], tile_shape[3]},
-        1.0f / tile_geom[5]};
-    a.nmap = nmap.data();
-    a.ng = ContactMapGeom{ngeom[0], ngeom[1], ngeom[2], nshape[0], nshape[1]};
-    a.clusters = reinterpret_cast<const float4*>(clusters.data());
-    a.cl_ptr = cl_ptr.data();
-    a.points = reinterpret_cast<const float4*>(points.data());
-    a.supers = reinterpret_cast<const float4*>(supers.data());
-    a.sup_ptr = sup_ptr.data();
-    a.sup_rep = sup_rep.data();
-    a.n_supers = extent(supers);
-    return a;
-}
-
-const FieldLevel* field_levels(const In<FieldLevels>& levels) {
-    return reinterpret_cast<const FieldLevel*>(levels.data());
-}
-
-PoseArgs pose_args(const SeatArgs& seat, const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom,
-                   const In<FieldLevels>& levels, float r0, const In<f32_2d>& fine,
-                   const u8_1d& need, int n_dir, double didt) {
-    require(dip_mom.shape(0) == dip_pos.shape(0), "pose_args: dipole mismatch");
-    require(extent(fine, 1) == field_node_floats(n_dir), "pose_args: fine must hold whole nodes");
-    PoseArgs a{};
-    static_cast<SeatArgs&>(a) = seat;
-    a.dip_pos = dip_pos.data();
-    a.dip_mom = dip_mom.data();
-    a.n_dip = extent(dip_pos);
-    a.levels = field_levels(levels);
-    a.n_levels = extent(levels);
-    a.r0 = r0;
-    a.fine = fine.data();
-    a.need = need.data();
-    a.didt = didt;
-    return a;
-}
-
 SourceTree source_tree(const In<Rows4f>& box, const In<Rows4i>& link,
                        const auto& rec, int n_dir) {
     require(link.shape(0) == box.shape(0), "a source tree needs a link for every box");
@@ -302,7 +231,6 @@ NB_MODULE(_solver_ext, m) {
     nb::register_exception_translator(translate_out_of_memory);
     // Compiled-in limits, exported so the Python layer never restates them.
     m.attr("MAX_STAGE_BLOCK") = kMaxStageBlock;
-    m.attr("CONTACT_HINTS") = kHints;
     m.attr("BLOCK_SIZES") =
         std::apply([](auto... w) { return nb::make_tuple(w...); }, kBlockWidths);
 
@@ -748,7 +676,7 @@ NB_MODULE(_solver_ext, m) {
 
     m.def(
         "ray_first_hit",
-        [](const In<Rows3d>& origins, const In<Rows3d>& directions, const In<TriVerts>& verts,
+        [](const In<Rows3d>& origins, const In<Rows3d>& directions, const In<TriVertsd>& verts,
            const f64_1d& out_t, double min_t, Stream stream) {
             const std::size_t n_rays = origins.shape(0);
             require(directions.shape(0) == n_rays,
@@ -1006,7 +934,7 @@ NB_MODULE(_solver_ext, m) {
     m.def(
         "place_transforms",
         [](const In<Rows3d>& centers, const std::optional<In<Rows3d>>& handles,
-           const In<f64_1d>& dists, const In<TriVerts>& verts, const In<Rows3d>& tnorm,
+           const In<f64_1d>& dists, const In<TriVertsd>& verts, const In<Rows3d>& tnorm,
            const Frames& out, const std::optional<i32_1d>& degenerate, Stream stream) {
             const std::size_t n_pl = centers.shape(0);
             const std::size_t n_tri = verts.shape(0);
@@ -1028,7 +956,7 @@ NB_MODULE(_solver_ext, m) {
 
     m.def(
         "disc_normals",
-        [](const In<Rows3d>& points, const In<Rows3d>& facing, const In<TriVerts>& verts,
+        [](const In<Rows3d>& points, const In<Rows3d>& facing, const In<TriVertsd>& verts,
            const In<Rows3d>& tnorm, double radius, const Rows3d& out, Stream stream) {
             require(facing.shape(0) == points.shape(0) && out.shape(0) == points.shape(0),
                     "disc_normals: facing and out must be per point");
@@ -1042,86 +970,76 @@ NB_MODULE(_solver_ext, m) {
         "out (P, 3): the area-weighted normals of the scalp triangles facing along each point's "
         "direction whose closest point to it lies within radius, summed in a fixed order.");
 
+    nb::class_<Scalp>(m, "Scalp", "The scalp's triangles and the grid that finds those near.")
+        .def(
+            "__init__",
+            [](Scalp* self, const In<TriVerts>& tris, const In<Rows4f>& sphere,
+               const In<i32_1d>& cell_ptr, const std::array<float, 3>& low, float size,
+               const std::array<int, 3>& shape, float max_radius) {
+                require(sphere.shape(0) == tris.shape(0) &&
+                            static_cast<std::int64_t>(cell_ptr.shape(0)) ==
+                                static_cast<std::int64_t>(shape[0]) * shape[1] * shape[2] + 1,
+                        "Scalp: needs a sphere per triangle and an offset per cell");
+                new (self) Scalp{rows<float3>(tris),
+                                 extent(tris),
+                                 rows<float4>(sphere),
+                                 cell_ptr.data(),
+                                 {low[0], low[1], low[2]},
+                                 size,
+                                 {shape[0], shape[1], shape[2]},
+                                 max_radius};
+            },
+            dev("tris"), dev("sphere"), dev("cell_ptr"), nb::arg("low"), nb::arg("size"),
+            nb::arg("shape"), nb::arg("max_radius"), nb::keep_alive<1, 2>(), nb::keep_alive<1, 3>(),
+            nb::keep_alive<1, 4>(),
+            "tris (T, 3, 3) in the order of the cells of side size from low that hold their "
+            "centroids, sphere (T, 4) their centroids and radii, cell_ptr where each cell's "
+            "start.");
+
     m.def(
         "contact_map",
-        [](const In<Dev<float, -1, 3, 3>>& verts, const In<Rows3f>& normals, float x0, float y0,
-           float step, int nx, int ny, float clearance, const u32_1d& bits, const f32_1d& height,
-           Stream stream) {
-            const std::int64_t n = static_cast<std::int64_t>(nx) * ny;
-            require(nx >= 2 && ny >= 2 && step > 0.0f, "contact_map: lattice needs 2x2 nodes");
-            require(normals.shape(0) == verts.shape(0), "contact_map: one normal per triangle");
-            require(static_cast<std::int64_t>(bits.shape(0)) == n &&
-                        static_cast<std::int64_t>(height.shape(0)) == n,
-                    "contact_map: bits and height must be (nx * ny,)");
-            launch_contact_map(verts.data(), normals.data(), extent(verts),
-                               ContactMapGeom{x0, y0, step, nx, ny}, clearance, bits.data(),
+        [](const Scalp& scalp, const std::array<float, 12>& to_map, float step, float clearance,
+           const f32_2d& height, Stream stream) {
+            require(height.shape(0) <= height.shape(1) && step > 0.0f,
+                    "contact_map: height must hold a square lattice in padded rows");
+            launch_contact_map(scalp, to_map, extent(height), extent(height, 1), step, clearance,
                                height.data(), stream);
         },
-        native_call, dev("verts"), dev("normals"), nb::arg("x0"), nb::arg("y0"), nb::arg("step"),
-        nb::arg("nx"), nb::arg("ny"), nb::arg("clearance"), dev("bits"), dev("height"),
-        nb::arg("stream"),
-        "Height along the press axis of the scalp thickened by clearance, at each node of an "
-        "(nx, ny) lattice across it; the scalp triangles and normals in the map frame (mm).");
+        native_call, nb::arg("scalp"), nb::arg("to_map"), nb::arg("step"), nb::arg("clearance"),
+        dev("height"), nb::arg("stream"),
+        "Raises height, (n, pitch) starting at NO_SCALP, to the highest point along the press axis "
+        "within clearance of the scalp at each node of an n by n lattice about it; to_map takes "
+        "the head's frame to the map's.");
+    m.attr("NO_SCALP") = kNoScalp;
 
-    m.def(
-        "contact_tiles",
-        [](const In<f32_1d>& height, const std::array<float, 3>& geom,
-           const std::array<int, 2>& shape, const std::array<float, 3>& tile_geom,
-           const std::array<int, 2>& tile_shape, int half, const Rows4f& planes, const f32_1d& tops,
-           Stream stream) {
-            const std::int64_t n = static_cast<std::int64_t>(tile_shape[0]) * tile_shape[1];
-            require(static_cast<std::int64_t>(height.shape(0)) ==
-                            static_cast<std::int64_t>(shape[0]) * shape[1] &&
-                        static_cast<std::int64_t>(planes.shape(0)) == n &&
-                        static_cast<std::int64_t>(tops.shape(0)) == n && half >= 1,
-                    "contact_tiles: lattice shape mismatch");
-            launch_contact_tiles(height.data(),
-                                 ContactMapGeom{geom[0], geom[1], geom[2], shape[0], shape[1]},
-                                 ContactMapGeom{tile_geom[0], tile_geom[1], tile_geom[2],
-                                                tile_shape[0], tile_shape[1]},
-                                 half, planes.data(), tops.data(), stream);
-        },
-        native_call, dev("height"), nb::arg("geom"), nb::arg("shape"), nb::arg("tile_geom"),
-        nb::arg("tile_shape"), nb::arg("half"), dev("planes"), dev("tops"), nb::arg("stream"),
-        "The map's bounds over tiles of half nodes about each centre: planes (T, 4) = (height at "
-        "the centre, slopes, rise above the plane), tops (T,) the largest height.");
+    nb::class_<MapView>(m, "MapView", "A contact map as the pose kernels read it.")
+        .def(nb::init<cudaTextureObject_t, float, float, float>(), nb::arg("height"),
+             nb::arg("inv"), nb::arg("mid"), nb::arg("normal_mm"),
+             "height is a texture object that interpolates the map, x mm from the press axis at "
+             "coordinate inv x + mid. A pose's tilt is from the scalp's normal over a disc of "
+             "radius normal_mm, or from the press axis where that is 0.");
 
-    // The two packs point into device arrays, which the pack keeps alive.
-    nb::class_<SeatArgs>(m, "SeatArgs",
-                         "A contact map and a coil's contact points, as the pose kernels read "
-                         "them.");
-    m.def("seat_args", &make_seat_args, dev("height"), nb::arg("geom"), nb::arg("shape"),
-          dev("planes"), dev("tops"), nb::arg("tile_geom"), nb::arg("tile_shape"), dev("nmap"),
-          nb::arg("ngeom"), nb::arg("nshape"), dev("clusters"), dev("cl_ptr"), dev("points"),
-          dev("supers"), dev("sup_ptr"), dev("sup_rep"), nb::keep_alive<0, 1>(),
-          nb::keep_alive<0, 4>(), nb::keep_alive<0, 5>(), nb::keep_alive<0, 8>(),
-          nb::keep_alive<0, 11>(), nb::keep_alive<0, 12>(), nb::keep_alive<0, 13>(),
-          nb::keep_alive<0, 14>(), nb::keep_alive<0, 15>(), nb::keep_alive<0, 16>(),
-          "The seat arrays of a contact map (height, planes, tops, nmap and their lattices) and "
-          "a coil's contact clusters.");
+    nb::class_<ContactPoints>(m, "ContactPoints", "A coil's contact points.")
+        .def(
+            "__init__",
+            [](ContactPoints* self, const In<Rows4f>& at) {
+                new (self) ContactPoints{rows<float4>(at), extent(at)};
+            },
+            dev("at"), nb::keep_alive<1, 2>(),
+            "at (N, 4) holds the points in mm in the coil's frame; the last column is not read.");
 
     m.def(
         "contact_pose",
-        [](const In<Dev<double, -1, 5>>& params, const std::array<double, 12>& frame,
-           const SeatArgs& seat_args, const Frames& frames, const f32_1d& seat,
-           const i32_1d& flags, Stream stream) {
-            const std::size_t n = params.shape(0);
-            require(frames.shape(0) == n && seat.shape(0) == n && flags.shape(0) == n,
-                    "contact_pose: frames, seat and flags must be per pose");
-            ContactFrame f{};
-            for (int i = 0; i < 3; ++i) {
-                f.origin[i] = frame[i];
-                f.t1[i] = frame[3 + i];
-                f.t2[i] = frame[6 + i];
-                f.n0[i] = frame[9 + i];
-            }
-            launch_contact_pose(params.data(), narrow(n), f, seat_args, frames.data(), seat.data(),
-                                flags.data(), stream);
+        [](const In<Dev<float, -1, 5>>& params, const MapView& map, const ContactPoints& points,
+           const Affines& out, Stream stream) {
+            require(out.shape(0) == params.shape(0), "contact_pose: out must be per pose");
+            launch_contact_pose(params.data(), extent(params), map, points, rows<float4>(out),
+                                stream);
         },
-        native_call, dev("params"), nb::arg("frame"), nb::arg("seat_args"), dev("frames"),
-        dev("seat"), dev("flags"), nb::arg("stream"),
-        "World frames (P, 4, 4), seats (P,) and fault flags (P,) of poses (P, 5) = (u, v, theta, "
-        "a, b) resting on a contact map. frame is the map frame: origin, t1, t2, n0.");
+        native_call, dev("params"), nb::arg("map"), nb::arg("points"), dev("out"),
+        nb::arg("stream"),
+        "Where poses (P, 5) = (u, v, theta, a, b) of a coil with these contact points rest: out "
+        "(P, 3, 4) takes its frame to the map's, NaN where the pose cannot rest.");
 
     m.attr("TREE_DEPTH") = kTreeDepth;
     m.attr("TREE_EQUIVALENTS") = kTreeEquivalents;
@@ -1187,46 +1105,34 @@ NB_MODULE(_solver_ext, m) {
         "are read, and clear need. to_tree holds the rows of the affine from the lattices' frame "
         "to mm about the tree's centre.");
 
+    m.attr("EVOLVE_RUN_WORDS") = kEvolveRunWords;
+    nb::class_<EvolveSettings>(m, "EvolveSettings", "How a search's runs draw and stop.")
+        .def(nb::init<int, float, float, float, float, float, float, int, unsigned, unsigned>(),
+             nb::kw_only(), nb::arg("population"), nb::arg("lever"), nb::arg("cap"),
+             nb::arg("window"), nb::arg("hx"), nb::arg("hy"), nb::arg("stop_width"),
+             nb::arg("max_gen"), nb::arg("seed"), nb::arg("search"));
+
     m.def(
         "contact_evolve",
-        [](const Dev<float, -1, 5>& mean, const f32_1d& sigma, const Dev<float, -1, 5, 5>& cov,
-           const Dev<float, -1, 5, 5>& factor, const f32_1d& width, const Dev<float, -1, 5>& path_c,
-           const Dev<float, -1, 5>& path_s, const Dev<float, -1, 5>& best_x, const f64_1d& best_f,
-           const i32_1d& gen, const i32_1d& done, const i32_1d& flags,
-           const Dev<int32_t, -1, kHints>& contact, const Dev<float, -1, -1, 5>& cand,
-           const f64_2d& score, const Dev<int32_t, -1, -1>& cand_contact,
-           const SeatArgs& seat_args, const In<Rows3f>& dip_pos, const In<Rows3f>& dip_mom, const In<FieldLevels>& levels, float r0,
-           const In<f32_2d>& fine, const u8_1d& need, int n_dir, double didt, bool magnitude,
-           double lever, double cap, const std::array<double, 3>& window, double sigma_stop,
-           int max_gen, unsigned seed, unsigned search, int n_gen, bool mark, Stream stream) {
-            const std::size_t n = mean.shape(0);
-            const std::size_t lam = score.shape(1);
-            require(sigma.shape(0) == n && cov.shape(0) == n && factor.shape(0) == n &&
-                        width.shape(0) == n && path_c.shape(0) == n && path_s.shape(0) == n &&
-                        best_x.shape(0) == n && best_f.shape(0) == n && gen.shape(0) == n &&
-                        done.shape(0) == n && flags.shape(0) == n && contact.shape(0) == n &&
-                        cand.shape(0) == n && score.shape(0) == n && cand_contact.shape(0) == n,
-                    "contact_evolve: state arrays must be per run");
-            require(cand.shape(1) == lam && cand_contact.shape(1) == lam,
-                    "contact_evolve: cand, score and cand_contact must hold one generation");
-            const PoseArgs a =
-                pose_args(seat_args, dip_pos, dip_mom, levels, r0, fine, need, n_dir, didt);
-            launch_contact_evolve(
-                mean.data(), sigma.data(), cov.data(), factor.data(), width.data(), path_c.data(),
-                path_s.data(), best_x.data(), best_f.data(), gen.data(), done.data(), flags.data(),
-                contact.data(), cand.data(), score.data(), cand_contact.data(), narrow(n),
-                narrow(lam), a, n_dir, magnitude, lever, cap, window[0], window[1], window[2],
-                sigma_stop, max_gen, seed, search, n_gen, mark, stream);
+        [](const Dev<int32_t, -1, kEvolveRunWords>& runs, const EvolveSettings& settings,
+           const MapView& map, const ContactPoints& points, const In<Rows3f>& dip_pos,
+           const In<Rows3f>& dip_mom, const In<FieldLevels>& levels, float r0,
+           const In<f32_2d>& fine, const u8_1d& need, int n_dir, float didt, int n_gen,
+           Stream stream) {
+            require(dip_mom.shape(0) == dip_pos.shape(0) &&
+                        extent(fine, 1) == field_node_floats(n_dir),
+                    "contact_evolve: shape mismatch");
+            const CoilField field{rows<float3>(dip_pos),    rows<float3>(dip_mom), extent(dip_pos),
+                                  rows<FieldLevel>(levels), extent(levels),        r0,
+                                  fine.data(),              need.data(),           didt};
+            launch_contact_evolve(rows<EvolveRun>(runs), extent(runs), settings, map, points, field,
+                                  n_dir, n_gen, stream);
         },
-        native_call, dev("mean"), dev("sigma"), dev("cov"), dev("factor"), dev("width"),
-        dev("path_c"), dev("path_s"), dev("best_x"), dev("best_f"), dev("gen"), dev("done"),
-        dev("flags"), dev("contact"), dev("cand"), dev("score"), dev("cand_contact"),
-        nb::arg("seat_args"), dev("dip_pos"), dev("dip_mom"), dev("levels"), nb::arg("r0"), dev("fine"), dev("need"), nb::arg("n_dir"),
-        nb::arg("didt"), nb::arg("magnitude"), nb::arg("lever"), nb::arg("cap"), nb::arg("window"),
-        nb::arg("sigma_stop"), nb::arg("max_gen"), nb::arg("seed"), nb::arg("search"),
-        nb::arg("n_gen"), nb::arg("mark"), nb::arg("stream"),
-        "n_gen CMA-ES generations in place for runs (R,), each generation's candidates in one "
-        "launch; with mark, the waiting runs' candidates mark the cells they read.");
+        native_call, dev("runs"), nb::arg("settings"), nb::arg("map"), nb::arg("points"),
+        dev("dip_pos"), dev("dip_mom"), dev("levels"), nb::arg("r0"), dev("fine"), dev("need"),
+        nb::arg("n_dir"), nb::arg("didt"), nb::arg("n_gen"), nb::arg("stream"),
+        "n_gen CMA-ES generations in place for each live run, a run packed as EVOLVE_RUN_WORDS "
+        "words. A run that reads an unsampled node marks its cell in need and waits.");
 
     m.def(
         "adjoint_records",
@@ -1256,49 +1162,29 @@ NB_MODULE(_solver_ext, m) {
 
     m.def(
         "casing_push",
-        [](const In<Dev<float, -1, -1, 4>>& con, const Frames& frames, double clearance,
-           double reach, double tol, const i32_1d& status, const f64_1d& moved,
-           const f32_1d& clear, const u8_1d& active, Stream stream) {
-            const std::size_t p = con.shape(0);
-            require(frames.shape(0) == p && status.shape(0) == p && moved.shape(0) == p &&
-                        clear.shape(0) == p && active.shape(0) == con.shape(1),
-                    "casing_push: shape mismatch");
-            launch_casing_push(con.data(), narrow(p), narrow(con.shape(1)), clearance, reach, tol,
-                               frames.data(), status.data(), moved.data(), clear.data(),
-                               active.data(), stream);
+        [](const Scalp& scalp, const In<TriVerts>& casing,
+           const In<Affines>& poses, double clearance, float reach, Stream stream) {
+            const PosedCasing posed{rows<float3>(casing), extent(casing), rows<float4>(poses),
+                                    extent(poses)};
+            return launch_casing_push(scalp, posed, clearance, reach, stream);
         },
-        native_call, dev("con"), dev("frames"), nb::arg("clearance"), nb::arg("reach"),
-        nb::arg("tol"), dev("status"), dev("moved"), dev("clear"), dev("active"),
-        nb::arg("stream"),
-        "Each pose's least casing distance, and for one short of clearance - tol the shortest "
-        "push clearing its contacts, added to its frame; status 0 clear, 1 moved, 2 host must "
-        "solve, 3 none clears. active marks the triangles worth the next pass.");
+        native_call, nb::arg("scalp"), dev("casing"), dev("poses"), nb::arg("clearance"),
+        nb::arg("reach"), nb::arg("stream"),
+        "For each pose (P, 3, 4) of the casing triangles, their least distance to the scalp, inf "
+        "past reach, and the shortest translation that to first order moves every pair of "
+        "triangles within reach at least clearance apart.");
 
     m.def(
-        "casing_clearance",
-        [](const In<Frames>& frame, const In<Dev<float, -1, 3, 3>>& casing,
-           const In<Dev<float, -1, 3, 3>>& scalp, const In<Rows3f>& scalp_n,
-           const In<i32_1d>& cell_ptr, const In<i32_1d>& cell_tri, const In<Rows4f>& sphere,
-           const std::array<double, 3>& origin, float size, const std::array<int, 3>& n,
-           float reach, const std::optional<In<u8_1d>>& active, const Dev<float, -1, -1, 4>& out,
-           Stream stream) {
-            require(static_cast<std::int64_t>(cell_ptr.shape(0)) ==
-                        static_cast<std::int64_t>(n[0]) * n[1] * n[2] + 1 &&
-                        out.shape(0) == frame.shape(0) && out.shape(1) == casing.shape(0) &&
-                        scalp_n.shape(0) == scalp.shape(0) &&
-                        sphere.shape(0) == cell_tri.shape(0) &&
-                        (!active || active->shape(0) == casing.shape(0)),
-                    "casing_clearance: shape mismatch");
-            require(frame.shape(0) <= kMaxGridRows, "casing_clearance: at most 65535 frames a call");
-            ScalpBins bins{{origin[0], origin[1], origin[2]}, size, {n[0], n[1], n[2]}};
-            launch_casing_clearance(frame.data(), extent(frame), casing.data(), extent(casing),
-                                    scalp.data(), scalp_n.data(), cell_ptr.data(), cell_tri.data(),
-                                    sphere.data(), bins, reach, data_or_null(active), out.data(),
-                                    stream);
+        "casing_distance",
+        [](const Scalp& scalp, const In<TriVerts>& casing,
+           const In<Affines>& poses, const f32_1d& within, Stream stream) {
+            require(within.shape(0) == poses.shape(0), "casing_distance: within must be per pose");
+            const PosedCasing posed{rows<float3>(casing), extent(casing), rows<float4>(poses),
+                                    extent(poses)};
+            launch_casing_distance(scalp, posed, within.data(), stream);
         },
-        native_call, dev("frame"), dev("casing"), dev("scalp"), dev("scalp_n"), dev("cell_ptr"),
-        dev("cell_tri"), dev("sphere"), nb::arg("origin"), nb::arg("size"), nb::arg("n"),
-        nb::arg("reach"), dev("active"), dev("out"), nb::arg("stream"),
-        "Each casing triangle's least distance (mm) to the scalp in each pose, and the unit "
-        "vector from the scalp's closest point to its own, (P, T, 4).");
+        native_call, nb::arg("scalp"), dev("casing"), dev("poses"), dev("within"),
+        nb::arg("stream"),
+        "Lowers within (P,) to each pose's least distance from the casing triangles to the scalp "
+        "where that is less.");
 }

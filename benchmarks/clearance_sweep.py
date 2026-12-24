@@ -35,7 +35,7 @@ def _subject(subject, path, coils, labels) -> list[dict]:
             Placement(label, _data.HANDLE_ANGLE_DEG, clearance_mm=c) for c in CLEARANCES_MM
         ]
         for name, coil in coils:
-            poses, _ = place_sites(subject.context, coil, sites, cap, fiducials)
+            poses = place_sites(subject.context, coil, sites, cap, fiducials)
             objective = _objective.forward_objective(
                 subject, coil, np.stack([p.matrix for p in poses]), roi
             )

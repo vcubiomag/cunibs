@@ -30,8 +30,7 @@ class TargetedPlacement:
     along the target direction or the magnitude.
 
     ``search`` is the raw :class:`~cunibs.placement.search.ContactSearch`: every run's best pose,
-    how many runs agree with the returned one, the surrogate objective, the window and the stage
-    timings.
+    how many runs agree with the returned one, the surrogate objective and the window.
     """
 
     pose: CoilPose

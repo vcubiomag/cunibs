@@ -111,10 +111,9 @@ def placements(
         for label in labels
         for a in angles_deg
     ]
-    poses, _ = place_sites(
+    return place_sites(
         subject.context, coil, sites, read_cap(cap_path), read_fiducials(cap_path)
     )
-    return poses
 
 
 def solve(context, coil, placements, didt: float = DIDT, **kwargs) -> list:

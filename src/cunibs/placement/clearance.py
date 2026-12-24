@@ -14,18 +14,15 @@ import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import cupy as cp
 import numpy as np
 
 from cunibs.placement.contact import (
     CERTIFY_TOL_MM,
     MAX_REACH_MM,
     PressFrame,
-    casing_contacts,
-    casing_triangles,
+    casing_distances,
     certify_frames,
-    contact_clusters,
-    contact_frames,
+    contact_seats,
 )
 from cunibs.placement.pose import CoilIntersectsHeadWarning, CoilPose
 from cunibs.placement.rest import axis_map
@@ -63,16 +60,11 @@ def axis_lifts(
     """How far each pose's coil must move out along its own axis for its casing samples to clear
     the scalp by ``clearance_mm``, negative where it could move in; ``-inf`` where nothing on
     the scalp lies under any sample."""
-    clusters = contact_clusters(coil)
-    seats = []
-    for m in matrices:
-        cmap = axis_map(ctx, _axis_frame(m), clusters, clearance_mm)
-        _, seat, flags = contact_frames(cmap, clusters, cp.zeros((1, 5)))
-        seats.append(cp.where(flags != 0, cp.nan, seat.astype(cp.float64)))
-    lift = cp.asnumpy(cp.concatenate(seats))
-    if np.isnan(lift).any():
-        raise AssertionError("a pose's contact map does not cover its own casing")
-    return lift
+    seat = [
+        contact_seats(axis_map(ctx, coil, _axis_frame(m), clearance_mm), coil, np.zeros(5))[0]
+        for m in matrices
+    ]
+    return np.nan_to_num(np.array(seat, dtype=np.float64), nan=-np.inf)
 
 
 def pose_clearances(
@@ -86,12 +78,12 @@ def pose_clearances(
     the head, or a pose whose z axis points out of the head, which reads as the head's depth."""
     matrices = np.asarray(matrices, dtype=np.float64).reshape(-1, 4, 4)
     out = -axis_lifts(ctx, coil, matrices, 0.0)
-    clear = np.flatnonzero(out >= 0.0)
-    if clear.size:
-        # The casing samples are within the axial gap of the scalp, so the exact distance is too.
-        reach = float(min(np.max(out[clear]) + 1.0, MAX_REACH_MM))
-        con = casing_contacts(ctx, casing_triangles(coil), cp.asarray(matrices[clear]), reach)
-        out[clear] = cp.asnumpy(con[..., 0].min(axis=1)).astype(np.float64)
+    clear = out >= 0.0
+    if clear.any():
+        # The casing's samples are within the axial gap of the scalp, so the exact distance is too,
+        # to the map's interpolation.
+        within = np.minimum(out[clear] + 1.0, MAX_REACH_MM)
+        out[clear] = casing_distances(ctx, coil, matrices[clear], within)
     return out
 
 
@@ -111,13 +103,9 @@ def seat_poses(
         )
     moved = matrices.copy()
     moved[:, :3, 3] -= lift[:, None] * matrices[:, :3, 2]
-    certified, clear = certify_frames(
-        ctx, casing_triangles(coil), clearance_mm, cp.asarray(moved)
-    )
-    certified = cp.asnumpy(certified)
     return [
-        CoilPose._placed(certified[i], float(clear[i]), certified=(coil, ctx))
-        for i in range(len(poses))
+        CoilPose._placed(frame, clear, certified=(coil, ctx))
+        for frame, clear in zip(*certify_frames(ctx, coil, clearance_mm, moved), strict=True)
     ]
 
 

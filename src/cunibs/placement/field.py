@@ -22,34 +22,22 @@ import numpy as np
 
 from cunibs._common import weak_cache
 from cunibs.adm.reciprocity import THETA_RANK
-from cunibs.placement.contact import native_seat
 from cunibs.placement.equivalent import equivalent_dipoles
-from cunibs.solver import (
-    CONTACT_HINTS,
-    LATTICE_BLOCK,
-    contact_evolve,
-    field_node_floats,
-    lattice_sample,
-)
+from cunibs.solver import LATTICE_BLOCK, NO_SCALP, field_node_floats, lattice_sample
 
 if TYPE_CHECKING:
-    import numpy.typing as npt
-
     from cunibs.adm.reciprocity import ReciprocityField
     from cunibs.coil import Coil
-    from cunibs.placement.contact import ContactClusters, ContactMap
+    from cunibs.placement.contact import ContactMap
 
 STEP0_MM = 4.0
 R0_MM = 40.0
 
-# The fault flag of a run whose generation read an unsampled node, beside contact's.
-UNSAMPLED = 4
-
 
 # One level as the native code reads it (FieldLevel): node (i, j, k) sits at
 # (x0, y0, z0) + step (i, j, k), and its nodes, its refinement's and its blocks of LATTICE_BLOCK
-# nodes a side are numbered from the three offsets. The origin is stored in fp32 so that the sampler and
-# the poses place a node at the same point.
+# nodes a side are numbered from the three offsets. The origin is stored in fp32 so that the
+# sampler and the poses place a node at the same point.
 LEVEL = np.dtype(
     [
         ("x0", np.float32),
@@ -109,8 +97,8 @@ def graded_field(
     """Empty lattices covering every dipole a pose within ``window_mm`` of the press axis can put
     within ``reach_mm`` of its origin."""
     rho_max = window_mm + reach_mm
-    # The lowest and highest scalp the coil can be over; the map holds -inf where there is none.
-    lowest = cp.where(cp.isfinite(cmap.height), cmap.height, cp.inf).min()
+    # The lowest and highest scalp the coil can be over.
+    lowest = cp.where(cmap.height > NO_SCALP, cmap.height, cp.inf).min()
     low, high = cp.asnumpy(cp.stack([lowest, cmap.height.max()])).tolist()
     levels = np.zeros(max(1, math.ceil(math.log2(1.0 + rho_max / R0_MM))), dtype=LEVEL)
     nodes = fine = blocks = 0
@@ -162,106 +150,4 @@ def coil_arrays(coil: Coil) -> CoilArrays:
         pos=cp.asarray(pos, dtype=cp.float32),
         mom=cp.asarray(mom, dtype=cp.float32),
         reach_mm=float(np.linalg.norm(pos, axis=1).max()),
-    )
-
-
-def _pose_args(fld: GradedField, clusters: ContactClusters, dipoles: CoilArrays, didt: float):
-    return (
-        native_seat(fld.cmap, clusters),
-        dipoles.pos,
-        dipoles.mom,
-        fld.levels,
-        R0_MM,
-        fld.fine,
-        fld.need,
-        fld.recip.n_directions,
-        float(didt),
-    )
-
-
-# A run's state in the solver's order.
-_STATE = (
-    "mean",
-    "sigma",
-    "cov",
-    "factor",
-    "width",
-    "path_c",
-    "path_s",
-    "best_x",
-    "best_f",
-    "gen",
-    "done",
-    "flags",
-    "contact",
-    "cand",
-    "score",
-    "cand_contact",
-)
-
-
-def evolve_state(
-    means: npt.ArrayLike, sigma_mm: float, population: int
-) -> dict[str, cp.ndarray]:
-    """The state of one CMA-ES run per row of ``means`` ``(R, 5)``, each an isotropic distribution
-    of standard deviation ``sigma_mm`` in search coordinates, waiting for its first generation's
-    nodes."""
-    mean = cp.array(means, dtype=cp.float32, order="C").reshape(-1, 5)
-    n = int(mean.shape[0])
-    eye = cp.ascontiguousarray(cp.broadcast_to(cp.eye(5, dtype=cp.float32), (n, 5, 5)))
-    return {
-        "mean": mean,
-        "sigma": cp.full(n, float(sigma_mm), dtype=cp.float32),
-        "cov": eye.copy(),
-        "factor": eye,
-        "width": cp.full(n, float(sigma_mm), dtype=cp.float32),
-        "path_c": cp.zeros((n, 5), dtype=cp.float32),
-        "path_s": cp.zeros((n, 5), dtype=cp.float32),
-        "best_x": mean.copy(),
-        "best_f": cp.full(n, -cp.inf),
-        "gen": cp.zeros(n, dtype=cp.int32),
-        "done": cp.zeros(n, dtype=cp.int32),
-        "flags": cp.full(n, UNSAMPLED, dtype=cp.int32),
-        "contact": cp.full((n, CONTACT_HINTS), -1, dtype=cp.int32),
-        "cand": cp.empty((n, population, 5), dtype=cp.float32),
-        "score": cp.empty((n, population)),
-        "cand_contact": cp.empty((n, population), dtype=cp.int32),
-    }
-
-
-def evolve_poses(
-    fld: GradedField,
-    clusters: ContactClusters,
-    dipoles: CoilArrays,
-    state: dict[str, cp.ndarray],
-    didt: float,
-    magnitude: bool,
-    lever_mm: float,
-    cap_rad: float,
-    window_mm: float,
-    hotspot: npt.ArrayLike,
-    sigma_stop_mm: float,
-    max_gen: int,
-    seed: int,
-    search: int,
-    n_gen: int,
-    mark: bool = False,
-) -> None:
-    """Run ``n_gen`` CMA-ES generations on ``state`` (see :func:`evolve_state`) in place. A run
-    whose generation reads an unsampled node sets its flag to :data:`UNSAMPLED` and waits; with
-    ``mark`` the waiting runs mark what they read instead, for :meth:`GradedField.sample_needed`."""
-    contact_evolve(
-        *(state[k] for k in _STATE),
-        *_pose_args(fld, clusters, dipoles, didt),
-        bool(magnitude),
-        float(lever_mm),
-        float(cap_rad),
-        (float(window_mm), float(np.asarray(hotspot)[0]), float(np.asarray(hotspot)[1])),
-        float(sigma_stop_mm),
-        int(max_gen),
-        int(seed),
-        int(search),
-        int(n_gen),
-        bool(mark),
-        cp.cuda.get_current_stream().ptr,
     )

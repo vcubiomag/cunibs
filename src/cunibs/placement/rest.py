@@ -15,20 +15,18 @@ exact casing triangles.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import cupy as cp
 import numpy as np
 
 from cunibs.placement.contact import (
     ContactMap,
     PressFrame,
     build_contact_map,
-    casing_triangles,
     certify_frames,
-    contact_clusters,
+    coil_reach_mm,
     contact_frames,
+    contact_seats,
     press_frames,
 )
 from cunibs.placement.pose import (
@@ -46,20 +44,19 @@ if TYPE_CHECKING:
 
     from cunibs.coil import Coil
     from cunibs.fem.solve import SolverContext
-    from cunibs.placement.contact import ContactClusters
 
 # The opening grid's tilt step, and how many of its local minima are searched from. A rest in a
 # narrow valley of the seat height between two contacts lies between grid tilts, and a search on a
 # square lattice stalls in such a valley wherever no lattice direction runs along it. So each
 # start refines a profile instead: on 2 _PROFILE + 1 tilts a along one axis, the lowest seat
-# over 2 _PROFILE + 1 tilts b across it, centred on the valley the level before traced. Each
-# level divides the step by _ZOOM, from the grid's to _MIN_STEP_DEG, so its window spans
-# _PROFILE / _ZOOM steps of the level before on either side.
+# over 2 _PROFILE + 1 tilts b across it, centred on the valley the level before traced. Each of the
+# _LEVELS divides the step by _ZOOM, so its window spans _PROFILE / _ZOOM steps of the level before
+# on either side; the last step, 0.004 degrees, moves a coil's rim by under 10 um.
 _GRID_DEG = 1.0
 _STARTS = 2
 _PROFILE = 16
 _ZOOM = 4
-_MIN_STEP_DEG = 1e-3
+_LEVELS = 4
 # Within this distance of the midsagittal plane a site given as a point counts as on the midline.
 MIDLINE_MM = 5.0
 # A posterior direction shorter than this fraction of the site's distance from the ear axis is
@@ -68,87 +65,62 @@ _POSTERIOR_MIN = 0.05
 
 
 def axis_map(
-    ctx: SolverContext, frame: PressFrame, clusters: ContactClusters, clearance_mm: float
+    ctx: SolverContext, coil: Coil, frame: PressFrame, clearance_mm: float
 ) -> ContactMap:
     """The contact map along ``frame``'s press axis, wide enough for a coil whose origin stays on
-    the axis, with the press axis itself as the scalp normal everywhere, so a pose's tilt is
-    measured from that axis."""
-    return build_contact_map(ctx, frame, clearance_mm, clusters.margin_mm, None, clusters)
-
-
-def _seats(cmap: ContactMap, clusters: ContactClusters, theta: float, ab: cp.ndarray):
-    params = cp.zeros((int(ab.shape[0]), 5), dtype=cp.float64)
-    params[:, 2] = theta
-    params[:, 3:] = ab
-    return contact_frames(cmap, clusters, params)
+    the axis, a pose's tilt on it measured from that axis."""
+    return build_contact_map(ctx, frame, clearance_mm, coil_reach_mm(coil), normal_mm=0.0)
 
 
 def rest_tilt(
-    cmap: ContactMap, clusters: ContactClusters, theta: float, max_tilt_deg: float
-) -> tuple[cp.ndarray, cp.ndarray, cp.ndarray]:
+    cmap: ContactMap, coil: Coil, theta: float, max_tilt_deg: float
+) -> npt.NDArray[np.float64]:
     """The tilt ``(a, b)`` in radians, within ``max_tilt_deg``, at which the coil with its origin
-    on the press axis and handle angle ``theta`` sits lowest; with its frame and a fault flag,
-    nonzero when any pose scored faulted, all on the device."""
+    on the press axis and handle angle ``theta`` sits lowest."""
     cap = math.radians(max_tilt_deg)
     if cap == 0.0:
-        ab = cp.zeros((1, 2), dtype=cp.float64)
-        frames, _, flags = _seats(cmap, clusters, theta, ab)
-        return ab[0], frames[0], flags.max()
-    g = math.radians(_GRID_DEG)
-    m = math.ceil(cap / g)
-    axis = cp.arange(-m, m + 1, dtype=cp.float64) * g
-    ga, gb = cp.meshgrid(axis, axis, indexing="ij")
-    grid = cp.stack([ga.ravel(), gb.ravel()], axis=1)
-    inside = cp.flatnonzero(cp.hypot(grid[:, 0], grid[:, 1]) <= cap * (1.0 + 1e-12))
-    _, s, f = _seats(cmap, clusters, theta, grid[inside])
-    flags = f.max()
-    seat = cp.full(grid.shape[0], cp.inf)
-    seat[inside] = s
-    seat = seat.reshape(2 * m + 1, 2 * m + 1)
-    pad = cp.pad(seat, 1, constant_values=cp.inf)
-    lowest = cp.ones_like(seat, dtype=bool)
-    for di in (-1, 0, 1):
-        for dj in (-1, 0, 1):
-            if di or dj:
-                lowest &= seat <= pad[1 + di : 2 * m + 2 + di, 1 + dj : 2 * m + 2 + dj]
+        return np.zeros(2)
+
+    def seats(ab: np.ndarray) -> np.ndarray:
+        """The seat heights of tilts ``(..., 2)``, ``inf`` past the cap."""
+        out = np.full(ab.shape[:-1], np.inf)
+        within = np.hypot(ab[..., 0], ab[..., 1]) <= cap
+        params = np.zeros((int(within.sum()), 5))
+        params[:, 2], params[:, 3:] = theta, ab[within]
+        out[within] = contact_seats(cmap, coil, params)
+        return out
+
+    step = math.radians(_GRID_DEG)
+    m = math.ceil(cap / step)
+    axis = step * np.arange(-m, m + 1)
+    grid = np.stack(np.meshgrid(axis, axis, indexing="ij"), axis=-1)
+    seat = seats(grid)
+    pad = np.pad(seat, 1, constant_values=np.inf)
+    around = [np.roll(pad, (i, j), (0, 1)) for i in (-1, 0, 1) for j in (-1, 0, 1)]
+    raised = seat > np.min(around, axis=0)[1:-1, 1:-1]
     # Local minima first, lowest first; the remaining starts, if any, are the lowest other tilts.
-    key = seat.ravel() + cp.where(lowest.ravel(), 0.0, 1e30)
-    centre = grid[cp.argsort(key, kind="stable")[:_STARTS]]
-    k = int(centre.shape[0])
-    rows = cp.arange(k)
-    span = cp.arange(-_PROFILE, _PROFILE + 1, dtype=cp.float64)
-    a_c = centre[:, 0]
+    start = grid.reshape(-1, 2)[np.lexsort((seat.ravel(), raised.ravel()))[:_STARTS]]
+
+    k = np.arange(len(start))
+    span = np.arange(-_PROFILE, _PROFILE + 1)
     # The valley's track, b against a, starts flat through each start.
-    track_a0 = a_c - _PROFILE * g
-    track_b = cp.repeat(centre[:, 1:2], span.size, axis=1)
-    step, prev = g / _ZOOM, g
-    while True:
-        a = a_c[:, None] + step * span[None, :]
-        t = cp.clip((a - track_a0[:, None]) / prev, 0.0, 2.0 * _PROFILE)
-        i0 = cp.minimum(cp.floor(t).astype(cp.int64), 2 * _PROFILE - 1)
-        w = t - i0
-        b_c = (1.0 - w) * cp.take_along_axis(track_b, i0, 1) + w * cp.take_along_axis(
-            track_b, i0 + 1, 1
-        )
-        b = b_c[:, :, None] + step * span[None, None, :]
-        ab = cp.stack(cp.broadcast_arrays(a[:, :, None], b), axis=-1).reshape(-1, 2)
-        frames, s, f = _seats(cmap, clusters, theta, ab)
-        flags = flags | f.max()
-        out = cp.hypot(ab[:, 0], ab[:, 1]) > cap * (1.0 + 1e-12)
-        s = cp.where(out, cp.inf, s.astype(cp.float64)).reshape(k, span.size, span.size)
-        jb = cp.argmin(s, axis=2)
-        profile = cp.take_along_axis(s, jb[:, :, None], 2)[:, :, 0]
-        track_b = cp.take_along_axis(b, jb[:, :, None], 2)[:, :, 0]
-        ib = cp.argmin(profile, axis=1)
-        track_a0 = a[:, 0]
-        a_c = a[rows, ib]
-        if step <= math.radians(_MIN_STEP_DEG):
-            break
-        step, prev = step / _ZOOM, step
-    lowest = profile[rows, ib]
-    best = cp.argmin(lowest)
-    flat = (best * span.size + ib[best]) * span.size + jb[best, ib[best]]
-    return ab[flat], frames[flat], flags
+    a = start[:, :1] + step * span
+    b = np.broadcast_to(start[:, 1:], a.shape)
+    centre = start[:, :1]
+    for _ in range(_LEVELS):
+        step /= _ZOOM
+        fine = centre + step * span
+        across = np.stack([np.interp(*track) for track in zip(fine, a, b, strict=True)])
+        across = across[:, :, None] + step * span
+        ab = np.stack(np.broadcast_arrays(fine[:, :, None], across), axis=-1)
+        seat = seats(ab)
+        low = np.argmin(seat, axis=2)[:, :, None]
+        a, b = fine, np.take_along_axis(across, low, 2)[:, :, 0]
+        profile = np.take_along_axis(seat, low, 2)[:, :, 0]
+        best = np.argmin(profile, axis=1)
+        centre = a[k, best][:, None]
+    run = int(np.argmin(profile[k, best]))
+    return np.array([a[run, best[run]], b[run, best[run]]])
 
 
 def _resolve_center(
@@ -226,75 +198,34 @@ def handle_axis(
     return h / np.linalg.norm(h)
 
 
-@dataclass(frozen=True, eq=False)
-class SiteRest:
-    """A site's rest as the search found it: its press frame, the pose parameters
-    ``(0, 0, theta, a, b)`` on the contact map along that frame (:func:`axis_map`), and the seated
-    frame before certification."""
-
-    press: PressFrame
-    params: npt.NDArray[np.float64]
-    frame: npt.NDArray[np.float64]
-
-
 def place_sites(
     ctx: SolverContext,
     coil: Coil,
     sites: Sequence[Placement],
     electrodes: Mapping[str, npt.NDArray[np.float64]],
     fiducials: Mapping[str, npt.NDArray[np.float64]],
-) -> tuple[list[CoilPose], list[SiteRest]]:
+) -> list[CoilPose]:
     """Each site's rest pose, certified to clear the scalp by its clearance.
 
     All sites are resolved, their handles included, before any is searched, so a bad site raises
     before the device does any work for the others."""
     centers = [_resolve_center(s, electrodes) for s in sites]
-    frames = press_frames(ctx, np.stack(centers))
-    axes = [handle_axis(f, s, fiducials) for f, s in zip(frames, sites, strict=True)]
-    clusters = contact_clusters(coil)
-    rests = []
-    for frame, site, h in zip(frames, sites, axes, strict=True):
-        theta = math.atan2(float(h @ frame.t2), float(h @ frame.t1))
-        cmap = axis_map(ctx, frame, clusters, site.clearance_mm)
-        ab, seated, flags = rest_tilt(cmap, clusters, theta, site.max_tilt_deg)
-        rests.append((theta, ab, seated, flags))
-    host = cp.asnumpy(
-        cp.stack(
-            [
-                cp.concatenate([ab, flags.reshape(1).astype(cp.float64)])
-                for _, ab, _, flags in rests
-            ]
-        )
-    )
-    if (host[:, 2] != 0).any():
-        bad = int(np.flatnonzero(host[:, 2])[0])
-        raise RuntimeError(
-            f"The coil's rest at {sites[bad]!r} reached past its contact map "
-            f"(flags {int(host[bad, 2])})."
-        )
-    seated = cp.stack([r[2] for r in rests])
-    seated_host = cp.asnumpy(seated)
-    casing = casing_triangles(coil)
-    placed: dict[int, CoilPose] = {}
+    presses = press_frames(ctx, np.stack(centers))
+    axes = [handle_axis(f, s, fiducials) for f, s in zip(presses, sites, strict=True)]
+    frames, tilts = np.empty((len(sites), 4, 4)), np.empty(len(sites))
+    for i, (press, site, h) in enumerate(zip(presses, sites, axes, strict=True)):
+        theta = math.atan2(float(h @ press.t2), float(h @ press.t1))
+        cmap = axis_map(ctx, coil, press, site.clearance_mm)
+        tilt = rest_tilt(cmap, coil, theta, site.max_tilt_deg)
+        frames[i] = contact_frames(cmap, coil, [0.0, 0.0, theta, *tilt])[0]
+        tilts[i] = math.degrees(math.hypot(*tilt))
+    clear = np.empty(len(sites))
+    wanted = np.array([s.clearance_mm for s in sites])
     # Sites sharing a clearance are certified together.
-    for clearance in sorted({s.clearance_mm for s in sites}):
-        idx = [i for i, s in enumerate(sites) if s.clearance_mm == clearance]
-        certified, clear = certify_frames(ctx, casing, clearance, seated[cp.asarray(idx)])
-        certified = cp.asnumpy(certified)
-        for j, i in enumerate(idx):
-            placed[i] = CoilPose._placed(
-                certified[j],
-                float(clear[j]),
-                math.degrees(math.hypot(*host[i, :2])),
-                sites[i],
-                (coil, ctx),
-            )
-    out_rests = [
-        SiteRest(
-            press=frames[i],
-            params=np.array([0.0, 0.0, rests[i][0], *host[i, :2]]),
-            frame=seated_host[i],
-        )
-        for i in range(len(sites))
+    for clearance in np.unique(wanted):
+        same = wanted == clearance
+        frames[same], clear[same] = certify_frames(ctx, coil, clearance, frames[same])
+    return [
+        CoilPose._placed(*pose, certified=(coil, ctx))
+        for pose in zip(frames, clear, tilts, sites, strict=True)
     ]
-    return [placed[i] for i in range(len(sites))], out_rests

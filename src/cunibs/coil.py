@@ -16,10 +16,15 @@ _FORMAT_VERSION = 1
 # The .ccd header states dIdtmax in A/us, we want A/s.
 _CCD_DIDTMAX_TO_A_PER_S = 1e6
 
-# The casing is sampled at least this finely for its contact with the scalp. Corners and edges are
-# sampled exactly, and a face's closest point to a convex scalp lies within half this of a sample,
-# which moves the measured distance by about its square over twice the scalp's radius of curvature.
-CASING_SPACING_MM = 0.75
+# The casing is sampled at least this finely for its contact with the scalp. A face's closest point
+# to the scalp lies within 1.1 mm of a sample, so a pose seated on the samples sits too low by at
+# most that squared over twice the thickened scalp's radius of curvature: 7 um where that is a
+# head's, 0.15 mm on a ridge, where it is the clearance. Every pose is then moved clear exactly.
+CASING_SPACING_MM = 1.5
+# A sample within _SIDE_TOL_MM of the highest one in the _SIDE_CELL_MM cells about it is on the side
+# of the casing that faces the head. The rest lie behind it on every line a pose is pressed along.
+_SIDE_CELL_MM = 1.0
+_SIDE_TOL_MM = 2.0
 
 
 @dataclass(frozen=True, eq=False)
@@ -74,11 +79,12 @@ class Coil:
 
     @cached_property
     def contact_m(self) -> npt.NDArray[np.float64]:
-        """The points that keep the coil clear of the scalp, ``(M, 3)`` in metres: the casing
-        sampled every :data:`CASING_SPACING_MM`, or the dipoles for a coil without a casing."""
+        """The points a coil is seated by, ``(M, 3)`` in metres: the side of the casing that faces
+        the head sampled every :data:`CASING_SPACING_MM`, or the dipoles for a coil without a
+        casing."""
         if self.casing_m is None:
             return self.positions_m
-        return sample_casing(self.casing_m * 1e3) * 1e-3
+        return _head_side(sample_casing(self.casing_m * 1e3)) * 1e-3
 
     @property
     def n_dipoles(self) -> int:
@@ -203,6 +209,15 @@ def read_stl(stl_file: str | Path) -> npt.NDArray[np.float64]:
         .astype(np.float64)
         .reshape(-1, 3, 3)
     )
+
+
+def _head_side(points_mm: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """The points nearest the head, which a coil's z axis points at."""
+    xy = points_mm[:, :2]
+    i, j = np.floor((xy - xy.min(axis=0)) / _SIDE_CELL_MM).astype(np.int64).T
+    top = np.full((i.max() + 1, j.max() + 1), -np.inf)
+    np.maximum.at(top, (i, j), points_mm[:, 2])
+    return points_mm[points_mm[:, 2] >= top[i, j] - _SIDE_TOL_MM]
 
 
 def sample_casing(triangles_mm: npt.ArrayLike) -> npt.NDArray[np.float64]:

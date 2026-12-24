@@ -61,7 +61,7 @@ class _Problem:
 
     def __init__(self, sphere, cp, n_directions: int = 3, window_mm: float = WINDOW_MM) -> None:
         from cunibs import Coil
-        from cunibs.placement.contact import build_contact_map, contact_clusters, press_frames
+        from cunibs.placement.contact import build_contact_map, coil_reach_mm, press_frames
         from cunibs.placement.field import coil_arrays, graded_field
         from cunibs.placement.search import coil_hotspot_mm, coil_lever_mm
 
@@ -73,34 +73,27 @@ class _Problem:
         weights = np.zeros((n_directions, len(nodes), 3))
         for d in range(n_directions):
             weights[d, :, d] = 1.0 / len(nodes)
-        self.magnitude = n_directions == 3
         self.window_mm = window_mm
         self.coil = Coil.load("MagStim_D70")
-        self.hotspot = coil_hotspot_mm(self.coil)[:2]
+        self.hotspot = coil_hotspot_mm(self.coil)
         self.lever = coil_lever_mm(self.coil)
-        self.clusters = contact_clusters(self.coil)
-        self.dipoles = coil_arrays(self.coil)
-        offset = float(np.hypot(*self.hotspot))
+        origin_mm = window_mm + float(np.hypot(*self.hotspot))
         frame = press_frames(sphere, np.array([0.0, 0.0, radius]))[0]
-        cmap = build_contact_map(
-            sphere,
-            frame,
-            CLEARANCE_MM,
-            window_mm + offset + self.clusters.margin_mm,
-            window_mm + offset + 5.0,
-            self.clusters,
+        self.cmap = build_contact_map(
+            sphere, frame, CLEARANCE_MM, origin_mm + coil_reach_mm(self.coil)
         )
+        self.recip = _reciprocity(sphere, weights, cp)
         self.fld = graded_field(
-            _reciprocity(sphere, weights, cp), cmap, self.dipoles.reach_mm, window_mm + offset
+            self.recip, self.cmap, coil_arrays(self.coil).reach_mm, origin_mm
         )
 
     def evolve(self, means, sigma_mm, population, search=0):
+        """The runs' records at their end."""
         from cunibs.placement.search import evolve
 
-        return evolve(
+        runs, _ = evolve(
             self.fld,
-            self.clusters,
-            self.dipoles,
+            self.coil,
             means,
             sigma_mm,
             population=population,
@@ -109,42 +102,37 @@ class _Problem:
             lever_mm=self.lever,
             cap_rad=CAP_RAD,
             didt=1e6,
-            magnitude=self.magnitude,
             search=search,
         )
+        return runs
 
     def headings(self, n):
         means = np.zeros((n, 5))
         means[:, 2] = self.lever * 2.0 * math.pi * np.arange(n) / n
         return means
 
-    def first_generation(self, means, sigma_mm, population, search=0):
-        """The state of runs from ``means`` after one generation: its candidates and their
-        scores."""
-        from cunibs.placement.field import evolve_poses, evolve_state
+    def exact(self, points):
+        """The functional at search coordinates ``points`` ``(n, 5)``, through the tree code at
+        the coil's own dipoles."""
+        from cunibs.adm import evaluate_frames
+        from cunibs.placement.contact import contact_frames
+        from cunibs.placement.search import pose_parameters
 
-        state = evolve_state(means, sigma_mm, population)
-        args = (self.fld, self.clusters, self.dipoles, state, 1e6, self.magnitude, self.lever)
-        tail = (CAP_RAD, self.window_mm, self.hotspot, 1e-3, 100, 7, search)
-        evolve_poses(*args, *tail, 0, mark=True)
-        self.fld.sample_needed()
-        state["flags"][:] = 0
-        evolve_poses(*args, *tail, 1)
-        return state
+        frames = contact_frames(
+            self.cmap, self.coil, pose_parameters(points, self.hotspot, self.lever)
+        )
+        e = evaluate_frames(self.recip, self.coil, frames)
+        return np.linalg.norm(e, axis=1) if e.shape[1] == 3 else e[:, 0]
 
-    def score(self, points):
-        """The objective at search coordinates ``points`` ``(n, 5)``: the best of a generation
-        drawn at each with next to no spread."""
-        state = self.first_generation(points, 1e-6, 8)
-        assert int(state["flags"].max()) == 0
-        return state["best_f"].get()
-
-    def random_search(self, n_runs, search):
-        """The best score of ``64 n_runs`` candidates drawn across the window and every
-        heading."""
-        state = self.first_generation(self.headings(n_runs), self.window_mm / 2.0, 64, search)
-        assert int(state["flags"].max()) == 0
-        return float(state["score"].max())
+    def random_search(self, n):
+        """The best of ``n`` poses drawn evenly from everything a search may name."""
+        rng = np.random.default_rng(11)
+        points = np.empty((n, 5))
+        for pair, most in ((slice(0, 2), self.window_mm), (slice(3, 5), CAP_RAD * self.lever)):
+            r, turn = most * np.sqrt(rng.random(n)), 2.0 * math.pi * rng.random(n)
+            points[:, pair] = np.stack([r * np.cos(turn), r * np.sin(turn)], axis=1)
+        points[:, 2] = self.lever * 2.0 * math.pi * rng.random(n)
+        return self.exact(points).max()
 
 
 @pytest.fixture(scope="module")
@@ -157,12 +145,12 @@ def problem(sphere, cp):
 def test_evolution_handles_a_directional_target(sphere, cp):
     """One adjoint direction: the objective is a signed component."""
     problem = _Problem(sphere, cp, n_directions=1)
-    state = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
-    best_x, best_f = cp.asnumpy(state["best_x"]), cp.asnumpy(state["best_f"])
-    assert np.allclose(problem.score(best_x), best_f, rtol=1e-5)
+    runs = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
+    exact = problem.exact(runs["best_x"])
+    np.testing.assert_allclose(runs["best_f"], exact, rtol=2e-3)
     # A figure-8's field reverses with its handle, so the best signed component is positive.
-    assert best_f.max() > 0.0
-    assert best_f.max() > problem.random_search(800, search=1)
+    assert exact.max() > 0.0
+    assert exact.max() > problem.random_search(20000)
 
 
 def test_pose_parameters_put_the_hotspot_at_the_search_position():
@@ -182,72 +170,78 @@ def test_pose_parameters_put_the_hotspot_at_the_search_position():
     assert ((x[:, 2] >= 0.0) & (x[:, 2] < 2.0 * math.pi)).all()
 
 
+@pytest.fixture(scope="module")
+def wide(sphere, cp):
+    """A window that reaches past the scalp's outline, 94 mm from the axis."""
+    return _Problem(sphere, cp, window_mm=115.0)
+
+
 @pytest.mark.gpu
-def test_evolution_draws_are_standard_normal_and_repeat(cp, problem):
-    """A run's first generation is its mean plus sigma times independent standard normals, the
-    same on every call and different for every run, candidate and search number."""
+def test_evolution_draws_are_standard_normal_and_repeat(wide):
+    """A candidate is its run's mean plus sigma times independent standard normals, the same on
+    every call and different for every run and search number.
 
-    def first_generation(search):
-        state = problem.first_generation(np.zeros((64, 5)), 0.5, 256, search)
-        assert int(state["flags"].max()) == 0
-        return cp.asnumpy(state["cand"]) / 0.5
+    Where no candidate can rest all of them tie, so a run of two moves its mean to its first."""
+    start, sigma = np.zeros((8192, 5)), 0.03
+    start[:, 0] = 108.0
 
-    z = first_generation(0)
-    flat = z.reshape(-1, 5)
-    assert np.abs(flat.mean(0)).max() < 0.02
-    assert np.abs(flat.std(0) - 1.0).max() < 0.02
-    assert np.abs(np.corrcoef(flat.T) - np.eye(5)).max() < 0.03
-    assert abs(float(np.mean(flat**4)) - 3.0) < 0.15
-    assert np.abs(np.corrcoef(z[0].ravel(), z[1].ravel())[0, 1]) < 0.1
-    assert np.array_equal(z, first_generation(0))
-    assert not np.array_equal(z, first_generation(1))
+    def first_candidates(search):
+        # The spread is under the width a run stops at, so each runs for one generation.
+        runs = wide.evolve(start, sigma, 2, search)
+        assert (runs["gen"] == 1).all() and np.isneginf(runs["best_f"]).all()
+        return (runs["mean"] - start) / sigma
+
+    z = first_candidates(0)
+    assert np.abs(z.mean(0)).max() < 0.04
+    assert np.abs(z.std(0) - 1.0).max() < 0.03
+    assert np.abs(np.corrcoef(z.T) - np.eye(5)).max() < 0.04
+    assert abs(float(np.mean(z**4)) - 3.0) < 0.15
+    assert np.abs(np.corrcoef(z[:-1].ravel(), z[1:].ravel())[0, 1]) < 0.02
+    np.testing.assert_array_equal(z, first_candidates(0))
+    assert not np.array_equal(z, first_candidates(1))
 
 
 @pytest.mark.gpu
 @pytest.mark.slow
-def test_evolution_beats_a_random_search_and_repeats(cp, problem):
+def test_evolution_beats_a_random_search_and_repeats(sphere, cp, problem):
     from cunibs.placement.search import pose_parameters
 
-    state = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
-    best_x, best_f = cp.asnumpy(state["best_x"]), cp.asnumpy(state["best_f"])
-    assert (cp.asnumpy(state["done"]) == 1).all() and (cp.asnumpy(state["flags"]) == 0).all()
-    again = problem.evolve(problem.headings(4), WINDOW_MM / 3.0, 64)
-    assert np.array_equal(best_x, cp.asnumpy(again["best_x"]))
-    assert np.array_equal(best_f, cp.asnumpy(again["best_f"]))
+    def search():
+        fresh = _Problem(sphere, cp)
+        return fresh.evolve(fresh.headings(4), WINDOW_MM / 3.0, 64)
+
+    runs = search()
+    assert runs["done"].all() and not runs["waiting"].any()
+    np.testing.assert_array_equal(runs, search())
 
     # Each run's best point scores what it reports, and lies in the window and under the cap.
-    assert np.allclose(problem.score(best_x), best_f, rtol=1e-5)
-    x = pose_parameters(best_x, problem.hotspot, problem.lever)
-    assert (np.hypot(best_x[:, 0], best_x[:, 1]) <= WINDOW_MM * (1 + 1e-12)).all()
-    assert (np.hypot(x[:, 3], x[:, 4]) <= CAP_RAD * (1 + 1e-12)).all()
-    assert best_f.max() > problem.random_search(3125, search=1)
+    best = runs["best_x"].astype(np.float64)
+    exact = problem.exact(best)
+    np.testing.assert_allclose(runs["best_f"], exact, rtol=2e-3)
+    x = pose_parameters(best, problem.hotspot, problem.lever)
+    assert (np.hypot(best[:, 0], best[:, 1]) <= WINDOW_MM * (1 + 1e-6)).all()
+    assert (np.hypot(x[:, 3], x[:, 4]) <= CAP_RAD * (1 + 1e-6)).all()
+    assert exact.max() > problem.random_search(20000)
     # The source lies under the pole, so the best pose keeps the hotspot near it.
-    top = best_x[int(np.argmax(best_f))]
+    top = best[int(np.argmax(exact))]
     assert np.hypot(top[0], top[1]) < 10.0
 
 
 @pytest.mark.gpu
 @pytest.mark.slow
-def test_evolution_passes_over_candidates_that_cannot_rest(sphere, cp):
+def test_evolution_passes_over_candidates_that_cannot_rest(wide):
     """Past the scalp's outline no candidate rests. A run started there that still draws some
     candidates over the scalp reaches the pose a run started over the target finds, and one that
-    draws none ends without a pose and without a fault."""
-    wide = _Problem(sphere, cp, window_mm=115.0)
-    over = wide.evolve(wide.headings(4), 8.0, 64)
-    best = float(over["best_f"].max())
-
-    # The sphere's outline is 94 mm from the axis at this clearance.
+    draws none ends without a pose."""
+    best = wide.evolve(wide.headings(4), 8.0, 64)["best_f"].max()
     outside = wide.headings(4)
     outside[:, 0] = 100.0
     found = wide.evolve(outside, 15.0, 64, search=1)
-    assert int(cp.asnumpy(found["flags"]).max()) == 0
-    assert float(found["best_f"].max()) > best * (1.0 - 1e-3)
+    assert found["best_f"].max() > best * (1.0 - 1e-3)
 
     lost = wide.headings(1)
     lost[:, 0] = 115.0
-    state = wide.evolve(lost, 0.3, 16, search=2)
-    assert int(cp.asnumpy(state["flags"]).max()) == 0
-    assert float(state["best_f"][0]) == -math.inf
+    assert wide.evolve(lost, 0.3, 16, search=2)["best_f"][0] == -np.inf
 
 
 class _Nodes:

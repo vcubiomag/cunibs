@@ -281,8 +281,7 @@ class Subject:
     def _place(self, coil: Coil, sites: Sequence[Placement]) -> list[CoilPose]:
         from cunibs.placement.rest import place_sites
 
-        poses, _ = place_sites(self.context, coil, sites, self._electrodes, self._fiducials)
-        return poses
+        return place_sites(self.context, coil, sites, self._electrodes, self._fiducials)
 
     @overload
     def seat(self, coil: Coil, pose: CoilPose, clearance_mm: float = ...) -> CoilPose: ...

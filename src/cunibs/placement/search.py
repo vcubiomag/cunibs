@@ -3,11 +3,11 @@
 Every pose the search can name rests on the scalp at the clearance (see
 :mod:`cunibs.placement.contact`), so it is feasible by construction. A candidate whose origin has
 no scalp under it, past the head's outline as the press axis sees it, cannot rest: it ranks last
-in its generation. A pose is scored by
-reciprocity: one adjoint solve per target direction gives the field ``Q`` whose dot product with
-the coil's dipole moments, summed at the dipoles, is the target functional. While searching, the
-coil is read as a few equivalent dipoles and ``Q`` from graded lattices sampled, through the tree
-code, only where some pose reads them (:mod:`cunibs.placement.field`).
+in its generation. A pose is scored by reciprocity: one adjoint solve per target direction gives
+the field ``Q`` whose dot product with the coil's dipole moments, summed at the dipoles, is the
+target functional. While searching, the coil is read as a few equivalent dipoles and ``Q`` from
+graded lattices sampled, through the tree code, only where some pose reads them
+(:mod:`cunibs.placement.field`).
 
 The functional falls as the coil is lifted, so a pose's score is the least of the scores it would
 have were each of its contact points alone to hold it off the scalp. Its maxima are corners where
@@ -22,51 +22,47 @@ best poses are then scored exactly, through the tree code at the coil's own dipo
 from __future__ import annotations
 
 import math
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import cupy as cp
-import cupyx
 import numpy as np
 
 from cunibs._common import check_didt, weak_cache
-from cunibs.adm.reciprocity import build_reciprocity, functional
+from cunibs.adm.reciprocity import build_reciprocity, evaluate_frames
 from cunibs.adm.target import resolve_target
 from cunibs.fem.solve import context_of
 from cunibs.placement.contact import (
     build_contact_map,
-    casing_triangles,
     certify_frames,
-    contact_clusters,
+    coil_reach_mm,
     contact_frames,
+    contact_points,
     press_frames,
 )
-from cunibs.placement.equivalent import vector_potential
-from cunibs.placement.field import (
-    UNSAMPLED,
-    coil_arrays,
-    evolve_poses,
-    evolve_state,
-    graded_field,
-)
+from cunibs.placement.equivalent import equivalent_dipoles, vector_potential
+from cunibs.placement.field import R0_MM, coil_arrays, graded_field
 from cunibs.placement.pose import check_rest
-from cunibs.solver import CONTACT_HINTS
+from cunibs.solver import EvolveSettings, contact_evolve
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
+    from cunibs.adm.reciprocity import ReciprocityField
     from cunibs.adm.target import ResolvedTarget, Target
     from cunibs.coil import Coil
     from cunibs.fem.solve import SolverContext
+    from cunibs.placement.contact import ContactMap
+    from cunibs.placement.field import GradedField
     from cunibs.simulation import Subject
 
 # Runs closer than this in every parameter (mm and radians) found the same pose.
 _SAME_POSE = np.array([0.05, 0.05, 1e-3, 1e-3, 1e-3])
 # A best pose this close to the window's edge may have stopped at it.
 _RIM_MM = 2.0
-# A coil's hotspot is taken this far below its lowest contact point: about the cortex's depth.
+# A coil's hotspot is found this deep, about the cortex's depth, in a ball about the size of a head.
 _HOTSPOT_DEPTH_MM = 20.0
+_BALL_RADIUS_MM = 85.0
 # Poses more than this fraction below the best surrogate are not certified: between poses the
 # surrogate's error varies by a fraction of this.
 _CERT_MARGIN = 0.003
@@ -96,6 +92,24 @@ _EXTRA_BATCHES = 2
 _SAME_RIM = (3.0, math.radians(10.0))
 _SEED = 0x63756E69
 
+# A run as the native code holds it (EvolveRun).
+RUN = np.dtype(
+    [
+        ("mean", np.float32, 5),
+        ("cov", np.float32, (5, 5)),
+        ("factor", np.float32, (5, 5)),
+        ("path_c", np.float32, 5),
+        ("path_s", np.float32, 5),
+        ("best_x", np.float32, 5),
+        ("best_f", np.float32),
+        ("sigma", np.float32),
+        ("width", np.float32),
+        ("gen", np.int32),
+        ("done", np.int32),
+        ("waiting", np.int32),
+    ]
+)
+
 
 @dataclass(eq=False)
 class ContactSearch:
@@ -103,8 +117,8 @@ class ContactSearch:
 
     ``params`` are ``(u, v, theta, a, b)`` of the coil's origin in the map frame, its window
     ``radius_mm`` about the press axis bounding its hotspot (see :func:`coil_hotspot_mm`); ``pose``
-    is the coil-to-head affine in mm. ``objective`` and ``E`` are exact (the tree-code functional at the
-    pose's own dipoles); ``surrogate`` is what the lattices gave for it.
+    is the coil-to-head affine in mm. ``objective`` and ``E`` are exact (the tree-code functional
+    at the pose's own dipoles); ``surrogate`` is what the lattices gave for it.
 
     ``run_params`` and ``run_objective`` are each run's best pose and its exact objective
     (``-inf`` for a run too far below the best to be scored exactly), a run continued into a grown
@@ -125,8 +139,6 @@ class ContactSearch:
     n_scored: int
     # The pose's least casing-to-scalp distance, exact over the casing triangles, in mm.
     clearance_mm: float = math.nan
-    # Wall time of each stage, in ms, each ending in a device synchronisation.
-    timings: dict[str, float] = field(default_factory=dict)
     # The window the search settled on.
     radius_mm: float = math.nan
 
@@ -141,21 +153,6 @@ def _hotspot_rho(x: np.ndarray, hotspot: np.ndarray) -> np.ndarray:
     """How far from the press axis poses ``(..., 5)`` put the coil's hotspot."""
     h = x[..., :2] + _rotate(hotspot, x[..., 2])
     return np.hypot(h[..., 0], h[..., 1])
-
-
-def _fetch(*arrays: cp.ndarray) -> list[np.ndarray]:
-    """Several device arrays on the host for one wait: each copy queued into pinned memory, then
-    the stream synchronised once."""
-    stream = cp.cuda.get_current_stream()
-    out = []
-    for a in arrays:
-        a = cp.ascontiguousarray(a).reshape(-1)
-        buf = cupyx.empty_pinned(a.shape, dtype=a.dtype)
-        a.get(stream=stream, out=buf, blocking=False)
-        out.append(buf)
-    shapes = [a.shape for a in arrays]
-    stream.synchronize()
-    return [b.reshape(shape) for b, shape in zip(out, shapes, strict=True)]
 
 
 def _distinct(params: np.ndarray, order: np.ndarray) -> list[int]:
@@ -198,26 +195,20 @@ def _apart(q: np.ndarray, f: np.ndarray, on_rim: np.ndarray, lever_mm: float) ->
 
 @weak_cache
 def coil_hotspot_mm(coil: Coil) -> npt.NDArray[np.float64]:
-    """Where in its own plane a coil stimulates most, ``(x, y, 0)`` in mm: the peak of its vector
-    potential's magnitude, which is the induced field's primary part, on a plane
-    :data:`_HOTSPOT_DEPTH_MM` below its lowest contact point."""
-    pos = cp.asarray(coil.positions_m * 1e3)
-    mom = cp.asarray(coil.moments)
-    z = float(coil.contact_m[:, 2].min() * 1e3) - _HOTSPOT_DEPTH_MM
-    lo, hi = cp.asnumpy(pos[:, :2].min(0)), cp.asnumpy(pos[:, :2].max(0))
-    best = np.zeros(3)
-    step = 2.0
-    for _ in range(3):
-        gx = np.arange(lo[0], hi[0] + step, step)
-        gy = np.arange(lo[1], hi[1] + step, step)
-        grid = np.stack(np.meshgrid(gx, gy, indexing="ij"), -1).reshape(-1, 2)
-        pts = cp.asarray(np.concatenate([grid, np.full((len(grid), 1), z)], 1))
-        a = vector_potential(pos, mom, pts)
-        k = int(cp.argmax(cp.linalg.norm(a, axis=1)))
-        best = np.array([grid[k, 0], grid[k, 1], 0.0])
-        lo, hi = best[:2] - 2.0 * step, best[:2] + 2.0 * step
-        step /= 4.0
-    return best
+    """Where in its own plane a coil stimulates most, ``(x, y)`` in mm: the peak of its vector
+    potential's magnitude, which is the induced field's primary part, at the cortex's depth in a
+    ball the coil rests on."""
+    x, y, z = coil.contact_m.T * 1e3
+    centre = (z + np.sqrt(np.maximum(_BALL_RADIUS_MM**2 - x**2 - y**2, 0.0))).max()
+    r = _BALL_RADIUS_MM - _HOTSPOT_DEPTH_MM
+    lattice = np.arange(-r, r + 1.0)
+    x, y = (g.ravel() for g in np.meshgrid(lattice, lattice))
+    facing = x**2 + y**2 < r**2
+    x, y = x[facing], y[facing]
+    at = np.stack([x, y, centre - np.sqrt(r**2 - x**2 - y**2)], axis=1)
+    pos, mom = equivalent_dipoles(coil)
+    a = vector_potential(cp.asarray(pos), cp.asarray(mom), cp.asarray(at))
+    return at[int(cp.argmax(cp.linalg.norm(a, axis=1))), :2]
 
 
 def coil_lever_mm(coil: Coil) -> float:
@@ -241,22 +232,17 @@ def pose_parameters(
 
 
 def _finished(
-    mean: np.ndarray,
-    width: np.ndarray,
-    best_f: np.ndarray,
-    before: np.ndarray,
-    done: np.ndarray,
-    lever_mm: float,
+    runs: np.ndarray, before: np.ndarray, lever_mm: float
 ) -> tuple[np.ndarray, np.ndarray]:
     """Which live runs to stop, and for each run the better one it has merged with, or itself.
     ``before`` are the runs' best objectives a round ago."""
-    narrow = width < _NARROW_MM
-    into = np.arange(len(mean))
-    stop = np.zeros(len(mean), dtype=bool)
+    mean, width, best_f = runs["mean"].astype(np.float64), runs["width"], runs["best_f"]
+    into = np.arange(len(runs))
+    stop = np.zeros(len(runs), dtype=bool)
     top = best_f.max()
     kept: list[int] = []
     for r in np.argsort(-best_f, kind="stable"):
-        if not narrow[r]:
+        if width[r] >= _NARROW_MM:
             continue
         for q in kept:
             d = np.abs(mean[r] - mean[q])
@@ -271,13 +257,12 @@ def _finished(
             or best_f[r] < top - _HOPELESS * abs(top)
             or (np.isfinite(before[r]) and best_f[r] <= before[r] + _STALLED * abs(best_f[r]))
         )
-    return stop & ~done.astype(bool), into
+    return stop & (runs["done"] == 0), into
 
 
 def evolve(
-    fld,
-    clusters,
-    dipoles,
+    fld: GradedField,
+    coil: Coil,
     means: npt.ArrayLike,
     sigma_mm: float,
     *,
@@ -287,61 +272,67 @@ def evolve(
     lever_mm: float,
     cap_rad: float,
     didt: float,
-    magnitude: bool,
     search: int = 0,
-) -> dict[str, cp.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     """CMA-ES runs from ``means`` ``(R, 5)`` in search coordinates, each with ``population``
     candidates a generation and a first standard deviation ``sigma_mm``, to the end. ``search``
-    numbers the call, so that two calls in one search draw differently. Returns the runs' state:
-    ``best_x`` and ``best_f`` are each run's best point and its surrogate objective, and ``into``
-    the run each merged with, or itself."""
-    state = evolve_state(means, sigma_mm, population)
-
-    def step(n_gen: int, mark: bool = False) -> None:
-        evolve_poses(
-            fld,
-            clusters,
-            dipoles,
-            state,
-            didt,
-            magnitude,
-            lever_mm,
-            cap_rad,
-            radius_mm,
-            hotspot,
-            _SIGMA_STOP_MM,
-            _MAX_GENERATIONS,
-            _SEED,
-            search,
-            n_gen,
-            mark,
-        )
-
-    into = np.arange(len(state["mean"]))
-    before = np.full(len(into), -np.inf)
-    # Generations run in rounds without a host round trip. Between rounds the host samples for
-    # the runs that wait at unsampled nodes, every run starting out waiting, and stops the runs
-    # that have nothing left to find.
+    numbers the call, so that two calls in one search draw differently. Returns the runs'
+    :data:`RUN` records, whose ``best_x`` and ``best_f`` are each run's best point and its
+    surrogate objective, and for each run the one it merged with, or itself."""
+    settings = EvolveSettings(
+        population=population,
+        lever=lever_mm,
+        cap=cap_rad,
+        window=radius_mm,
+        hx=float(hotspot[0]),
+        hy=float(hotspot[1]),
+        stop_width=_SIGMA_STOP_MM,
+        max_gen=_MAX_GENERATIONS,
+        seed=_SEED,
+        search=search,
+    )
+    points, dipoles = contact_points(coil), coil_arrays(coil)
+    runs = np.zeros(len(means), dtype=RUN)
+    runs["mean"] = runs["best_x"] = means
+    runs["cov"] = runs["factor"] = np.eye(5)
+    runs["best_f"] = -np.inf
+    runs["sigma"] = runs["width"] = sigma_mm
+    into = np.arange(len(runs))
+    before = runs["best_f"].copy()
+    # Generations run in rounds without a host round trip. Between rounds the host samples for the
+    # runs that wait at unsampled nodes, as all do at first, and stops the runs that have nothing
+    # left to find.
+    n_gen = 1
     for _ in range(4 * _MAX_GENERATIONS):
-        done, flags, mean, width, best_f = _fetch(
-            *(state[k] for k in ("done", "flags", "mean", "width", "best_f"))
+        state = cp.asarray(runs.view(np.int32).reshape(len(runs), -1))
+        contact_evolve(
+            state,
+            settings,
+            fld.cmap.native,
+            points,
+            dipoles.pos,
+            dipoles.mom,
+            fld.levels,
+            R0_MM,
+            fld.fine,
+            fld.need,
+            fld.recip.n_directions,
+            float(didt),
+            n_gen,
+            cp.cuda.get_current_stream().ptr,
         )
-        if (flags & ~UNSAMPLED).any():
-            raise RuntimeError(f"the search faulted: flags {np.unique(flags)}")
-        stop, merged = _finished(mean.astype(np.float64), width, best_f, before, done, lever_mm)
+        runs = cp.asnumpy(state).view(RUN).reshape(-1)
+        n_gen = _ROUND
+        stop, merged = _finished(runs, before, lever_mm)
         # A waiting run has not had its round.
-        before = np.where(flags != 0, before, best_f)
+        before = np.where(runs["waiting"], before, runs["best_f"])
         into = np.where(stop, merged, into)
-        if stop.any():
-            state["done"][cp.asarray(stop)] = 1
-        if (done.astype(bool) | stop).all():
-            state["into"] = into
-            return state
-        if flags.any():
-            step(0, mark=True)
+        runs["done"] |= stop
+        waiting = runs["waiting"] > runs["done"]
+        if runs["done"].all():
+            return runs, into
+        if waiting.any():
             fld.sample_needed()
-            state["flags"][:] = 0
-        step(_ROUND)
     raise RuntimeError("the search did not finish.")
 
 
@@ -381,44 +372,24 @@ def search_contact(
         )
     if n_headings < 1:
         raise ValueError(f"n_headings must be at least 1, got {n_headings!r}.")
-    if population < CONTACT_HINTS:
-        raise ValueError(f"population must be at least {CONTACT_HINTS}, got {population!r}.")
-    timings: dict[str, float] = {}
-    clock = [time.perf_counter()]
-
-    def mark(stage: str) -> None:
-        cp.cuda.get_current_stream().synchronize()
-        now = time.perf_counter()
-        timings[stage] = timings.get(stage, 0.0) + (now - clock[0]) * 1e3
-        clock[0] = now
-
+    if population < 2:
+        raise ValueError(f"population must be at least 2, got {population!r}.")
     ctx = context_of(subject)
     roi = resolve_target(ctx, target)
     frame = press_frames(ctx, roi.barycenter_mm)[0]
-    hotspot = coil_hotspot_mm(coil)[:2]
+    hotspot = coil_hotspot_mm(coil)
     lever = coil_lever_mm(coil)
     if lever == 0.0:
         raise ValueError(
             "The coil's dipoles all lie on its axis, so turning or tilting it moves none of "
             "them and there is no pose to search for."
         )
-    offset = float(np.hypot(*hotspot))
-    clusters = contact_clusters(coil)
-    dipoles = coil_arrays(coil)
-    cmap = build_contact_map(
-        ctx,
-        frame,
-        clearance_mm,
-        max_radius_mm + offset + clusters.margin_mm,
-        max_radius_mm + offset + 5.0,
-        clusters,
-    )
+    # The farthest from the press axis a pose in the largest window puts the coil's origin.
+    origin_mm = max_radius_mm + float(np.hypot(*hotspot))
+    cmap = build_contact_map(ctx, frame, clearance_mm, origin_mm + coil_reach_mm(coil))
     radius = min(radius_mm, max_radius_mm)
-    mark("contact map")
     recip = build_reciprocity(ctx, roi)
-    mark("adjoint")
-    fld = graded_field(recip, cmap, dipoles.reach_mm, max_radius_mm + offset)
-    mark("field")
+    fld = graded_field(recip, cmap, coil_arrays(coil).reach_mm, origin_mm)
     cap = math.radians(max_tilt_deg)
 
     def headings(turn: float) -> np.ndarray:
@@ -432,10 +403,9 @@ def search_contact(
     into, live = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=bool)
     search = extra = 0
     while True:
-        state = evolve(
+        runs, merged = evolve(
             fld,
-            clusters,
-            dipoles,
+            coil,
             means,
             sigma,
             population=population,
@@ -444,18 +414,15 @@ def search_contact(
             lever_mm=lever,
             cap_rad=cap,
             didt=didt,
-            magnitude=roi.magnitude,
             search=search,
         )
-        best_q, best_f, gens = _fetch(state["best_x"], state["best_f"], state["gen"])
-        into = np.concatenate([into, state["into"] + len(found_f)])
-        live = np.concatenate([live, np.ones(len(best_f), dtype=bool)])
-        found_q = np.concatenate([found_q, best_q.astype(np.float64)])
-        found_f = np.concatenate([found_f, best_f])
-        found_x.append(pose_parameters(best_q, hotspot, lever))
-        found_gen.append(np.array(gens))
+        into = np.concatenate([into, merged + len(found_f)])
+        live = np.concatenate([live, np.ones(len(runs), dtype=bool)])
+        found_q = np.concatenate([found_q, runs["best_x"]])
+        found_f = np.concatenate([found_f, runs["best_f"]])
+        found_x.append(pose_parameters(runs["best_x"], hotspot, lever))
+        found_gen.append(runs["gen"])
         search += 1
-        mark("search")
         if not np.isfinite(found_f.max()):
             raise ValueError(
                 f"no pose with the coil's hotspot within {radius:g} mm of the target has scalp "
@@ -477,48 +444,45 @@ def search_contact(
         else:
             break
     generations = np.concatenate(found_gen)
-    result = _certify(recip, coil, cmap, clusters, np.concatenate(found_x), found_f, didt)
-    mark("certify")
+    result = _certify(recip, coil, cmap, np.concatenate(found_x), found_f, didt)
     result.generations = generations.astype(np.int32)
     result.n_agree = n_agree
     result.n_scored = int(generations.sum()) * population
-    result.timings = timings
     result.radius_mm = radius
     return result
 
 
-def _certify(recip, coil, cmap, clusters, x, f, didt) -> ContactSearch:
-    """Lift every distinct pose near the best clear by the exact casing triangles, score it
-    exactly, and return the best."""
-    n = len(x)
+def _certify(
+    recip: ReciprocityField,
+    coil: Coil,
+    cmap: ContactMap,
+    x: np.ndarray,
+    f: np.ndarray,
+    didt: float,
+) -> ContactSearch:
+    """Move every distinct pose near the best clear of the scalp by the exact casing triangles,
+    score it exactly, and return the best."""
     order = np.argsort(-f, kind="stable")
     order = order[f[order] >= f.max() - _CERT_MARGIN * abs(f.max())]
     keep = np.array(_distinct(x, order))
-    frames, _, flags = contact_frames(cmap, clusters, cp.asarray(x[keep]))
-    frames, clear_k = certify_frames(
-        recip.ctx, casing_triangles(coil), cmap.clearance_mm, frames
+    frames, clear = certify_frames(
+        recip.ctx, coil, cmap.clearance_mm, contact_frames(cmap, coil, x[keep])
     )
-    exact_k = functional(recip, coil, frames, didt)
-    obj_k = cp.linalg.norm(exact_k, axis=1) if recip.magnitude else exact_k[:, 0]
-    obj_k, exact_h, frames_h, bad = _fetch(obj_k, exact_k, frames, flags.max())
-    if bad != 0:
-        raise RuntimeError(
-            f"a pose fell off the contact map: flags {cp.asnumpy(cp.unique(flags))}"
-        )
-    exact = np.full(n, -np.inf)
-    exact[keep] = obj_k
-    k = int(np.argmax(obj_k))
+    e = evaluate_frames(recip, coil, frames, didt)
+    exact = np.full(len(x), -np.inf)
+    exact[keep] = np.linalg.norm(e, axis=1) if recip.magnitude else e[:, 0]
+    k = int(np.argmax(exact[keep]))
     best = int(keep[k])
     return ContactSearch(
-        pose=np.array(frames_h[k]),
-        params=np.array(x[best]),
-        objective=float(obj_k[k]),
+        pose=frames[k],
+        params=x[best],
+        objective=float(exact[best]),
         surrogate=float(f[best]),
-        E=np.array(exact_h[k]),
-        run_params=np.array(x),
+        E=e[k],
+        run_params=x,
         run_objective=exact,
-        generations=np.zeros(n, dtype=np.int32),
+        generations=np.zeros(len(x), dtype=np.int32),
         n_agree=0,
         n_scored=0,
-        clearance_mm=float(clear_k[k]),
+        clearance_mm=float(clear[k]),
     )

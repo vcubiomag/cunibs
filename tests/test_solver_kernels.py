@@ -200,34 +200,14 @@ def test_native_aggregation_is_a_valid_partition(cp, patch_subject):
         assert np.unique(agg).size == level.n_coarse, f"level {i} has an empty aggregate"
 
 
-def test_a_launch_names_the_most_rows_its_grid_takes(cp, stream):
-    """Transforms and frames ride a grid axis the device caps at 65535 blocks."""
+def test_a_launch_names_the_most_rows_its_grid_takes(cp):
+    """Transforms ride a grid axis the device caps at 65535 blocks."""
     from cunibs.fem import coil_dadt_block
-    from cunibs.solver import casing_clearance
 
-    k = 65536
     one = np.ones((1, 3))
-    frames = cp.broadcast_to(cp.eye(4, dtype=cp.float64), (k, 4, 4)).copy()
+    frames = cp.broadcast_to(cp.eye(4, dtype=cp.float64), (65536, 4, 4)).copy()
     with pytest.raises(ValueError, match="at most 65535 transforms"):
         coil_dadt_block(one, one, frames, 1e6, cp.asarray(one))
-    tri = cp.zeros((1, 3, 3), dtype=cp.float32)
-    with pytest.raises(ValueError, match="at most 65535 frames"):
-        casing_clearance(
-            frames,
-            tri,
-            tri,
-            cp.zeros((1, 3), dtype=cp.float32),
-            cp.zeros(2, dtype=cp.int32),
-            cp.zeros(1, dtype=cp.int32),
-            cp.zeros((1, 4), dtype=cp.float32),
-            [0.0, 0.0, 0.0],
-            1.0,
-            [1, 1, 1],
-            1.0,
-            None,
-            cp.empty((k, 1, 4), dtype=cp.float32),
-            stream,
-        )
 
 
 def test_native_call_ignores_an_error_left_by_a_failed_allocation(

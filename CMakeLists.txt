@@ -64,6 +64,7 @@ nanobind_add_module(_solver_ext LTO FREE_THREADED
   src/cunibs/solver/coil/dadt_element.cu
   src/cunibs/solver/coil/place.cu
   src/cunibs/solver/coil/contact.cu
+  src/cunibs/solver/coil/clearance.cu
 )
 
 target_include_directories(_solver_ext PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/cunibs/solver")

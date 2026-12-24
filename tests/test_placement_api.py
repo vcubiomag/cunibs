@@ -36,51 +36,38 @@ def _site_on_sphere(azimuth_deg: float, polar_deg: float) -> np.ndarray:
 def _place(ctx, coil, *sites):
     from cunibs.placement.rest import place_sites
 
-    poses, rests = place_sites(ctx, coil, sites, {}, FIDUCIALS)
-    return poses, rests
-
-
-def _brute_rest(cp, rest, theta: float, max_tilt_deg: float = 20.0) -> float:
-    """The lowest seat over a 0.1 degree grid of tilts within the cap."""
-    from cunibs.placement.rest import _seats
-
-    cmap, clusters = rest
-    g = math.radians(0.1)
-    m = math.ceil(math.radians(max_tilt_deg) / g)
-    axis = np.arange(-m, m + 1) * g
-    a, b = np.meshgrid(axis, axis, indexing="ij")
-    keep = np.hypot(a, b) <= math.radians(max_tilt_deg)
-    ab = cp.asarray(np.stack([a[keep], b[keep]], 1))
-    _, seat, flags = _seats(cmap, clusters, theta, ab)
-    assert int(flags.max()) == 0
-    return float(seat.min())
+    return place_sites(ctx, coil, sites, {}, FIDUCIALS)
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("coil_name", ["MagStim_D70", "MagStim_DCC"])
-def test_a_rest_is_the_lowest_seat_and_clears_the_scalp(cp, sphere, coil_name):
-    """The rest is no higher than a dense brute force over the tilt cap, and its casing clears
-    the scalp by the clearance after certification."""
+def test_a_rest_is_the_lowest_seat_and_clears_the_scalp(sphere, coil_name):
+    """The rest is no higher along the press axis than any tilt of a dense grid over the cap, and
+    its casing clears the scalp by the clearance."""
     from cunibs import Coil
-    from cunibs.placement.contact import contact_clusters, contact_frames
-    from cunibs.placement.rest import axis_map
+    from cunibs.placement.contact import contact_seats, press_frames
+    from cunibs.placement.rest import axis_map, handle_axis
 
     coil = Coil.load(coil_name)
     sites = [
         Placement(_site_on_sphere(az, polar), 45.0)
         for az, polar in ((180.0, 40.0), (60.0, 10.0), (-30.0, 55.0))
     ]
-    poses, rests = _place(sphere, coil, *sites)
-    clusters = contact_clusters(coil)
-    for pose, rest in zip(poses, rests, strict=True):
+    step, cap = math.radians(0.1), math.radians(20.0)
+    axis = step * np.arange(-math.ceil(cap / step), math.ceil(cap / step) + 1)
+    tilts = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+    grid = np.zeros((len(tilts), 5))
+    grid[:, 3:] = tilts
+    grid = grid[np.hypot(*tilts.T) <= cap]
+    for site, pose in zip(sites, _place(sphere, coil, *sites), strict=True):
         assert pose.clearance_mm >= 4.0 - 1e-3
         assert pose.tilt_deg <= 20.0 + 1e-9
-        cmap = axis_map(sphere, rest.press, clusters, 4.0)
-        _, seat, _ = contact_frames(cmap, clusters, cp.asarray(rest.params[None]))
-        brute = _brute_rest(cp, (cmap, clusters), float(rest.params[2]))
-        assert float(seat[0]) <= brute + 1e-3
-        # The certificate moves a seated pose by micrometres.
-        assert np.linalg.norm(pose.center_mm - rest.frame[:3, 3]) < 0.05
+        press = press_frames(sphere, site.center)[0]
+        handle = handle_axis(press, site, FIDUCIALS)
+        grid[:, 2] = math.atan2(handle @ press.t2, handle @ press.t1)
+        lowest = contact_seats(axis_map(sphere, coil, press, 4.0), coil, grid).min()
+        # The certificate lifts a seated pose by micrometres.
+        assert (pose.center_mm - press.origin) @ press.n0 <= lowest + 0.02
 
 
 @pytest.mark.gpu
@@ -90,7 +77,7 @@ def test_a_flat_coil_rests_untilted_at_the_pole_of_a_sphere(sphere):
     from cunibs import Coil
 
     coil = Coil.load("MagStim_D70")
-    (pose,), _ = _place(sphere, coil, Placement([0.0, 0.0, R_MM], 0.0))
+    (pose,) = _place(sphere, coil, Placement([0.0, 0.0, R_MM], 0.0))
     assert pose.tilt_deg < 0.5
     np.testing.assert_allclose(pose.rotation[:, 2], [0.0, 0.0, -1.0], atol=1e-2)
     assert pose.clearance_mm == pytest.approx(4.0, abs=0.02)
@@ -107,7 +94,7 @@ def test_handle_angles_follow_the_clinical_convention(sphere):
     vertex = [0.0, 0.0, R_MM]
     left = _site_on_sphere(180.0, 40.0)
     right = _site_on_sphere(0.0, 40.0)
-    poses, _ = _place(
+    poses = _place(
         sphere,
         coil,
         Placement(vertex, 0.0, max_tilt_deg=0.0),
@@ -213,7 +200,7 @@ def test_only_poses_on_or_in_the_scalp_warn(sphere):
         warnings.simplefilter("error")
         warn_if_intersecting(sphere, coil, [_pose_at(R_MM + 10.0)])
     with pytest.warns(
-        CoilIntersectsHeadWarning, match=r"1 of 2 coil poses.*pose 1 has scalp 4.00 mm above"
+        CoilIntersectsHeadWarning, match=r"1 of 2 coil poses.*pose 1 has scalp (3\.99|4\.00) mm"
     ):
         warn_if_intersecting(sphere, coil, [_pose_at(R_MM + 10.0), _pose_at(R_MM - 5.0)])
 

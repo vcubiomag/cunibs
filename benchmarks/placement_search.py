@@ -70,34 +70,18 @@ def _repeats(subject, coil, roi) -> list[float]:
     return out
 
 
-def _grid(subject, coil, roi, clearance_mm: float):
+def _grid(subject, coil, roi, clearance_mm: float) -> np.ndarray:
     """The untilted resting poses of the candidate grid, as world frames ``(C, 4, 4)``."""
+    from cunibs.placement.contact import press_frames
 
-    from cunibs.placement.contact import (
-        build_contact_map,
-        contact_clusters,
-        contact_frames,
-        press_frames,
-    )
-    from cunibs.placement.search import coil_hotspot_mm
-
-    ctx = subject.context
-    hotspot = coil_hotspot_mm(coil)[:2]
-    offset = float(np.hypot(*hotspot))
-    clusters = contact_clusters(coil)
-    cmap = build_contact_map(
-        ctx,
-        press_frames(ctx, roi.barycenter_mm)[0],
+    return _objective.resting_grid(
+        subject.context,
+        coil,
+        press_frames(subject.context, roi.barycenter_mm)[0],
         clearance_mm,
-        GRID_RADIUS_MM + offset + clusters.margin_mm,
-        GRID_RADIUS_MM + offset + 5.0,
-        clusters,
+        _objective.lattice_in_disc(GRID_RADIUS_MM, GRID_SPACING_MM),
+        GRID_ANGLE_DEG,
     )
-    params = _objective.resting_grid(GRID_RADIUS_MM, GRID_SPACING_MM, GRID_ANGLE_DEG, hotspot)
-    frames, _, flags = contact_frames(cmap, clusters, params)
-    if int(flags.max()) != 0:
-        raise RuntimeError("a candidate pose fell off its contact map")
-    return frames
 
 
 def _rigid_best(subject, coil, recip, target):
@@ -115,8 +99,6 @@ def _rigid_best(subject, coil, recip, target):
 
 
 def _case(subject, path, coil, full, label) -> dict:
-    import cupy as cp
-
     from cunibs.adm import build_reciprocity, evaluate_frames, resolve_target
     from cunibs.placement.clearance import pose_clearances
 
@@ -129,7 +111,7 @@ def _case(subject, path, coil, full, label) -> dict:
     )
     repeats = _repeats(subject, coil, roi)
 
-    grid = cp.asnumpy(_grid(subject, coil, roi, _data.CLEARANCE_MM))
+    grid = _grid(subject, coil, roi, _data.CLEARANCE_MM)
     recip = build_reciprocity(subject, roi)
     grid_exact = np.linalg.norm(evaluate_frames(recip, coil, grid, _data.DIDT), axis=1)
     rigid_pose, rigid_claimed = _rigid_best(subject, coil, recip, target)
