@@ -14,13 +14,13 @@ from typing import TYPE_CHECKING
 import cupy as cp
 import numpy as np
 
-from cunibs.fem.solve import context_of
+from cunibs.fem.context import context_of
 from cunibs.head.geometry import project_to_scalp
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
     from cunibs.simulation import Subject
 
 

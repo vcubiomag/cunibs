@@ -493,7 +493,7 @@ class HeadMesh:
     float64 coordinates and int32 indices and tags, converted if given in another width.
 
     Each array may be given on the device instead of on the host, in which case it is copied down
-    the first time something reads it and not before. :func:`~cunibs.fem.solve.build_context`
+    the first time something reads it and not before. :func:`~cunibs.fem.build_context`
     builds the reordered mesh that way: a forward run reads neither the connectivity nor the tags
     on the host, so nothing pays for a copy back.
 
@@ -503,7 +503,7 @@ class HeadMesh:
 
     Derived surface geometry is not here. The smoothed skin normals a placement projects against
     are built on the device with the rest of the solver context; see
-    :func:`~cunibs.fem.solve.skin_triangle_normals` and ``SolverContext.skin_tri_normals``.
+    :func:`~cunibs.fem.context.skin_triangle_normals` and ``SolverContext.skin_tri_normals``.
 
     ``validate`` checks the arrays' shapes and that every element names a node of the mesh, since
     nothing on the device bounds-checks them. :meth:`load` has already done so.
@@ -628,7 +628,7 @@ class HeadMesh:
         Covers coordinates, connectivity and every tag array, each with its shape and dtype, so
         two meshes agree here only if they would produce the same field.
 
-        The mesh :func:`~cunibs.fem.solve.build_context` returns is a Morton reordering of the
+        The mesh :func:`~cunibs.fem.build_context` returns is a Morton reordering of the
         loaded one and so hashes differently; the identity worth recording is the loaded mesh's.
         """
         h = hashlib.blake2b(digest_size=16)

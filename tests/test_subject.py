@@ -26,7 +26,7 @@ from cunibs import (
 )
 from cunibs._memory import build_arena, release_scratch, scratch_pool, unpooled
 from cunibs._transfer import _SLOT_BYTES, AsyncCopier
-from cunibs.fem.solve import SolverConvergenceError
+from cunibs.fem.potential import SolverConvergenceError
 
 pytestmark = pytest.mark.gpu
 

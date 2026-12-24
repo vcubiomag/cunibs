@@ -71,7 +71,7 @@ from cunibs.solver import (
 if TYPE_CHECKING:
     from collections.abc import Collection, Sequence
 
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
 
 type Recovery = Literal["raw", "spr_global", "spr_tissue", "harmonic"]
 """How the reported E-field is derived from the FEM solution.

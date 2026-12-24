@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
     from cunibs.adm.target import ResolvedTarget, Target
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
     from cunibs.simulation import Subject
 
 

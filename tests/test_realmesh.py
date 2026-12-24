@@ -116,13 +116,13 @@ def test_patch_solve_true_residual(cp, patch_subject, patch_placement, d70_coil,
     """
     from cunibs.fem import solve_potential
     from cunibs.fem.placement import coil_dadt_at_nodes
-    from cunibs.fem.solve import _assemble_rhs
+    from cunibs.fem.solve import assemble_rhs
 
     ctx = patch_subject.context
     dadt_nodes = coil_dadt_at_nodes(
         d70_coil.positions_m, d70_coil.moments, patch_placement.matrix, 1e6, ctx.nodes_mm
     )
-    b = _assemble_rhs(ctx, dadt_nodes.reshape(ctx.n_nodes, 1, 3))
+    b = assemble_rhs(ctx, dadt_nodes.reshape(ctx.n_nodes, 1, 3))
     v, _ = solve_potential(ctx.solver, b)
     residual = b.astype(cp.float64) - stiffness(ctx) @ v
     assert float(cp.linalg.norm(residual) / cp.linalg.norm(b)) <= ctx.solver.tolerance

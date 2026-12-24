@@ -132,7 +132,7 @@ def test_a_seeded_sweep_keeps_its_answers_and_its_invariance(
     gram = cp.asnumpy(q.T @ (stiffness(ctx) @ q))
     np.testing.assert_allclose(gram, np.eye(gram.shape[0]), atol=1e-3)
 
-    from cunibs.fem.solve import DEFAULT_TOLERANCE
+    from cunibs.fem.potential import DEFAULT_TOLERANCE
 
     seeded = magn(seeded_subject, d70_coil, placements, 8)
     for i, ((s, _), (u, _)) in enumerate(zip(seeded, unseeded, strict=True)):

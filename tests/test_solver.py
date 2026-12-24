@@ -89,7 +89,7 @@ def test_a_levels_scaling_matches_a_dense_reference(cp, cube_subject, stiffness)
     Also pins the bound the Chebyshev interval rests on: with the diagonal in the row sum,
     D − A is weakly diagonally dominant with a non-negative diagonal, so ρ(D⁻¹A) ≤ 1.
     """
-    from cunibs.fem.solve import aggregation_levels
+    from cunibs.fem.amg import aggregation_levels
 
     a = stiffness(cube_subject.context)
     (level, *_), _ = aggregation_levels(a.indptr, a.indices, a.data.astype(cp.float32))
@@ -136,7 +136,9 @@ def test_vcycle_solves_every_block_width_to_the_dense_answer(cp, two_region_mesh
     a K-wide bug can leave some columns exact and others NaN at one width only.
     """
     from cunibs.fem import build_context, solve_potential
-    from cunibs.fem.solve import BLOCK_SIZES, MAX_BLOCK, build_native_vcycle
+    from cunibs.fem.amg import build_native_vcycle
+    from cunibs.fem.potential import MAX_BLOCK
+    from cunibs.solver import BLOCK_SIZES
 
     ctx = build_context(two_region_mesh)
     solver = ctx.solver
@@ -164,7 +166,7 @@ def test_vcycle_solves_every_block_width_to_the_dense_answer(cp, two_region_mesh
 def test_a_tissue_that_barely_conducts_costs_no_iterations(cp, patch_subject):
     """The coarse inverse is a million times larger there, and all of it is kept in fp16."""
     from cunibs.fem.assembly import assemble_stiffness, conductivity_per_tet
-    from cunibs.fem.solve import prepare_solver, solve_potential
+    from cunibs.fem.potential import prepare_solver, solve_potential
 
     ctx = patch_subject.context
     sigma = conductivity_per_tet(ctx.tet_tags)
@@ -238,7 +240,7 @@ def test_reconstruct_matches_numpy_reference(cp, cube_subject):
 
 def test_an_applied_operator_is_the_product(cp, two_tissue_subject, stiffness):
     """At any width, by the solver's own matrix and by the parts an affine one sums."""
-    from cunibs.fem.solve import apply_operator
+    from cunibs.fem.potential import apply_operator
     from cunibs.uq import build_conductivity_uq_precompute
 
     ctx = two_tissue_subject.context

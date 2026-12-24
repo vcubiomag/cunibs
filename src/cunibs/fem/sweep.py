@@ -22,18 +22,13 @@ import numpy as np
 
 from cunibs._memory import build_arena
 from cunibs.fem.placement import coil_dadt_block, compute_coil_transforms
-from cunibs.fem.solve import (
-    MAX_BLOCK,
-    _assemble_rhs,
-    apply_operator,
-    by_blocks,
-    solve_potential,
-)
+from cunibs.fem.potential import MAX_BLOCK, apply_operator, by_blocks, solve_potential
+from cunibs.fem.solve import assemble_rhs
 from cunibs.solver import basis_expand, basis_project
 
 if TYPE_CHECKING:
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
 
 # Basis placements' offset from the scalp, as a default Placement takes.
 _BASIS_DISTANCE_MM = 4.0
@@ -133,7 +128,7 @@ def build_sweep_basis(ctx: SolverContext, coil: Coil, size: int = 128) -> SweepB
             dadt = coil_dadt_block(
                 coil.positions_m, coil.moments, transforms[start : start + k], 1.0, ctx.nodes_mm
             )
-            b = _assemble_rhs(ctx, dadt)
+            b = assemble_rhs(ctx, dadt)
             del dadt
             x0 = SweepBasis(q).seed(b) if q.shape[1] else None
             x, _ = solve_potential(ctx.solver, b, x0)

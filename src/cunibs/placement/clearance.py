@@ -33,7 +33,7 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
 
 # A casing closer to the scalp than this touches it.
 TOUCH_MM = CERTIFY_TOL_MM

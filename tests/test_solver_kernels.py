@@ -164,7 +164,7 @@ def test_aggregation_is_a_valid_partition(cp, patch_subject, stiffness):
     An empty aggregate would give P a zero column, making the coarse Galerkin operator
     singular and the dense coarse inverse meaningless.
     """
-    from cunibs.fem.solve import aggregation_levels
+    from cunibs.fem.amg import aggregation_levels
 
     a = stiffness(patch_subject.context)
     levels, coarse = aggregation_levels(

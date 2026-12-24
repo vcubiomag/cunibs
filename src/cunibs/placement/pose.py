@@ -11,13 +11,15 @@ import numpy as np
 
 from cunibs._common import as_point
 from cunibs._files import read_attr, write_attrs
+from cunibs.fem.context import context_of
+from cunibs.fem.placement import compute_coil_transforms
 
 if TYPE_CHECKING:
     import h5py
     import numpy.typing as npt
 
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
     from cunibs.simulation import Subject
 
 # A rotation whose columns are this far from orthonormal is not one: four decimals of a text
@@ -314,8 +316,5 @@ def scalp_normal_poses(
     keeps the distance, so a casing can reach into the scalp; :meth:`~cunibs.Subject.simulate`
     warns when one does.
     """
-    from cunibs.fem.placement import compute_coil_transforms
-    from cunibs.fem.solve import context_of
-
     frames = compute_coil_transforms(context_of(subject), centers_mm, handles_mm, distance_mm)
     return [CoilPose(f) for f in frames]

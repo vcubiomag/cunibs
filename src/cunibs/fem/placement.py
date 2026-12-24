@@ -11,7 +11,7 @@ import numpy.typing as npt
 from cunibs.solver import dadt_block, nearest_triangle
 
 if TYPE_CHECKING:
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
 
 # The sine of the angle a handle has to make with the scalp normal. Nearer it, the handle's
 # direction across the normal is the rounding of the scalp point it is measured from.

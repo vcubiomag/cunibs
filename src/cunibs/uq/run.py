@@ -12,13 +12,9 @@ from cunibs import metrics
 from cunibs._common import NO_ROIS
 from cunibs.adm.target import check_target
 from cunibs.fem.placement import coil_dadt_at_nodes
+from cunibs.fem.potential import MAX_BLOCK, SolverConvergenceError, by_blocks
 from cunibs.fem.recovery import RecoveredField, RecoveryOperator, apply_recovery_into
-from cunibs.fem.solve import (
-    MAX_BLOCK,
-    SolverConvergenceError,
-    _check_operator,
-    by_blocks,
-)
+from cunibs.fem.solve import check_operator
 from cunibs.fem.sweep import project_onto
 from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
@@ -36,7 +32,7 @@ if TYPE_CHECKING:
 
     from cunibs.adm.target import ResolvedTarget
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
     from cunibs.placement.pose import Placement
     from cunibs.solver import NativeVCycle
     from cunibs.uq.assembly import ConductivityUQPrecompute
@@ -397,7 +393,7 @@ def run_conductivity_uq(
     expansion is orthonormal to, and holds one float per element for every term and for each
     of ``MAP_BLOCKS`` blocks of draws on the device.
     """
-    _check_operator(ctx, recovery, False, "run_conductivity_uq")
+    check_operator(ctx, recovery, False, "run_conductivity_uq")
     if draws.tags != tuple(pre.perturbed_tags):
         raise ValueError(
             f"the draws vary tissues {draws.tags} but the precompute was built for "

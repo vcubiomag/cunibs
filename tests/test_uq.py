@@ -793,7 +793,7 @@ def test_sobol_maps_do_not_depend_on_the_block_width(
 def test_uq_halves_its_width_when_memory_runs_out(
     monkeypatch, fresh_subject, patch_mesh, d70_coil, patch_placement
 ):
-    import cunibs.uq
+    from cunibs import simulation
 
     config = _config(9)
     placements = [patch_placement, patch_placement]
@@ -805,7 +805,7 @@ def test_uq_halves_its_width_when_memory_runs_out(
         )
     ]
 
-    real = cunibs.uq.run_conductivity_uq
+    real = simulation.run_conductivity_uq
     widths = []
 
     def out_of_memory_above_two(*args, **kwargs):
@@ -814,7 +814,7 @@ def test_uq_halves_its_width_when_memory_runs_out(
             raise MemoryError
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(cunibs.uq, "run_conductivity_uq", out_of_memory_above_two)
+    monkeypatch.setattr(simulation, "run_conductivity_uq", out_of_memory_above_two)
     got = [
         _uq_arrays(r)
         for r in subject.iter_simulate_conductivity_uq(
@@ -830,7 +830,7 @@ def test_uq_halves_its_width_when_memory_runs_out(
 def test_uq_raises_when_even_one_draw_at_a_time_does_not_fit(
     monkeypatch, fresh_subject, patch_mesh, d70_coil, patch_placement
 ):
-    import cunibs.uq
+    from cunibs import simulation
 
     widths = []
 
@@ -840,7 +840,7 @@ def test_uq_raises_when_even_one_draw_at_a_time_does_not_fit(
 
     subject = fresh_subject(patch_mesh)
     assert subject.context is not None
-    monkeypatch.setattr(cunibs.uq, "run_conductivity_uq", always_out_of_memory)
+    monkeypatch.setattr(simulation, "run_conductivity_uq", always_out_of_memory)
     with pytest.raises(MemoryError):
         subject.simulate_conductivity_uq(d70_coil, patch_placement, _config(4), 1e6)
     assert widths == [8, 4, 2, 1]

@@ -126,7 +126,7 @@ def run(ctx: _run.Context) -> dict:
     import cupy as cp
 
     from cunibs import Coil
-    from cunibs.fem.solve import prepare_solver, solve_potential
+    from cunibs.fem.potential import prepare_solver, solve_potential
 
     sid, path, subject = _data.reference(ctx)
     coil = Coil.load(_data.COIL)

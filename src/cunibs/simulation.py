@@ -26,7 +26,8 @@ from cunibs._memory import (
     scratch_pool,
     unpooled,
 )
-from cunibs.adm.target import check_target
+from cunibs._morton import spatial_order
+from cunibs.adm.target import Target, check_target, resolve_target
 from cunibs.fem import (
     MAX_BLOCK,
     PlacementResult,
@@ -39,8 +40,9 @@ from cunibs.fem import (
     solve_placements_block,
     validate_recovery,
 )
-from cunibs.fem.solve import spatial_order
+from cunibs.head.eeg import DEFAULT_CAP, EEG_POSITIONS_DIR, read_cap, read_fiducials
 from cunibs.mesh import HeadMesh, stored_caps
+from cunibs.placement.clearance import pose_clearances, seat_poses, warn_if_intersecting
 from cunibs.placement.pose import (
     DEFAULT_CLEARANCE_MM,
     DEFAULT_MAX_TILT_DEG,
@@ -49,21 +51,25 @@ from cunibs.placement.pose import (
     read_placement,
     write_placement,
 )
+from cunibs.placement.rest import place_sites
+from cunibs.placement.targeted import TargetedPlacement, target_coil
+from cunibs.uq import (
+    ConductivityDraws,
+    ConductivityUQConfig,
+    build_conductivity_uq_precompute,
+    run_conductivity_uq,
+)
+from cunibs.uq.result import check_output_names
+from cunibs.uq.run import check_percentiles
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
     from typing import Self
 
     from cunibs._transfer import AsyncCopier
-    from cunibs.adm.target import ResolvedTarget, Target
+    from cunibs.adm.target import ResolvedTarget
     from cunibs.coil import Coil
-    from cunibs.placement.targeted import TargetedPlacement
-    from cunibs.uq import (
-        ConductivityDraws,
-        ConductivityUQConfig,
-        ConductivityUQPrecompute,
-        ConductivityUQResult,
-    )
+    from cunibs.uq import ConductivityUQPrecompute, ConductivityUQResult
 
 _FORMAT_VERSION = 1
 # What a result file holds of a FieldResult beside its summary, placement and provenance: the
@@ -188,8 +194,6 @@ def _find_landmarks(
 ) -> tuple[dict[str, npt.NDArray[np.float64]], dict[str, npt.NDArray[np.float64]]]:
     """The electrodes and fiducials of ``cap`` beside or inside a mesh file, empty when the
     default cap is not there."""
-    from cunibs.head.eeg import DEFAULT_CAP, EEG_POSITIONS_DIR, read_cap, read_fiducials
-
     name = (DEFAULT_CAP if cap is None else cap).removesuffix(".csv")
     if h5py.is_hdf5(path):
         source, present = path, name in stored_caps(path)
@@ -279,8 +283,6 @@ class Subject:
         return poses[0] if single else poses
 
     def _place(self, coil: Coil, sites: Sequence[Placement]) -> list[CoilPose]:
-        from cunibs.placement.rest import place_sites
-
         return place_sites(self.context, coil, sites, self._electrodes, self._fiducials)
 
     @overload
@@ -301,8 +303,6 @@ class Subject:
         Use it to bring a pose from elsewhere, such as a neuronavigation recording, into
         contact. The result carries its exact clearance.
         """
-        from cunibs.placement.clearance import seat_poses
-
         poses, single = _one_or_many(pose, CoilPose, "seat")
         out = seat_poses(self.context, coil, poses, clearance_mm) if poses else []
         return out[0] if single else out
@@ -321,8 +321,6 @@ class Subject:
         the head, or the pose's z axis points out of the head instead of into it. A coil without
         a casing is measured at its dipoles.
         """
-        from cunibs.placement.clearance import pose_clearances
-
         poses, single = _one_or_many(pose, CoilPose, "clearance")
         if not poses:
             return np.zeros(0)
@@ -357,8 +355,6 @@ class Subject:
         :func:`cunibs.placement.search.search_contact` (``max_radius_mm``, ``n_headings``,
         ``population``). Pass the result's ``pose`` to :meth:`simulate` for the full field.
         """
-        from cunibs.placement.targeted import target_coil
-
         return target_coil(
             self,
             coil,
@@ -378,8 +374,6 @@ class Subject:
         Callers run it on their own allocator, not the scratch pool: placement caches a coil's
         contact points and the scalp's bins on the device, which the scratch pool must not hold
         past a call."""
-        from cunibs.placement.clearance import warn_if_intersecting
-
         out: list[CoilPose | None] = [s if isinstance(s, CoilPose) else None for s in sites]
         at = [i for i, s in enumerate(sites) if isinstance(s, Placement)]
         if at:
@@ -504,8 +498,6 @@ class Subject:
         Returns a :class:`~cunibs.adm.target.ResolvedTarget` usable as a ``record_rois`` probe or as
         the target of :func:`cunibs.adm.build_reciprocity` and :func:`cunibs.adm.optimize`.
         """
-        from cunibs.adm.target import Target, resolve_target
-
         return resolve_target(
             self.context, Target(position_mm, region=region, radius_mm=radius_mm)
         )
@@ -533,8 +525,6 @@ class Subject:
         self, conductivity: ConductivityUQConfig | ConductivityDraws
     ) -> ConductivityDraws:
         """The draws a UQ run solves on this mesh, from a config or as supplied."""
-        from cunibs.uq import ConductivityUQConfig
-
         with self._lock:
             ctx = self.context
             with cp.cuda.using_allocator(scratch_pool().malloc):
@@ -548,8 +538,6 @@ class Subject:
 
         Cached by the set of varying tissues, so repeated UQ runs on the same subject reuse them.
         """
-        from cunibs.uq import build_conductivity_uq_precompute
-
         with self._lock:
             ctx = self.context
             if tags not in self._conductivity_uq_pre:
@@ -978,8 +966,6 @@ class Subject:
         The chunk is a single placement, whose draws are the block solve's columns; the pool
         scoping is otherwise identical.
         """
-        from cunibs.uq import run_conductivity_uq
-
         if not sites:
             return
         ctx = self.context
@@ -1084,10 +1070,6 @@ class Subject:
         # The loop lives in a separate generator so this stays a plain function: a `yield`
         # here would defer the check below to the caller's first next(), surfacing the error
         # at the consumption site instead of where the bad argument was passed.
-        from cunibs.uq import ConductivityDraws, ConductivityUQConfig
-        from cunibs.uq.result import check_output_names
-        from cunibs.uq.run import check_percentiles
-
         sites = _sites(placements, "iter_simulate_conductivity_uq")
         if conductivity is None:
             conductivity = ConductivityUQConfig()

@@ -31,7 +31,7 @@ import numpy as np
 from cunibs._common import check_didt, weak_cache
 from cunibs.adm.reciprocity import build_reciprocity, evaluate_frames
 from cunibs.adm.target import resolve_target
-from cunibs.fem.solve import context_of
+from cunibs.fem.context import context_of
 from cunibs.placement.contact import (
     build_contact_map,
     certify_frames,
@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from cunibs.adm.reciprocity import ReciprocityField
     from cunibs.adm.target import ResolvedTarget, Target
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
     from cunibs.placement.contact import ContactMap
     from cunibs.placement.field import GradedField
     from cunibs.simulation import Subject

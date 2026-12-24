@@ -1,11 +1,18 @@
 """GPU P1 FEM backend for the TMS E-field (cupy + custom CUDA kernels)."""
 
 from cunibs.fem.assembly import TISSUE_CONDUCTIVITY
+from cunibs.fem.context import SolverContext, build_context
 from cunibs.fem.placement import (
     coil_dadt_at_nodes,
     coil_dadt_block,
     compute_coil_transform,
     compute_coil_transforms,
+)
+from cunibs.fem.potential import (
+    MAX_BLOCK,
+    ColumnTelemetry,
+    SolverConvergenceError,
+    solve_potential,
 )
 from cunibs.fem.recovery import (
     RECOVERY_MODES,
@@ -18,17 +25,7 @@ from cunibs.fem.recovery import (
     tissue_boundary_nodes,
     validate_recovery,
 )
-from cunibs.fem.solve import (
-    MAX_BLOCK,
-    ColumnTelemetry,
-    PlacementResult,
-    SolverContext,
-    SolverConvergenceError,
-    build_context,
-    solve_placement,
-    solve_placements_block,
-    solve_potential,
-)
+from cunibs.fem.solve import PlacementResult, solve_placement, solve_placements_block
 from cunibs.fem.sweep import ensure_sweep_basis
 
 __all__ = [

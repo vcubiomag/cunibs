@@ -22,12 +22,8 @@ import numpy as np
 from cunibs._common import check_didt
 from cunibs.adm.target import ResolvedTarget, Target, resolve_target
 from cunibs.adm.tree import SourceTree, dipole_clusters, source_tree
-from cunibs.fem.solve import (
-    DEFAULT_TOLERANCE,
-    SolverContext,
-    context_of,
-    solve_potential,
-)
+from cunibs.fem.context import SolverContext, context_of
+from cunibs.fem.potential import DEFAULT_TOLERANCE, solve_potential
 from cunibs.placement.pose import CoilPose
 from cunibs.solver import (
     adjoint_records,

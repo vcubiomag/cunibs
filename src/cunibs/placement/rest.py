@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
 
 # The opening grid's tilt step, and how many of its local minima are searched from. A rest in a
 # narrow valley of the seat height between two contacts lies between grid tilts, and a search on a

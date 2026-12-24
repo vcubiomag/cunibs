@@ -33,7 +33,7 @@ def _naive_draw(subject, coil, placement, operator, tags):
 
     # Internal: the assembly and solver setup a draw-specific operator needs.
     from cunibs.fem.assembly import TISSUE_CONDUCTIVITY, fill_stiffness, stiffness_pattern
-    from cunibs.fem.solve import prepare_solver
+    from cunibs.fem.potential import prepare_solver
 
     ctx = subject.context
     nominal = np.zeros(max(TISSUE_CONDUCTIVITY) + 1)

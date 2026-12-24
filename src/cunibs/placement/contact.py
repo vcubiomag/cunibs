@@ -25,8 +25,8 @@ import numpy as np
 from cupy.cuda import runtime, texture
 
 from cunibs._common import weak_cache
+from cunibs._morton import morton_key
 from cunibs.fem.placement import scalp_points, unit_across
-from cunibs.fem.solve import morton_key
 from cunibs.solver import (
     NO_SCALP,
     ContactPoints,
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     import numpy.typing as npt
 
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
 
 # Radius of the scalp disc whose mean normal is a press axis or a local normal: about a coil's
 # footprint, so the normal follows the head under the coil rather than the facet under its centre.

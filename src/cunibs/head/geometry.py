@@ -12,8 +12,8 @@ from typing import TYPE_CHECKING
 import cupy as cp
 import numpy as np
 
+from cunibs.fem.context import context_of
 from cunibs.fem.placement import compute_coil_transforms, scalp_points
-from cunibs.fem.solve import context_of
 from cunibs.metrics import region_tag
 from cunibs.solver import ray_first_hit
 
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     import numpy.typing as npt
 
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
     from cunibs.metrics import Region
     from cunibs.simulation import Subject
 

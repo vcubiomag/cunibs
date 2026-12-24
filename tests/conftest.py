@@ -186,7 +186,7 @@ def _skin_normals_of(mesh: HeadMesh) -> np.ndarray:
     """
     import cupy as cp
 
-    from cunibs.fem.solve import skin_triangle_normals
+    from cunibs.fem.context import skin_triangle_normals
 
     return cp.asnumpy(
         skin_triangle_normals(cp.asarray(mesh.nodes_mm), cp.asarray(mesh.skin_tris))

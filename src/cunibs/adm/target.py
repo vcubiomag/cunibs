@@ -11,10 +11,11 @@ import numpy as np
 import numpy.typing as npt
 
 from cunibs._common import as_point
+from cunibs.fem.context import context_of
 from cunibs.metrics import Region, region_mask
 
 if TYPE_CHECKING:
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
     from cunibs.simulation import Subject
 
 # Offset past which resolve_target warns that the point lies outside its region. A scalp
@@ -115,8 +116,6 @@ def resolve_target(
     ``offset_mm`` on the result says how far away that was. Past :data:`FAR_FROM_REGION_MM` it
     also warns, because the point was then most likely given in the wrong frame or region.
     """
-    from cunibs.fem.solve import context_of
-
     ctx = context_of(subject)
     if isinstance(target, ResolvedTarget):
         check_target(target, int(ctx.tet_nodes.shape[0]))

@@ -16,14 +16,14 @@ import cupy as cp
 import numpy as np
 
 from cunibs._common import weak_cache
-from cunibs.fem.solve import morton_key
+from cunibs._morton import morton_key
 from cunibs.solver import CLUSTER_SIZE, TREE_DEPTH, TREE_EQUIVALENTS
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
     from cunibs.coil import Coil
-    from cunibs.fem.solve import SolverContext
+    from cunibs.fem.context import SolverContext
 
 # A cell with more nodes than this is split.
 LEAF_SIZE = 48

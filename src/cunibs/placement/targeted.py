@@ -10,12 +10,12 @@ import numpy as np
 
 from cunibs.adm.target import ResolvedTarget, Target, resolve_target
 from cunibs.placement.pose import DEFAULT_CLEARANCE_MM, DEFAULT_MAX_TILT_DEG, CoilPose
+from cunibs.placement.search import ContactSearch, search_contact
 
 if TYPE_CHECKING:
     import numpy.typing as npt
 
     from cunibs.coil import Coil
-    from cunibs.placement.search import ContactSearch
     from cunibs.simulation import Subject
 
 
@@ -53,8 +53,6 @@ def target_coil(
     **search_options: Any,
 ) -> TargetedPlacement:
     """Run :func:`~cunibs.placement.search.search_contact` and wrap its best pose."""
-    from cunibs.placement.search import search_contact
-
     if not isinstance(target, Target | ResolvedTarget):
         target = Target(target)
     roi = resolve_target(subject, target)

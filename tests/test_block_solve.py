@@ -325,7 +325,7 @@ def test_another_hierarchy_reaches_the_same_field(
     a cycle of more than one sparse level, which the patch's own hierarchy does not reach.
     """
     from cunibs.fem import solve_placement
-    from cunibs.fem.solve import build_native_vcycle
+    from cunibs.fem.amg import build_native_vcycle
 
     ctx = fresh_subject(patch_mesh).context
 

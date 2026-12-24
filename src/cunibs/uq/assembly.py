@@ -16,21 +16,20 @@ import numpy as np
 import numpy.typing as npt
 
 from cunibs._memory import build_arena
+from cunibs.fem.amg import build_native_vcycle
 from cunibs.fem.assembly import (
     assemble_stiffness,
     conductivity_per_tet,
     fill_stiffness,
     stiffness_pattern,
 )
-from cunibs.fem.solve import (
-    SolverContext,
-    apply_operator,
-    build_native_vcycle,
-)
+from cunibs.fem.potential import apply_operator
 from cunibs.solver import AffineTerms, NativeVCycle
 
 if TYPE_CHECKING:
     import cupyx.scipy.sparse as csp
+
+    from cunibs.fem.context import SolverContext
 
 
 @dataclass(eq=False)
