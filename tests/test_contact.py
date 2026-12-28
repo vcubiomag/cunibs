@@ -152,18 +152,20 @@ def _pole_frame():
 
 
 @pytest.mark.gpu
-def test_contact_map_is_exact_at_its_nodes(cp, sphere):
+@pytest.mark.parametrize("fine", [False, True])
+def test_contact_map_is_exact_at_its_nodes(cp, sphere, fine):
     """Each node's height is the highest point of its vertical line within the clearance of a
     scalp triangle, checked against the closed form of the thickened sphere and a brute force."""
-    from cunibs.placement.contact import MAP_STEP_MM, build_contact_map
+    from cunibs.placement.contact import FINE_MAP_STEP_MM, MAP_STEP_MM, build_contact_map
 
-    cmap = build_contact_map(sphere, _pole_frame(), CLEARANCE_MM, 40.0)
+    step = FINE_MAP_STEP_MM if fine else MAP_STEP_MM
+    cmap = build_contact_map(sphere, _pole_frame(), CLEARANCE_MM, 40.0, fine=fine)
     n = cmap.shape[0]
     h = cp.asnumpy(cmap.height)
     tri = cp.asnumpy(sphere.skin_verts)
     rng = np.random.default_rng(0)
     for i, j in rng.integers(0, n, size=(40, 2)):
-        x, y = MAP_STEP_MM * (np.array([i, j]) - 0.5 * (n - 1))
+        x, y = step * (np.array([i, j]) - 0.5 * (n - 1))
         # A polyhedral sphere lies inside the true one by at most its chord sag.
         exact = math.sqrt((R_MM + CLEARANCE_MM) ** 2 - x * x - y * y) - R_MM
         assert exact - 0.05 <= h[j, i] <= exact + 1e-4
@@ -294,6 +296,33 @@ def test_seated_poses_rest_at_the_clearance(cp, sphere):
         clearance, casing_distances(sphere, coil, certified, 10.0), atol=1e-6
     )
     assert (np.linalg.norm(certified[:, :3, 3] - frames[:, :3, 3], axis=1) <= 0.1).all()
+
+
+@pytest.mark.gpu
+def test_a_fine_map_seats_a_pose_closer_to_where_it_clears(sphere):
+    """The certificate moves poses seated on a targeted search's map at most half as far as those
+    seated on a rest's. A search that ranks poses by seats too low loses what the move costs."""
+    from cunibs import Coil
+    from cunibs.placement.contact import (
+        build_contact_map,
+        certify_frames,
+        coil_reach_mm,
+        contact_frames,
+        press_frames,
+    )
+
+    coil = Coil.load("MagStim_DCC")
+    frame = press_frames(sphere, np.array([0.0, 0.0, R_MM]))[0]
+    params = _tilted_poses(200, np.random.default_rng(1), 0.2)
+    moved = []
+    for fine in (False, True):
+        cmap = build_contact_map(
+            sphere, frame, CLEARANCE_MM, 30.0 + coil_reach_mm(coil), fine=fine
+        )
+        frames = contact_frames(cmap, coil, params)
+        certified, _ = certify_frames(sphere, coil, CLEARANCE_MM, frames)
+        moved.append(np.linalg.norm(certified[:, :3, 3] - frames[:, :3, 3], axis=1).max())
+    assert moved[1] <= 0.5 * moved[0]
 
 
 def _one_triangle_coil(tri_mm: np.ndarray):

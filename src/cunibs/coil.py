@@ -20,6 +20,9 @@ _CCD_DIDTMAX_TO_A_PER_S = 1e6
 # most that squared over twice the thickened scalp's radius of curvature: 7 um where that is a
 # head's, 0.15 mm on a ridge, where it is the clearance. Every pose is then moved clear exactly.
 CASING_SPACING_MM = 1.5
+# A targeted search returns the best of many poses, so it favours those seated too low, and loses
+# field when they are moved clear. Halving the spacing leaves a quarter of the error.
+FINE_CASING_SPACING_MM = 0.75
 # A sample within _SIDE_TOL_MM of the highest one in the _SIDE_CELL_MM cells about it is on the side
 # of the casing that faces the head. The rest lie behind it on every line a pose is pressed along.
 _SIDE_CELL_MM = 1.0
@@ -81,9 +84,17 @@ class Coil:
         """The points a coil is seated by, ``(M, 3)`` in metres: the side of the casing that faces
         the head sampled every :data:`CASING_SPACING_MM`, or the dipoles for a coil without a
         casing."""
+        return self._sampled(CASING_SPACING_MM)
+
+    @cached_property
+    def fine_contact_m(self) -> npt.NDArray[np.float64]:
+        """:attr:`contact_m` sampled every :data:`FINE_CASING_SPACING_MM`, for a targeted search."""
+        return self._sampled(FINE_CASING_SPACING_MM)
+
+    def _sampled(self, spacing_mm: float) -> npt.NDArray[np.float64]:
         if self.casing_m is None:
             return self.positions_m
-        return _head_side(sample_casing(self.casing_m * 1e3)) * 1e-3
+        return _head_side(sample_casing(self.casing_m * 1e3, spacing_mm)) * 1e-3
 
     @property
     def n_dipoles(self) -> int:
@@ -218,9 +229,8 @@ def _head_side(points_mm: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
     return points_mm[points_mm[:, 2] >= top[i, j] - _SIDE_TOL_MM]
 
 
-def sample_casing(triangles_mm: npt.ArrayLike) -> npt.NDArray[np.float64]:
-    """Points ``(M, 3)`` in mm covering the casing triangles at most :data:`CASING_SPACING_MM`
-    apart.
+def sample_casing(triangles_mm: npt.ArrayLike, spacing_mm: float) -> npt.NDArray[np.float64]:
+    """Points ``(M, 3)`` in mm covering the casing triangles at most ``spacing_mm`` apart.
 
     Each triangle is sampled on a lattice stepped along its shortest edge and one long edge from
     their shared corner, each at its own count so a long thin triangle is not oversampled across
@@ -238,9 +248,7 @@ def sample_casing(triangles_mm: npt.ArrayLike) -> npt.NDArray[np.float64]:
     a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
 
     def count(u: np.ndarray) -> np.ndarray:
-        return np.maximum(1, np.ceil(np.linalg.norm(u, axis=1) / CASING_SPACING_MM)).astype(
-            np.int64
-        )
+        return np.maximum(1, np.ceil(np.linalg.norm(u, axis=1) / spacing_mm)).astype(np.int64)
 
     n_ab, n_ac, n_bc = count(b - a), count(c - a), count(c - b)
     points = []

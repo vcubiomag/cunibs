@@ -81,7 +81,7 @@ class _Problem:
         origin_mm = window_mm + float(np.hypot(*self.hotspot))
         frame = press_frames(sphere, np.array([0.0, 0.0, radius]))[0]
         self.cmap = build_contact_map(
-            sphere, frame, CLEARANCE_MM, origin_mm + coil_reach_mm(self.coil)
+            sphere, frame, CLEARANCE_MM, origin_mm + coil_reach_mm(self.coil), fine=True
         )
         self.recip = _reciprocity(sphere, weights, cp)
         self.fld = graded_field(

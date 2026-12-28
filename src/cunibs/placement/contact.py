@@ -52,18 +52,30 @@ NORMAL_RADIUS_MM = 20.0
 # along its ridges and of the head's elsewhere, and bilinear interpolation between exact nodes is
 # off by at most step^2 / (8 radius): 31 um on a ridge at 4 mm, 1.5 um on the head.
 MAP_STEP_MM = 1.0
+# The lattice of a targeted search, finer for the reason its casing samples are (see
+# :data:`cunibs.coil.FINE_CASING_SPACING_MM`).
+FINE_MAP_STEP_MM = 0.5
 # The side of the cells the scalp's triangles are binned in, and the longest edge a casing triangle
 # keeps, so that each is tested against the few scalp triangles in the cells about it.
 _CELL_MM = 4.0
 
 
-@weak_cache
-def contact_points(coil: Coil) -> ContactPoints:
-    """A coil's contact points as the pose kernels read them, in Morton order: the lanes of a warp
-    then read the same few lines of a map, which is what bounds a search over poses."""
-    pts = coil.contact_m * 1e3
+def _in_order(points_m: npt.NDArray[np.float64]) -> ContactPoints:
+    """Contact points as the pose kernels read them, in Morton order: the lanes of a warp then
+    read the same few lines of a map, which is what bounds a search over poses."""
+    pts = points_m * 1e3
     order = np.argsort(morton_key(np.floor(pts - pts.min(axis=0))), kind="stable")
     return ContactPoints(cp.asarray(np.pad(pts[order], ((0, 0), (0, 1))), dtype=cp.float32))
+
+
+@weak_cache
+def contact_points(coil: Coil) -> ContactPoints:
+    return _in_order(coil.contact_m)
+
+
+@weak_cache
+def fine_contact_points(coil: Coil) -> ContactPoints:
+    return _in_order(coil.fine_contact_m)
 
 
 @weak_cache
@@ -148,6 +160,7 @@ class ContactMap:
 
     frame: PressFrame
     clearance_mm: float
+    fine: bool
     # (n, pitch) float32: node (i, j) of the n by n lattice about the press axis is height[j, i],
     # NO_SCALP where no scalp lies under it.
     height: cp.ndarray
@@ -159,6 +172,10 @@ class ContactMap:
         n = int(self.height.shape[0])
         return n, n
 
+    def points(self, coil: Coil) -> ContactPoints:
+        """The contact points that seat ``coil`` on the map, sampled as finely as it is."""
+        return fine_contact_points(coil) if self.fine else contact_points(coil)
+
 
 def build_contact_map(
     ctx: SolverContext,
@@ -166,33 +183,44 @@ def build_contact_map(
     clearance_mm: float,
     half_width_mm: float,
     normal_mm: float = NORMAL_RADIUS_MM,
+    fine: bool = False,
 ) -> ContactMap:
     """The contact map over ``half_width_mm`` about the frame origin. A pose's tilt on it is
     measured from the scalp's mean normal within ``normal_mm`` of its origin, or from the press
-    axis everywhere for ``normal_mm`` 0."""
+    axis everywhere for ``normal_mm`` 0. A ``fine`` map is for a search that picks the best of its
+    poses."""
+    step = FINE_MAP_STEP_MM if fine else MAP_STEP_MM
     # An odd count puts a node on the press axis, so the lattice does not move with the width.
-    n = 2 * math.ceil(half_width_mm / MAP_STEP_MM) + 1
+    n = 2 * math.ceil(half_width_mm / step) + 1
     # A texture over plain memory needs its rows to start on 256-byte bounds.
     height = cp.full((n, -(-n // 64) * 64), NO_SCALP, dtype=cp.float32)
     contact_map(
         scalp_of(ctx),
         frame.to_map(),
-        MAP_STEP_MM,
+        step,
         float(clearance_mm),
         height,
         cp.cuda.get_current_stream().ptr,
     )
-    lookup = texture.TextureObject(
-        texture.ResourceDescriptor(
+    texel = texture.ChannelFormatDescriptor(32, 0, 0, 0, runtime.cudaChannelFormatKindFloat)
+    if fine:
+        # An array keeps near nodes near in memory along whichever way a coil's points cross them,
+        # and a search reads it a fifth faster. It takes 0.1 ms to make, more than a rest's few
+        # reads would save.
+        nodes = texture.CUDAarray(texel, height.shape[1], n)
+        nodes.copy_from(height, stream=cp.cuda.get_current_stream())
+        source = texture.ResourceDescriptor(runtime.cudaResourceTypeArray, cuArr=nodes)
+    else:
+        source = texture.ResourceDescriptor(
             runtime.cudaResourceTypePitch2D,
             arr=height,
-            chDesc=texture.ChannelFormatDescriptor(
-                32, 0, 0, 0, runtime.cudaChannelFormatKindFloat
-            ),
+            chDesc=texel,
             width=n,
             height=n,
             pitchInBytes=height.strides[0],
-        ),
+        )
+    lookup = texture.TextureObject(
+        source,
         texture.TextureDescriptor(
             (runtime.cudaAddressModeClamp, runtime.cudaAddressModeClamp),
             runtime.cudaFilterModeLinear,
@@ -202,18 +230,17 @@ def build_contact_map(
     return ContactMap(
         frame=frame,
         clearance_mm=float(clearance_mm),
+        fine=fine,
         height=height,
         texture=lookup,
-        native=MapView(lookup.ptr, 1.0 / MAP_STEP_MM, 0.5 * n, float(normal_mm)),
+        native=MapView(lookup.ptr, 1.0 / step, 0.5 * n, float(normal_mm)),
     )
 
 
 def _rests(cmap: ContactMap, coil: Coil, params: npt.ArrayLike) -> npt.NDArray[np.float32]:
     poses = cp.asarray(np.ascontiguousarray(params, dtype=np.float32).reshape(-1, 5))
     out = cp.empty((int(poses.shape[0]), 3, 4), dtype=cp.float32)
-    contact_pose(
-        poses, cmap.native, contact_points(coil), out, cp.cuda.get_current_stream().ptr
-    )
+    contact_pose(poses, cmap.native, cmap.points(coil), out, cp.cuda.get_current_stream().ptr)
     return cp.asnumpy(out)
 
 

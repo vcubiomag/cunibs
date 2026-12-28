@@ -35,7 +35,6 @@ from cunibs.placement.contact import (
     certify_frames,
     coil_reach_mm,
     contact_frames,
-    contact_points,
     press_frames,
 )
 from cunibs.placement.equivalent import equivalent_dipoles, vector_potential
@@ -177,7 +176,7 @@ def evolve(
         max_gen=_MAX_GENERATIONS,
         seed=seed,
     )
-    points, dipoles = contact_points(coil), coil_arrays(coil)
+    points, dipoles = fld.cmap.points(coil), coil_arrays(coil)
     runs = np.zeros(len(np.asarray(means)), dtype=RUN)
     runs["mean"] = means
     runs["cov"] = runs["factor"] = np.eye(5)
@@ -246,7 +245,9 @@ def search_contact(
     frame = press_frames(ctx, roi.barycenter_mm)[0]
     # The farthest from the press axis a pose in the window puts the coil's origin.
     origin_mm = radius_mm + float(np.hypot(*hotspot))
-    cmap = build_contact_map(ctx, frame, clearance_mm, origin_mm + coil_reach_mm(coil))
+    cmap = build_contact_map(
+        ctx, frame, clearance_mm, origin_mm + coil_reach_mm(coil), fine=True
+    )
     recip = build_reciprocity(ctx, roi)
     starts = np.zeros((n_headings, 5))
     starts[:, 2] = lever * 2.0 * math.pi * np.arange(n_headings) / n_headings
