@@ -13,7 +13,7 @@ cuNIBS solves the full head model for every conductivity draw. It forms each dra
 
 SimNIBS estimates conductivity uncertainty with generalized polynomial chaos (Saturnino et al.). It fits a smooth function of the conductivities to a few dozen full solves and then samples that function instead of the model. That works for outputs that change smoothly with conductivity, such as ROI means. Direct sampling makes no assumption about how an output depends on conductivity, so the distribution of any per-draw output is limited only by the number of draws.
 
-<StudyFigure name="uq-time" alt="Horizontal bars on a logarithmic time axis. cuNIBS, 500 draws: 3.6 seconds. SimNIBS polynomial chaos, 58 solves: about 14 minutes. SimNIBS, one solve per draw, 500 draws: about 2 hours.">
+<StudyFigure name="uq-time" alt="Horizontal bars on a logarithmic time axis. cuNIBS, 500 draws: 1.2 seconds. SimNIBS polynomial chaos, 58 solves: about 14 minutes. SimNIBS, one solve per draw, 500 draws: about 2 hours.">
   Time to estimate conductivity uncertainty for one placement on one workstation. The polynomial chaos time is for the 58 solves Saturnino et al. needed.
 </StudyFigure>
 

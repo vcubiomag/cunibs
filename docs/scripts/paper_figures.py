@@ -23,12 +23,12 @@ if TYPE_CHECKING:
 
 # tab:adm-crosscode: the median error of the estimated score against forward FEM, as a fraction.
 ADM_ERROR = {
-    "MagVenture C-B70": {"cuNIBS": 1.5e-5, "ADM": 0.159},
-    "MagStim D70": {"cuNIBS": 6.2e-5, "ADM": 0.0141},
+    "MagVenture C-B70": {"cuNIBS": 3.2e-6, "ADM": 0.156},
+    "MagStim D70": {"cuNIBS": 4.0e-6, "ADM": 0.0142},
 }
 # sec:results:uq and sec:discussion:uq.
 UQ_TIME_S = {
-    "cuNIBS, 500 draws": 3.6,
+    "cuNIBS, 500 draws": 1.2,
     "SimNIBS polynomial chaos,\n58 solves": 58 * 14.4,
     "SimNIBS, one solve per draw,\n500 draws": 500 * 14.4,
 }
@@ -82,8 +82,11 @@ def draw_adm_accuracy(p: Palette) -> None:
                 100 * error, y + 0.2, f"{method} {100 * error:.2g}%",
                 color=colors[method], ha="center", va="bottom", fontsize=9.5,
             )  # fmt: skip
-    ax.set(xlim=(5e-4, 200), ylim=(-0.5, len(ADM_ERROR) - 0.1))
-    ax.set_xticks([1e-3, 1e-2, 0.1, 1, 10, 100], ["0.001", "0.01", "0.1", "1", "10", "100"])
+    ax.set(xlim=(5e-5, 200), ylim=(-0.5, len(ADM_ERROR) - 0.1))
+    ax.set_xticks(
+        [1e-4, 1e-3, 1e-2, 0.1, 1, 10, 100],
+        ["0.0001", "0.001", "0.01", "0.1", "1", "10", "100"],
+    )
     ax.set_xlabel("Median error of the estimated score (%)")
     save(fig, "adm-accuracy", p)
 
